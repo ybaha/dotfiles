@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""remind: do something later (Linux, systemd user timers) and tell me, optionally on Telegram.
+
+  remind in 2h "check the deploy"                 reminder: desktop notification + Telegram
+  remind at 17:30 "stand-up"                      absolute local time (HH:MM, tomorrow HH:MM, YYYY-MM-DD HH:MM)
+  remind in 2h --to t7 "re-run the benchmark"     also type the text into hc terminal t7 (wakes an agent)
+  remind in 2h --job --cwd ~/code/x "fix flaky test"
+                                                  start an interactive agent in an hc terminal at that time
+  remind ls | cancel <id|all> | notify <text> | ping | setup | token | status
+
+Each reminder is a persistent systemd unit pair (~/.config/systemd/user/remind-<id>.*) with
+Persistent=true, so it survives reboots and fires late if the machine was off. State lives in
+~/.local/share/remind/; the Telegram token and chat id in ~/.config/remind/ (0600, never printed).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import getpass
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+MAX_TEXT = 4000  # Telegram's limit is 4096 characters.
+ID_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+class RemindError(Exception):
+    pass
+
+
+def config_dir() -> Path:
+    return Path(os.environ.get("REMIND_CONFIG_DIR") or HOME / ".config" / "remind")
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("REMIND_DATA_DIR") or HOME / ".local" / "share" / "remind")
+
+
+def unit_dir() -> Path:
+    return Path(os.environ.get("REMIND_UNIT_DIR") or HOME / ".config" / "systemd" / "user")
+
+
+def jobs_dir() -> Path:
+    return data_dir() / "jobs"
+
+
+def telegram_base() -> str:
+    return os.environ.get("REMIND_TELEGRAM_API", "https://api.telegram.org")
+
+
+def write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o600)
+
+
+# ---- time parsing -----------------------------------------------------------------------------
+
+_DUR_PART = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])", re.I)
+_UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def parse_duration(text: str) -> float:
+    """'2h', '90m', '1h30m', '1d 2h' -> seconds. Units are required so '5' is never ambiguous."""
+    s = text.strip()
+    parts = _DUR_PART.findall(s)
+    if not parts or _DUR_PART.sub("", s).strip():
+        raise RemindError(f"Cannot read duration {text!r}; use e.g. 45m, 2h, 1h30m, 1d")
+    seconds = sum(float(n) * _UNIT_SECONDS[u.lower()] for n, u in parts)
+    if seconds < 1:
+        raise RemindError("Duration must be at least 1 second")
+    return seconds
+
+
+def parse_when(text: str, now: dt.datetime) -> dt.datetime:
+    """Absolute local time: 'HH:MM' (next occurrence), 'tomorrow HH:MM', 'YYYY-MM-DD HH:MM'."""
+    s = text.strip().lower()
+    m = re.fullmatch(r"(tomorrow\s+)?(\d{1,2}):(\d{2})", s)
+    if m:
+        h, mi = int(m.group(2)), int(m.group(3))
+        if h > 23 or mi > 59:
+            raise RemindError(f"Invalid time {text!r}")
+        target = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+        if m.group(1):
+            target += dt.timedelta(days=1)
+        elif target <= now:
+            target += dt.timedelta(days=1)
+        return target
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})[ t](\d{1,2}):(\d{2})", s)
+    if m:
+        try:
+            target = dt.datetime(*(int(g) for g in m.groups()))
+        except ValueError as e:
+            raise RemindError(f"Invalid date/time {text!r}: {e}") from e
+        if target <= now:
+            raise RemindError(f"{text!r} is in the past")
+        return target
+    raise RemindError(f"Cannot read time {text!r}; use HH:MM, 'tomorrow HH:MM' or 'YYYY-MM-DD HH:MM'")
+
+
+def human_delta(seconds: float) -> str:
+    seconds = int(round(abs(seconds)))
+    if seconds < 90:
+        return f"{seconds}s"
+    minutes = seconds // 60
+    if minutes < 90:
+        return f"{minutes}m"
+    hours, mins = divmod(minutes, 60)
+    if hours < 48:
+        return f"{hours}h{mins:02d}m" if mins else f"{hours}h"
+    days, hrs = divmod(hours, 24)
+    return f"{days}d{hrs}h" if hrs else f"{days}d"
+
+
+# ---- Telegram + desktop -------------------------------------------------------------------------
+
+def read_token() -> str:
+    try:
+        token = (config_dir() / "telegram-bot-token").read_text().strip()
+    except FileNotFoundError:
+        return ""
+    return token
+
+
+def valid_token(token: str) -> bool:
+    return bool(re.fullmatch(r"\d{3,20}:[A-Za-z0-9_-]{20,100}", token))
+
+
+def load_config() -> dict:
+    try:
+        return json.loads((config_dir() / "config.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def telegram_call(token: str, method: str, params: dict, timeout: float = 20) -> dict:
+    url = f"{telegram_base()}/bot{token}/{method}"
+    data = urllib.parse.urlencode(params).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=timeout) as r:
+            body = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        # Never echo the URL (it contains the token).
+        if e.code == 401:
+            raise RemindError("Telegram rejected the bot token. Run: remind token") from None
+        raise RemindError(f"Telegram {method} failed: HTTP {e.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise RemindError(f"Telegram {method} failed: {type(e).__name__}") from None
+    if not body.get("ok"):
+        raise RemindError(f"Telegram {method} failed: {body.get('description', 'unknown error')}")
+    return body
+
+
+def send_telegram(text: str) -> None:
+    token = read_token()
+    chat_id = str(load_config().get("chat_id", ""))
+    if not token:
+        raise RemindError("no Telegram token (run: remind token)")
+    if not chat_id:
+        raise RemindError("no Telegram chat id (run: remind setup)")
+    telegram_call(token, "sendMessage", {"chat_id": chat_id, "text": text[:MAX_TEXT]})
+
+
+def send_desktop(title: str, text: str) -> None:
+    exe = shutil.which("notify-send")
+    if not exe:
+        raise RemindError("notify-send not found")
+    r = subprocess.run([exe, "-a", "remind", "-u", "normal", title, text[:MAX_TEXT]],
+                       capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:
+        raise RemindError(f"notify-send failed: {r.stderr.strip() or r.returncode}")
+
+
+def deliver(text: str, *, desktop: bool = True, telegram: bool = True) -> tuple[bool, list[str]]:
+    """Send on every enabled channel. Returns (reached at least one, per-channel failures)."""
+    problems: list[str] = []
+    reached = False
+    if telegram:
+        try:
+            send_telegram(text)
+            reached = True
+        except RemindError as e:
+            problems.append(f"telegram: {e}")
+    if desktop:
+        try:
+            send_desktop("remind", text)
+            reached = True
+        except (RemindError, subprocess.SubprocessError) as e:
+            problems.append(f"desktop: {e}")
+    if not telegram and not desktop:
+        problems.append("no channel enabled")
+    return reached, problems
+
+
+# ---- job store + systemd ------------------------------------------------------------------------
+
+def job_path(job_id: str) -> Path:
+    if not ID_RE.fullmatch(job_id):
+        raise RemindError(f"Bad id {job_id!r}")
+    return jobs_dir() / f"{job_id}.json"
+
+
+def load_job(job_id: str) -> dict:
+    try:
+        return json.loads(job_path(job_id).read_text())
+    except FileNotFoundError:
+        raise RemindError(f"No pending reminder {job_id}") from None
+
+
+def all_jobs() -> list[dict]:
+    out = []
+    for p in sorted(jobs_dir().glob("*.json")) if jobs_dir().exists() else []:
+        try:
+            out.append(json.loads(p.read_text()))
+        except json.JSONDecodeError:
+            continue
+    return sorted(out, key=lambda j: j.get("due", ""))
+
+
+def unit_quote(value: str) -> str:
+    """Quote for a systemd unit value; '%' would otherwise start a specifier."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    if os.environ.get("REMIND_NO_SYSTEMD") == "1":
+        return subprocess.CompletedProcess(args, 0, "", "")
+    r = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=30)
+    if check and r.returncode != 0:
+        raise RemindError(f"systemctl --user {' '.join(args)}: {r.stderr.strip() or r.returncode}")
+    return r
+
+
+def write_units(job_id: str, due: dt.datetime, summary: str) -> None:
+    udir = unit_dir()
+    udir.mkdir(parents=True, exist_ok=True)
+    script = os.path.realpath(__file__)
+    env_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    desc = summary.replace("\n", " ")[:60].replace("%", "%%")
+    (udir / f"remind-{job_id}.service").write_text(
+        f"[Unit]\nDescription=remind {job_id}: {desc}\n\n"
+        f"[Service]\nType=oneshot\n"
+        f"Environment={unit_quote('PATH=' + env_path)}\n"
+        f"ExecStart={unit_quote(script)} fire {job_id}\n"
+    )
+    (udir / f"remind-{job_id}.timer").write_text(
+        f"[Unit]\nDescription=remind {job_id}\n\n"
+        f"[Timer]\nOnCalendar={due.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"Persistent=true\nAccuracySec=1s\nRemainAfterElapse=no\n\n"
+        f"[Install]\nWantedBy=timers.target\n"
+    )
+
+
+def remove_units(job_id: str) -> None:
+    systemctl("disable", "--now", f"remind-{job_id}.timer", check=False)
+    for suffix in ("timer", "service"):
+        (unit_dir() / f"remind-{job_id}.{suffix}").unlink(missing_ok=True)
+    systemctl("daemon-reload", check=False)
+
+
+def finish_job(job_id: str, status: str) -> None:
+    src = job_path(job_id)
+    if src.exists():
+        job = json.loads(src.read_text())
+        job["status"] = status
+        job["finished"] = dt.datetime.now().isoformat(timespec="seconds")
+        done = data_dir() / "done"
+        done.mkdir(parents=True, exist_ok=True)
+        (done / src.name).write_text(json.dumps(job, indent=2) + "\n")
+        src.unlink()
+    prune_done()
+
+
+def prune_done(keep: int = 50) -> None:
+    done = data_dir() / "done"
+    if not done.exists():
+        return
+    files = sorted(done.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in files[keep:]:
+        p.unlink(missing_ok=True)
+
+
+# ---- commands -----------------------------------------------------------------------------------
+
+def schedule(args: argparse.Namespace, due: dt.datetime, now: dt.datetime) -> int:
+    text = " ".join(args.text).strip()
+    if not text:
+        raise RemindError("Nothing to remind you about; give the text")
+    if args.job and args.to:
+        raise RemindError("--job and --to are different: --job starts a new agent, --to wakes an existing terminal")
+    if args.job and not shutil.which("hc") and os.environ.get("REMIND_NO_SYSTEMD") != "1":
+        raise RemindError("hc not found; --job needs it")
+    job_id = secrets.token_hex(4)
+    job = {
+        "id": job_id,
+        "kind": "job" if args.job else "reminder",
+        "text": text,
+        "created": now.isoformat(timespec="seconds"),
+        "due": due.isoformat(timespec="seconds"),
+        "to": args.to or "",
+        "cwd": str(Path(args.cwd).expanduser().resolve()) if args.cwd else "",
+        "agent": args.agent,
+        "telegram": not args.no_telegram,
+        "desktop": not args.no_desktop,
+    }
+    if args.job and not job["cwd"]:
+        job["cwd"] = str(Path.cwd())
+    if job["cwd"] and not Path(job["cwd"]).is_dir():
+        raise RemindError(f"--cwd {job['cwd']} is not a directory")
+    write_private(job_path(job_id), json.dumps(job, indent=2) + "\n")
+    try:
+        write_units(job_id, due, text)
+        systemctl("daemon-reload")
+        systemctl("enable", "--now", f"remind-{job_id}.timer")
+    except Exception:
+        job_path(job_id).unlink(missing_ok=True)
+        remove_units(job_id)
+        raise
+    what = "job" if args.job else "reminder"
+    print(f"{job_id}  {what} at {due.strftime('%a %Y-%m-%d %H:%M')} (in {human_delta((due - now).total_seconds())}): {text[:80]}")
+    if job["telegram"] and not (read_token() and load_config().get("chat_id")):
+        print("note: Telegram not set up yet (remind token; remind setup); desktop notification only until then", file=sys.stderr)
+    return 0
+
+
+def cmd_in(args: argparse.Namespace) -> int:
+    now = dt.datetime.now().replace(microsecond=0)
+    return schedule(args, now + dt.timedelta(seconds=parse_duration(args.when)), now)
+
+
+def cmd_at(args: argparse.Namespace) -> int:
+    now = dt.datetime.now().replace(microsecond=0)
+    return schedule(args, parse_when(args.when, now), now)
+
+
+def cmd_ls(args: argparse.Namespace) -> int:
+    jobs = all_jobs()
+    if args.json:
+        print(json.dumps(jobs, indent=2))
+        return 0
+    if not jobs:
+        print("No pending reminders.")
+        return 0
+    now = dt.datetime.now()
+    for j in jobs:
+        due = dt.datetime.fromisoformat(j["due"])
+        delta = (due - now).total_seconds()
+        when = f"in {human_delta(delta)}" if delta > 0 else f"overdue {human_delta(delta)}"
+        print(f"{j['id']}  {j['kind']:<8} {due.strftime('%a %m-%d %H:%M')} ({when})  {j['text'][:70]}")
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    ids = [j["id"] for j in all_jobs()] if args.id == "all" else [args.id]
+    if not ids:
+        print("Nothing to cancel.")
+        return 0
+    for job_id in ids:
+        load_job(job_id)  # raises for unknown ids
+        remove_units(job_id)
+        finish_job(job_id, "cancelled")
+        print(f"cancelled {job_id}")
+    return 0
+
+
+def hc_run_job(job: dict) -> str:
+    """Start the agent in a durable hc terminal; return the terminal name."""
+    name = f"job-{job['id']}"
+    prompt = (
+        f"Scheduled job {job['id']} (set {job['created']}); you are running unattended, nobody is watching.\n"
+        f"When you finish, or if you get stuck or need a decision, run: remind notify \"<one-paragraph outcome>\"\n\n"
+        f"Task: {job['text']}"
+    )
+    cmd = ["hc", "run", "--bg", "--no-parent", "--name", name, "--label", "remind=job"]
+    if job.get("cwd"):
+        cmd += ["--cwd", job["cwd"]]
+    cmd += [*shlex.split(job.get("agent") or "pi"), prompt]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise RemindError(f"hc run failed: {(r.stderr or r.stdout).strip()[:300]}")
+    return name
+
+
+def cmd_fire(args: argparse.Namespace) -> int:
+    job = load_job(args.id)
+    due = dt.datetime.fromisoformat(job["due"])
+    late = (dt.datetime.now() - due).total_seconds()
+    late_note = f" (late by {human_delta(late)})" if late > 120 else ""
+    problems: list[str] = []
+    status = "done"
+    try:
+        if job["kind"] == "job":
+            try:
+                name = hc_run_job(job)
+                message = f"Started scheduled job {job['id']}{late_note} in hc terminal {name}: {job['text'][:300]}"
+            except (RemindError, subprocess.SubprocessError) as e:
+                status = "failed"
+                message = f"Scheduled job {job['id']} could NOT start: {e}\nTask was: {job['text'][:300]}"
+        else:
+            message = f"⏰ {job['text']}{late_note}"
+            if job.get("to"):
+                r = subprocess.run(["hc", "send", job["to"], job["text"]], capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    problems.append(f"hc send {job['to']}: {(r.stderr or r.stdout).strip()[:200]}")
+        reached, channel_problems = deliver(message, desktop=job.get("desktop", True), telegram=job.get("telegram", True))
+        problems += channel_problems
+        for p in problems:
+            print(f"remind {job['id']}: {p}", file=sys.stderr)
+        if status == "done" and not reached:
+            status = "undelivered"
+    finally:
+        remove_units(job["id"])
+        finish_job(job["id"], status)
+    return 0 if status == "done" else 1
+
+
+def cmd_notify(args: argparse.Namespace) -> int:
+    text = " ".join(args.text).strip() or (sys.stdin.read().strip() if not sys.stdin.isatty() else "")
+    if not text:
+        raise RemindError("Nothing to send")
+    reached, problems = deliver(text, desktop=not args.no_desktop, telegram=not args.no_telegram)
+    for p in problems:
+        print(f"remind: {p}", file=sys.stderr)
+    return 0 if reached else 1
+
+
+def cmd_ping(args: argparse.Namespace) -> int:
+    send_telegram("remind: test message")
+    print("sent")
+    return 0
+
+
+def cmd_token(args: argparse.Namespace) -> int:
+    if sys.stdin.isatty():
+        token = getpass.getpass("Telegram bot token (hidden): ").strip()
+    else:
+        token = sys.stdin.readline().strip()
+    if not valid_token(token):
+        raise RemindError("That does not look like a bot token (expected 123456:ABC...)")
+    me = telegram_call(token, "getMe", {})
+    write_private(config_dir() / "telegram-bot-token", token + "\n")
+    print(f"token saved for @{me['result'].get('username', '?')}. Next: message the bot once, then run: remind setup")
+    return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Find your chat id from the latest private message sent to the bot."""
+    token = read_token()
+    if not token:
+        raise RemindError("Run: remind token  first")
+    if args.chat_id:
+        chat_id = args.chat_id
+    else:
+        updates = telegram_call(token, "getUpdates", {"timeout": 0, "allowed_updates": json.dumps(["message"])})["result"]
+        chats = [u["message"]["chat"] for u in updates if u.get("message", {}).get("chat", {}).get("type") == "private"]
+        if not chats:
+            raise RemindError("No messages found. Send any message to your bot in Telegram, then run: remind setup")
+        chat_id = str(chats[-1]["id"])
+    write_private(config_dir() / "config.json", json.dumps({**load_config(), "chat_id": chat_id}, indent=2) + "\n")
+    send_telegram("remind is set up. You will get reminders here.")
+    print(f"chat id saved ({chat_id}); test message sent")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    print(f"token:    {'saved' if read_token() else 'missing (remind token)'}")
+    print(f"chat id:  {'saved' if cfg.get('chat_id') else 'missing (remind setup)'}")
+    print(f"desktop:  {'notify-send found' if shutil.which('notify-send') else 'notify-send missing'}")
+    print(f"hc:       {'found' if shutil.which('hc') else 'missing (--job unavailable)'}")
+    print(f"pending:  {len(all_jobs())}")
+    print(f"config:   {config_dir()}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="remind", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_schedule_opts(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("text", nargs="+", help="reminder text, or the task with --job")
+        sp.add_argument("--job", action="store_true", help="start an agent with this task instead of just notifying")
+        sp.add_argument("--to", metavar="TERMINAL", help="also type the text into this hc terminal (wake an agent)")
+        sp.add_argument("--cwd", help="working directory for --job (default: current directory)")
+        sp.add_argument("--agent", default="pi", help="command for --job, run interactively (default: pi)")
+        sp.add_argument("--no-telegram", action="store_true")
+        sp.add_argument("--no-desktop", action="store_true")
+
+    s = sub.add_parser("in", help="after a duration: 45m, 2h, 1h30m, 1d")
+    s.add_argument("when")
+    add_schedule_opts(s)
+    s.set_defaults(fn=cmd_in)
+    s = sub.add_parser("at", help="at a local time: 17:30, 'tomorrow 09:00', '2026-12-01 08:00'")
+    s.add_argument("when")
+    add_schedule_opts(s)
+    s.set_defaults(fn=cmd_at)
+    s = sub.add_parser("ls", help="list pending")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ls)
+    s = sub.add_parser("cancel", help="cancel a pending reminder (or 'all')")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_cancel)
+    s = sub.add_parser("notify", help="send a message now (what --job agents call when finished)")
+    s.add_argument("text", nargs="*")
+    s.add_argument("--no-telegram", action="store_true")
+    s.add_argument("--no-desktop", action="store_true")
+    s.set_defaults(fn=cmd_notify)
+    s = sub.add_parser("ping", help="send a Telegram test message")
+    s.set_defaults(fn=cmd_ping)
+    s = sub.add_parser("token", help="store the Telegram bot token (hidden prompt, or stdin)")
+    s.set_defaults(fn=cmd_token)
+    s = sub.add_parser("setup", help="detect your Telegram chat id after you message the bot")
+    s.add_argument("chat_id", nargs="?", help="set explicitly instead of detecting")
+    s.set_defaults(fn=cmd_setup)
+    s = sub.add_parser("status", help="show setup")
+    s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("fire", help=argparse.SUPPRESS)
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_fire)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.fn(args)
+    except RemindError as e:
+        print(f"remind: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
