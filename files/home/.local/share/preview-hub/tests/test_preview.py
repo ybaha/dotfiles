@@ -68,7 +68,7 @@ class HubTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.ts = FakeTailscale()
-        self.hub = p.Hub(self.base / 'state', self.ts)
+        self.hub = p.Hub(self.base / 'state', self.ts, archive=self.base / 'archive')
         self.app = ThreadingHTTPServer(('127.0.0.1', 0), App)
         self.app_thread = threading.Thread(target=self.app.serve_forever, daemon=True)
         self.app_thread.start()
@@ -218,6 +218,51 @@ class HubTests(unittest.TestCase):
         finally:
             for entry in self.hub.entries():
                 self.hub.stop(entry)
+
+    def test_every_publication_is_kept_after_it_expires(self):
+        self.attach('a', title='First')
+        self.attach('a', title='First')
+        self.attach('b', title='Second')
+        self.hub.stop(self.hub.entries()[0])
+        rows = p.history(self.base / 'archive')
+        self.assertEqual([r['title'] for r in rows], ['First', 'Second'])
+        self.assertTrue(all(r['saved'] is None and r['url'].startswith('https://') for r in rows))
+
+    def test_save_copies_a_static_folder_once_per_change_and_never_secrets(self):
+        site = self.base / 'a'
+        (site / 'index.html').write_text('v1')
+        (site / '.env').write_text('SECRET')
+        (site / '.git').mkdir()
+        (site / '.git' / 'config').write_text('x')
+        (site / 'node_modules').mkdir()
+        (site / 'node_modules' / 'm.js').write_text('x')
+        (site / 'link').symlink_to('/etc/passwd')
+        first = self.attach('a', title='Report', save=True)
+        saved = Path(first['saved'])
+        self.assertEqual(sorted(f.name for f in saved.rglob('*') if f.is_file()), ['index.html'])
+        self.assertEqual((saved / 'index.html').read_text(), 'v1')
+        self.assertNotIn('save_error', first)
+        self.assertEqual(self.attach('a', title='Report', save=True)['saved'], first['saved'])
+        self.assertEqual(len(p.history(self.base / 'archive')), 1)
+        (site / 'index.html').write_text('v2')
+        time.sleep(1.1)
+        second = self.attach('a', title='Report', save=True)
+        self.assertNotEqual(second['saved'], first['saved'])
+        self.assertEqual((saved / 'index.html').read_text(), 'v1')
+        self.assertEqual(len(p.history(self.base / 'archive')), 2)
+        self.attach('a', title='Report')
+        self.assertEqual(len(p.history(self.base / 'archive')), 2)
+
+    def test_save_too_big_or_empty_still_publishes_and_says_why(self):
+        with patch.object(p, 'SNAPSHOT_MAX_FILES', 1):
+            for name in ('x', 'y'):
+                (self.base / 'a' / name).write_text('1')
+            result = self.attach('a', save=True)
+        self.assertTrue(result['ok'])
+        self.assertIn('too large', result['save_error'])
+        self.assertNotIn('saved', result)
+        self.assertIn('too large', p.history(self.base / 'archive')[0]['save_error'])
+        self.assertIn('Nothing to save', self.attach('b', save=True)['save_error'])
 
     def test_busy_port_not_hijacked(self):
         with self.assertRaisesRegex(RuntimeError, 'in use'):

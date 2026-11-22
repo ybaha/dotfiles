@@ -31,6 +31,53 @@ def state_dir():
                 Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'preview-hub')
 
 
+def archive_dir():
+    return Path(os.environ.get('PREVIEW_HUB_ARCHIVE_DIR') or Path.home() / 'previews')
+
+
+SKIP_DIRS = {'.git', 'node_modules', '.venv', '__pycache__'}
+SKIP_FILES = ('.env', 'id_rsa', 'id_ed25519')
+SNAPSHOT_MAX_FILES, SNAPSHOT_MAX_BYTES = 5000, 200 * 1024 * 1024
+
+
+def snapshot_files(source):
+    """Regular files of a served folder worth keeping, or an error: never secrets, links, repositories or huge trees."""
+    files, total = [], 0
+    for root, dirs, names in os.walk(source, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (Path(root) / d).is_symlink())
+        for name in sorted(names):
+            path = Path(root) / name
+            if path.is_symlink() or not path.is_file() or name.startswith(SKIP_FILES) or name.endswith(('.pem', '.key')):
+                continue
+            total += path.stat().st_size
+            files.append(path)
+            if len(files) > SNAPSHOT_MAX_FILES or total > SNAPSHOT_MAX_BYTES:
+                raise ValueError('Folder is too large to save (limit 5000 files / 200 MB); not saved')
+    if not files:
+        raise ValueError('Nothing to save in the served folder')
+    return files
+
+
+def tree_hash(source, files):
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(str(path.relative_to(source)).encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()[:16]
+
+
+def history(base=None):
+    index = Path(base or archive_dir()) / 'index.jsonl'
+    if not index.exists():
+        return []
+    rows = []
+    for line in index.read_text().splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
 def private_dir(path):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.chmod(0o700)
@@ -162,8 +209,9 @@ class Tailscale:
 
 
 class Hub:
-    def __init__(self, base=None, tailscale=None, port=8766):
+    def __init__(self, base=None, tailscale=None, port=8766, archive=None):
         self.base, self.ts, self.port = Path(base or state_dir()), tailscale or Tailscale(), port
+        self.archive_base = Path(archive or archive_dir())
         private_dir(self.base)
         self.file = self.base / 'state.json'
         self.data = json.loads(self.file.read_text()) if self.file.exists() else {'previews': {}, 'routes': {}}
@@ -263,6 +311,41 @@ class Hub:
             self.data['previews'].pop(entry['id'], None)
             self.save()
 
+    def archive(self, entry, request):
+        """Keep a permanent record of a publication (and a copy of a static folder with --save) outside the 24h TTL."""
+        base = self.archive_base
+        base.mkdir(parents=True, exist_ok=True)
+        last = next((r for r in reversed(history(base)) if r.get('id') == entry['id']), {})
+        title, saved, error, digest = entry['title'], None, None, None
+        if last and not request.get('save') and last.get('title') == title:
+            return None, None
+        if request.get('save'):
+            try:
+                source = Path(entry['cwd'])
+                files = snapshot_files(source)
+                digest = tree_hash(source, files)
+                if digest == last.get('hash'):
+                    saved = last.get('saved')
+                else:
+                    stamp = time.strftime('%Y-%m-%d_%H%M%S')
+                    slug = ''.join(c if c.isalnum() else '-' for c in title.lower()).strip('-')[:40] or entry['id']
+                    saved = str(base / f'{stamp}-{slug}')
+                    for path in files:
+                        target = Path(saved) / path.relative_to(source)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(path, target)
+            except (OSError, ValueError) as problem:
+                error = str(problem)[:200]
+        if last and last.get('title') == title and last.get('hash') == digest and last.get('saved') == saved:
+            return saved, error
+        row = {'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'id': entry['id'], 'title': title, 'cwd': entry['cwd'],
+               'url': f'https://{self.dns}:{entry["external"]}/', 'saved': saved, 'hash': digest}
+        if error:
+            row['save_error'] = error
+        with (base / 'index.jsonl').open('a') as out:
+            out.write(json.dumps(row, separators=(',', ':')) + '\n')
+        return saved, error
+
     def publish(self, request):
         self.ready()
         cwd = str(Path(request.get('cwd') or os.getcwd()).resolve())
@@ -347,7 +430,16 @@ class Hub:
         if previous and previous.get('external') != entry['external']:
             self.stop(previous)
             self.put(entry)
-        return {'ok': True, 'url': f'https://{self.dns}:{entry["external"]}/', 'dashboard': self.hub_url()}
+        result = {'ok': True, 'url': f'https://{self.dns}:{entry["external"]}/', 'dashboard': self.hub_url()}
+        try:
+            saved, error = self.archive(entry, request)
+        except OSError as problem:
+            saved, error = None, str(problem)[:200]
+        if saved:
+            result['saved'] = saved
+        if error:
+            result['save_error'] = error
+        return result
 
     def tick(self):
         referenced = {e.get('external') for e in self.entries()}
@@ -582,12 +674,15 @@ def main():
             p.add_argument('--title')
             p.add_argument('--port', type=int, required=name == 'attach')
             p.add_argument('--ttl', default='24h')
+            p.add_argument('--save', action='store_true', help='also keep a copy of the served folder (static previews)')
         if name == 'up':
             p.add_argument('argv', nargs=argparse.REMAINDER)
         if name == 'stop':
             p.add_argument('id', nargs='?')
             p.add_argument('--all', action='store_true')
     commands.add_parser('doctor')
+    h = commands.add_parser('history')
+    h.add_argument('--json', action='store_true')
     d = commands.add_parser('daemon')
     d.add_argument('--port', type=int, default=8766)
     s = commands.add_parser('service')
@@ -611,6 +706,14 @@ def main():
             print('Tailscale: ' + Tailscale().dns())
             print('Hub: ' + ('running' if (state_dir() / 'control.sock').exists() else 'not running'))
             return 0
+        if args.command == 'history':
+            rows = history()
+            if args.json:
+                print(json.dumps(rows, separators=(',', ':')))
+            else:
+                print('\n'.join(f'{r["time"][:16]} {r["id"]} {r["title"]} {r.get("saved") or "(not saved) " + r["cwd"]}' for r in rows)
+                      or f'No previews recorded yet in {archive_dir()}')
+            return 0
         request = vars(args).copy()
         request['op'] = request.pop('command')
         request.pop('json', None)
@@ -625,6 +728,10 @@ def main():
             print(response['error'], file=sys.stderr)
         elif 'url' in response:
             print(response['url'])
+            if response.get('saved'):
+                print('Saved: ' + response['saved'])
+            if response.get('save_error'):
+                print('Not saved: ' + response['save_error'], file=sys.stderr)
         elif 'previews' in response:
             print('\n'.join(f'{e["id"]} {e["title"]} {e["url"]}' for e in response['previews']) or 'No active previews')
         else:
