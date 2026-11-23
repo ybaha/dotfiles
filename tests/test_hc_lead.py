@@ -16,22 +16,35 @@ args = sys.argv[1:]
 root = Path(os.environ['FAKE_HC_DIR'])
 with (root / 'calls.jsonl').open('a') as f: f.write(json.dumps(args) + '\\n')
 cmd = args[0]
+def load(name):
+    path = root / name
+    return json.loads(path.read_text()) if path.exists() else None
+def find(target):
+    for name in ('terminal.json', 'watcher.json'):
+        info = load(name)
+        if info and target in (info['address'], info['name']):
+            return name, info
+    return None, None
 if cmd == 'ls':
     if os.environ.get('FAIL_LS'): sys.exit(2)
-    info = root / 'terminal.json'
-    print(json.dumps({'terminals': [json.loads(info.read_text())] if info.exists() else []}))
+    # like the real hc ls: no labels
+    print(json.dumps({'terminals': [{k: v for k, v in info.items() if k != 'labels'} for info in map(load, ('terminal.json', 'watcher.json')) if info]}))
 elif cmd == 'run':
     def value(flag): return args[args.index(flag) + 1]
     labels = dict(args[i + 1].split('=', 1) for i, a in enumerate(args) if a == '--label')
-    info = {'address':'t42', 'name':value('--name'), 'cwd':value('--cwd'), 'labels':labels,
+    watcher = 'dotfiles.watcher' in labels
+    info = {'address': 't43' if watcher else os.environ.get('FAKE_ADDRESS', 't42'), 'name':value('--name'), 'cwd':value('--cwd'), 'labels':labels,
             'state':'live', 'status':{'app':'pi', 'state':'idle'}, 'argv':['sh', '-c', args[-1]]}
-    (root / 'terminal.json').write_text(json.dumps(info))
-    print(json.dumps({'address':'t42'}))
+    (root / ('watcher.json' if watcher else 'terminal.json')).write_text(json.dumps(info))
+    print(json.dumps({'address': info['address']}))
 elif cmd == 'get':
-    print((root / 'terminal.json').read_text())
+    name, info = find(args[1])
+    if not info: sys.exit(3)
+    print(json.dumps(info))
 elif cmd == 'kill':
-    info = json.loads((root / 'terminal.json').read_text()); info['state'] = 'finished'
-    (root / 'terminal.json').write_text(json.dumps(info)); print('{}')
+    name, info = find(args[1])
+    info['state'] = 'finished'
+    (root / name).write_text(json.dumps(info)); print('{}')
 elif cmd in ('wait', 'send', 'rm'): print('{}')
 else: sys.exit(99)
 '''
@@ -97,6 +110,41 @@ class LeadTests(unittest.TestCase):
         self.assertIn('idle', self.script('status.sh').stdout)
         self.assertFalse((wt / '.herdr-watcher.pid').exists())
 
+    def test_spawn_starts_a_watcher_for_the_lead_before_the_first_prompt(self):
+        self.spawn()
+        calls = self.calls()
+        runs = [c for c in calls if c[0] == 'run']
+        self.assertEqual(len(runs), 2)
+        watcher = runs[1]
+        self.assertEqual(watcher[:3], ['run', '--bg', '--no-parent'])
+        self.assertIn('--rm', watcher)
+        self.assertIn('dotfiles.watcher=fix', watcher)
+        self.assertIn('lw-fix', watcher)
+        self.assertIn('watch.py', watcher[-1])
+        self.assertIn('--slug fix', watcher[-1])
+        self.assertLess(calls.index(runs[1]), calls.index(['send', 't42', self.brief.read_text().rstrip()]))
+        again = self.script('watch.sh', 'fix').stdout
+        self.assertIn('already running', again)
+        self.assertEqual(len([c for c in self.calls() if c[0] == 'run']), 2)
+
+    def test_no_watcher_without_a_lead_terminal_but_it_can_be_pointed_later(self):
+        env = {k: v for k, v in self.env.items() if k != 'HC_TERMINAL_ID'}
+        result = self.script('spawn.sh', '--slug', 'fix', '--brief', str(self.brief), '--base', 'chosen-base', env=env)
+        self.assertIn('nobody is told', result.stderr)
+        self.assertEqual(len([c for c in self.calls() if c[0] == 'run']), 1)
+        self.script('watch.sh', 'fix', '--lead', 't9z')
+        self.assertEqual(json.loads((self.root / 'state/fix.json').read_text())['lead']['terminal'], 't9z')
+        self.assertEqual(len([c for c in self.calls() if c[0] == 'run']), 2)
+
+    def test_base_36_hc_addresses_are_local_terminals(self):
+        self.env['FAKE_ADDRESS'] = 't3s'
+        out = self.spawn()
+        self.assertNotIn('WARN', out.stderr)
+        self.assertEqual([c for c in self.calls() if c[0] == 'send'], [['send', 't3s', self.brief.read_text().rstrip()]])
+        self.script('prompt.sh', 'fix', '--text', 'again')
+        self.script('close.sh', 'fix')
+        self.assertIn(['kill', 't3s'], self.calls())
+
     def test_prompt_not_repeated(self):
         self.spawn()
         self.script('prompt.sh', 'fix', '--text', 'follow up')
@@ -130,7 +178,9 @@ class LeadTests(unittest.TestCase):
         self.assertTrue(Path(state['worktreePath']).is_dir())
         self.git('show-ref', '--verify', 'refs/heads/worktree/fix')
         self.assertFalse((self.root / 'state/fix.json').exists())
-        self.assertEqual([c[0] for c in self.calls() if c[0] in ('kill', 'rm')], ['kill', 'rm'])
+        # its completion watcher goes first, so closing is not reported to the lead as an exit
+        self.assertEqual([c[:2] for c in self.calls() if c[0] in ('kill', 'rm')],
+                         [['kill', 't43'], ['rm', 't43'], ['kill', 't42'], ['rm', 't42']])
 
     def test_close_refuses_wrong_terminal_even_force(self):
         self.spawn()

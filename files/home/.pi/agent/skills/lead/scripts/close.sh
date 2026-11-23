@@ -51,6 +51,13 @@ if ! jq -e --arg slug "$SLUG" --arg cwd "$WT" '.cwd == $cwd and .labels["dotfile
   echo "refuse: terminal ownership/cwd differs from worker state" >&2
   exit 1
 fi
+# Our own completion watcher first, so closing the worker is not reported to the lead as an exit.
+WATCHER="$(watcher_terminal "$SLUG" || true)"
+if [[ -n "$WATCHER" ]]; then
+  hc kill "$WATCHER" >/dev/null 2>&1 || true
+  hc wait "$WATCHER" --timeout 15 >/dev/null 2>&1 || true   # kill returns before the program is gone
+  hc rm "$WATCHER" >/dev/null 2>&1 || true
+fi
 if [[ "$(jq -r '.state' <<<"$INFO")" == live ]]; then
   hc kill "$TERMINAL" >/dev/null
 fi

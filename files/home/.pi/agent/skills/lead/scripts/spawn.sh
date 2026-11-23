@@ -96,11 +96,26 @@ CREATE_OUT="$(hc run --bg --no-parent --name "$SLUG" --cwd "$WT_PATH" \
 TERMINAL="$(jq -er '.address' <<<"$CREATE_OUT")"
 write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD"
 
-hc wait "$TERMINAL" --timeout 60 >/dev/null
-READY="$(hc get "$TERMINAL")"
-if ! jq -e '.state == "live" and .status.app == "pi" and (.status.state == "idle" or .status.state == "done")' <<<"$READY" >/dev/null; then
-  echo "worker not ready; inspect hc read $TERMINAL before sending its brief" >&2
+# hc wait ends when Pi first reports; a second wait covers a report that was not yet "idle" (still starting).
+READY=""
+for _ in 1 2 3; do
+  hc wait "$TERMINAL" --timeout 60 >/dev/null || true
+  READY="$(hc get "$TERMINAL")"
+  if jq -e '.state == "live" and .status.app == "pi" and (.status.state == "idle" or .status.state == "done")' <<<"$READY" >/dev/null; then
+    break
+  fi
+  READY=""
+done
+if [[ -z "$READY" ]]; then
+  echo "worker not ready (status: $(hc get "$TERMINAL" | jq -c '.status')); inspect hc read $TERMINAL before sending its brief" >&2
   exit 1
+fi
+
+# Before the first prompt, so no turn can end unseen. A failure here never blocks the worker.
+if [[ -n "$LEAD_TERMINAL" ]]; then
+  "$SCRIPT_DIR/watch.sh" "$SLUG" || echo "WARN: no completion watcher; run watch.sh ${SLUG} or check status.sh yourself" >&2
+else
+  echo "WARN: spawned outside an hc terminal, so nobody is told when ${SLUG} finishes; run: watch.sh ${SLUG} --lead <your HC_TERMINAL_ID>" >&2
 fi
 
 PROMPT_RC=0

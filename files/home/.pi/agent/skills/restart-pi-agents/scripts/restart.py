@@ -107,7 +107,7 @@ def preflight(info):
     if info.get('agent', app) != 'pi':
         raise RuntimeError(MANUAL_LAUNCHER)
     options = launch_options(info)
-    if info.get('state') != 'live' or not info.get('cwd') or not re.fullmatch(r't[0-9]+', info['address']):
+    if info.get('state') != 'live' or not info.get('cwd') or not re.fullmatch(r't[0-9a-z]+', info['address']):
         raise RuntimeError('Not a live local Pi terminal with a known cwd; restart manually')
     if info.get('name') and not re.fullmatch('[a-z0-9_-]{1,32}', info['name']):
         raise RuntimeError('Invalid hc terminal name; refusing to quit')

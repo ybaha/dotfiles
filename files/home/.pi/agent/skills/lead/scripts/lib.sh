@@ -1,6 +1,9 @@
 # Shared helpers for lead worktree scripts.
 # shellcheck shell=bash
 
+# hc addresses are base 36 (t7, t2h, t3s); a machine/ prefix marks another machine.
+LOCAL_TERMINAL_RE='^t[0-9a-z]+$'
+
 state_dir() {
   printf '%s' "${WORKTREE_WATCHERS_DIR:-$HOME/.pi/agent/state/worktree-watchers}"
 }
@@ -43,14 +46,14 @@ agent_name_exists() {
 terminal_for_state() {
   local terminal slug inventory replacement
   terminal="$(jq -r '.terminal // empty' "$1")"
-  [[ "$terminal" =~ ^t[0-9]+$ ]] || { echo "state has no local hc terminal; migrate legacy state manually" >&2; return 1; }
+  [[ "$terminal" =~ $LOCAL_TERMINAL_RE ]] || { echo "state has no local hc terminal; migrate legacy state manually" >&2; return 1; }
   slug="$(jq -r '.slug' "$1")"
   inventory="$(hc ls)" || return 1
   # A Pi restart changes the address but preserves its unique live name.
   # Callers still verify cwd and dotfiles.worker before any input or close.
   replacement="$(jq -er --arg n "$slug" '[.terminals[] | select(.name == $n and .state == "live")] | if length == 1 then .[0].address elif length == 0 then "" else error("ambiguous worker name") end' <<<"$inventory")" || return 1
   terminal="${replacement:-$terminal}"
-  [[ "$terminal" =~ ^t[0-9]+$ ]] || { echo "refuse non-local hc target" >&2; return 1; }
+  [[ "$terminal" =~ $LOCAL_TERMINAL_RE ]] || { echo "refuse non-local hc target" >&2; return 1; }
   printf '%s' "$terminal"
 }
 
@@ -88,4 +91,18 @@ write_worker_state() {
     '{slug:$slug, terminal:$terminal, worktreePath:$wt, base:$base, repoRoot:$repo,
       space:$slug, spawnedAt:$at, lead:{terminal:$lead, cwd:$cwd}}' >"$tmp"
   mv "$tmp" "${dir}/${slug}.json"
+}
+
+watcher_name() { printf 'lw-%s' "$1"; }
+
+# Address of the live completion watcher of a worker, name from `hc ls` and label from `hc get`
+# (ls omits labels); empty if none.
+watcher_terminal() {
+  local slug="$1" inventory address info
+  inventory="$(hc ls)" || return 2
+  address="$(jq -r --arg n "$(watcher_name "$slug")" '[.terminals[] | select(.name == $n and .state == "live")] | .[0].address // empty' <<<"$inventory")"
+  [[ -n "$address" ]] || return 0
+  info="$(hc get "$address")" || return 2
+  jq -e --arg s "$slug" '.labels["dotfiles.watcher"] == $s' <<<"$info" >/dev/null && printf '%s' "$address"
+  return 0
 }
