@@ -23,6 +23,11 @@ if cmd == 'events':
     for line in (path.read_text().splitlines() if path.exists() else []):
         if line.startswith('{"sleep"'): time.sleep(json.loads(line)['sleep']); continue
         sys.stdout.write(line + '\\n'); sys.stdout.flush()
+elif cmd == 'read':
+    queue = root / 'screens.json'
+    screens = json.loads(queue.read_text()) if queue.exists() else []
+    print(screens.pop(0) if screens else '')
+    queue.write_text(json.dumps(screens))
 elif cmd == 'send':
     flag = root / 'blocked-once'
     if flag.exists():
@@ -108,6 +113,28 @@ class WatchTests(unittest.TestCase):
 
     def test_a_turn_that_resumes_within_the_settle_time_is_one_notice(self):
         self.run_watch([snapshot('idle'), status('working'), status('done'), status('working'), status('done'), status('idle')])
+        self.assertEqual(len(self.sends()), 1)
+
+    def test_no_done_notice_while_background_agents_still_run(self):
+        busy = '● Agents\n└─ ⠏ worker-sol (twin) task\n──────\nClaude / sonnet · medium   Ctx 3%\nUsage  Codex 95%\n2 running agents\n[hc] incomplete'
+        (self.root / 'screens.json').write_text(json.dumps([busy]))
+        pause = {'sleep': 0.6}
+        # turn 1 ends with agents running: silent; it resumes and its next done (screen clear) is announced
+        self.run_watch([snapshot('idle'), status('working'), status('done'), pause, status('working'), status('done')], settle='0.2')
+        sends = self.sends()
+        self.assertEqual(len(sends), 1)
+        self.assertNotIn('running agent', sends[0][2])
+
+    def test_one_running_agent_counts_and_a_worker_that_never_resumes_still_gets_its_exit_notice(self):
+        (self.root / 'screens.json').write_text(json.dumps(['1 running agent']))
+        self.run_watch([snapshot('idle'), status('working'), status('done'), {'sleep': 0.6}, finished()], settle='0.2')
+        sends = self.sends()
+        self.assertEqual(len(sends), 1)
+        self.assertIn('has exited', sends[0][2])
+
+    def test_agent_words_elsewhere_on_the_screen_do_not_hold_a_notice(self):
+        (self.root / 'screens.json').write_text(json.dumps(['I will run 2 running agents tests\nthe footer\n0 running agents']))
+        self.run_watch([snapshot('idle'), status('working'), status('done')])
         self.assertEqual(len(self.sends()), 1)
 
     def test_each_turn_gets_its_own_single_notice(self):
