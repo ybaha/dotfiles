@@ -5,7 +5,7 @@ description: Run one lead session that spawns and reviews labeled hc worktree wo
 
 # Lead (worktree workers)
 
-One Pi session plans work, spawns isolated worktree workers, reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts: `~/.pi/agent/skills/lead/scripts/{spawn.sh,prompt.sh,status.sh,watch.sh,close.sh}`.
+One Pi session plans work, spawns isolated worktree workers, reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts: `~/.pi/agent/skills/lead/scripts/{spawn.sh,prompt.sh,status.sh,stop.sh,watch.sh,close.sh}`.
 
 ## 1. Role
 
@@ -22,10 +22,12 @@ You manage; you do not write product code in the base repo worktree. One writer 
 ```bash
 ~/.pi/agent/skills/lead/scripts/spawn.sh \
   --slug <kebab≤16> --brief <file> \
-  [--repo <root>] [--base <branch>] \
+  [--repo <root>] [--repo-name <name>] [--base <branch>] \
   [--model <id>]  # default claude-bridge/claude-sonnet-5-5:medium \
-  [--setup "cmd"]
+  [--setup "cmd"] [--no-watch]
 ```
+
+`--repo-name` defaults to the repo basename; generic names like `src` use the parent directory. Setup output goes to `~/.pi/agent/state/worktree-setup/<slug>.log` and is never printed.
 
 Build the brief from `templates/worker-brief.md`. If `<repo>/.herdr/worktree-setup.sh` exists, `spawn.sh` runs it in the new worktree (copy env, install deps, etc.) — never log env contents.
 
@@ -58,9 +60,15 @@ Follow `templates/review-checklist.md`. Send corrections via:
 
 ## 6. Integrate
 
+**Pre-merge ownership gate:** `git diff --name-only <base>...worktree/<slug>` must match the brief's assigned files; stop and ask on anything outside ownership. After merge, diff against the integration base and confirm no other lane's work was reverted (past merges deleted other lanes' specs/files).
+
 Merge `worktree/<slug>` into base with `git merge --no-ff`. Rerun full checks and production build on combined code. Ask the user before push or deploy. Watch web/API deploy compatibility when services ship separately.
 
-## 7. Close
+Worker final reports: **verified / failed / skipped / environment-dependent**, with exact commands and base branch.
+
+## 7. Stop and close
+
+Interrupt: `stop.sh <slug> [--grace S]` (wait, then tell the lead to `close.sh` or kill). `status.sh` flags **LONG-RUNNING** when elapsed minutes exceed `LEAD_MAX_WORK_MINUTES` (default 90). If a worker ignores `stop.sh`, close its terminal; before spawning a replacement, check whether the branch is already merged.
 
 ```bash
 ~/.pi/agent/skills/lead/scripts/close.sh <slug> [--force]

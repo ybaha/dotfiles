@@ -8,11 +8,15 @@ Audited 2026-10-13 against installed Pi 1.1.0 and `@tintinweb/pi-subagents@0.21.
 
 | Type | Pinned model / thinking | Scope |
 |---|---|---|
-| `scout` | `openai-codex/gpt-6-luna` / medium | Fast codebase reconnaissance; compressed paths, types, data flow, and a starting point. No edits; inspection shell allowed. |
-| `delegate` | `openai-codex/gpt-6-luna` / medium | Bounded general tasks; can edit, but is not a substitute for approved Composer implementation. |
-| `worker` | `cursor-ide/composer-2.5` / high | Single-writer implementation of a concrete approved scope. Stop on new unapproved architecture/product decisions. |
-| `reviewer` | `openai-codex/gpt-6.1-sol` / high | Fresh evidence-backed review. No shell or writes; supervisor runs requested commands. |
-| `oracle` | `openai-codex/gpt-6.1-sol` / high | Inherited-context decision-consistency advisor. Inspection shell allowed; no writes. |
+| `scout` | Luna / medium | Fast recon; no edits. |
+| `delegate` | Luna / medium | Bounded tasks; not Composer implementation. |
+| `worker` | Composer 2.5 / high | Single-writer implementation; stop on unapproved product/architecture shifts. |
+| `worker-sol` | Sol / high | Implementation when Composer is unavailable or explicitly chosen. |
+| `reviewer-sonnet` | Sonnet / high | Default review; read-only, supervisor runs proof. |
+| `reviewer` | Sol / high | Alternate reviewer; watch Codex quota. |
+| `oracle` | Sol / high | Inherited-context advisor; inspection shell, no writes. |
+| `artist` | Sol / high | Procedural SVG/scene art; single writer. |
+| `artist-opus` | Opus / high | Heavier art pass when Sonnet/Sol is not enough. |
 
 Every definition disables skills and extensions. Supply the relevant workflow requirements in the handoff; do not assume a child will discover or execute the parent's skill. Scout replaces the default system prompt; the others append. Oracle explicitly inherits context; the other definitions do not require inheritance.
 
@@ -20,7 +24,7 @@ Every definition disables skills and extensions. Supply the relevant workflow re
 
 ## Current guardrails and caveats
 
-- `disableDefaultAgents: true`, `fallbackSubagent: "none"`: use the five defined roles; unknown types do not silently become another agent.
+- `disableDefaultAgents: true`, `fallbackSubagent: "none"`: use only defined roles in `agents/*.md`; unknown types do not silently become another agent.
 - `maxSubagentDepth: 1`: no grandchildren. The main session owns all decomposition and integration.
 - `workflowsEnabled: false`: deterministic `SubagentWorkflow` orchestration is not exposed. No need to enable it for ordinary Agent calls.
 - `backgroundByDefault: true`: an Agent call with no explicit background flag returns an ID immediately; the child continues and notifies on completion. Explicitly set `run_in_background: true` for independent work. Continue useful work or give a short status and yield; do not block with `get_subagent_result(wait: true)` just to wait. Use `false` only for a genuine immediate dependency when no useful parallel work can proceed. A caller or agent frontmatter can still explicitly request blocking.
@@ -61,7 +65,7 @@ Use fresh briefs for new independent work. Resume when preserving costly child-l
 
 ## Lead + worktree workers
 
-For durable parallel branches with one supervisor, use [`/skill:lead`](../../files/home/.pi/agent/skills/lead/SKILL.md) (scripts under `skills/lead/scripts/`). It creates git worktrees and labeled hc Pi terminals (`--bg --no-parent`). Registration stays in `~/.pi/agent/state/worktree-watchers/<slug>.json` for compatibility, but records `terminal` and `lead.terminal` addresses rather than pane IDs; no watcher process is spawned. Use the scripts' `status.sh` / `prompt.sh`, `hc get/read`, and `hc wait` when an immediate dependency requires it. The legacy `worktree-lead` footer/follow-up extension and `/workers` command are disabled on hc; status comes from Pi's OSC reports. Closing approved workers retains their worktree and branch. See [HC.md](HC.md) for labels and migration boundaries. Do not use waiter subagents to block on finish — they waste tokens and still miss events; subagent frontmatter model pins ignore caller overrides anyway (see above).
+For durable parallel branches with one supervisor, use [`/skill:lead`](../../files/home/.pi/agent/skills/lead/SKILL.md) (scripts under `skills/lead/scripts/`). It creates git worktrees and labeled hc Pi terminals (`--bg --no-parent`). `spawn.sh` starts a small hc watcher terminal `lw-<slug>` by default (`--no-watch` skips it) that notifies the lead on worker completion; registration is `~/.pi/agent/state/worktree-watchers/<slug>.json` (`terminal`, `lead.terminal` addresses). Use `status.sh` / `prompt.sh`, `hc get/read`, and `hc wait` when an immediate dependency requires it. The legacy `worktree-lead` footer and `/workers` are disabled on hc. Closing approved workers retains worktree and branch. See [HC.md](HC.md). Do not use waiter subagents to block on finish.
 
 ## Sync and maintenance
 
