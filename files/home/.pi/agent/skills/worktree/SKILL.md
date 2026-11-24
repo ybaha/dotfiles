@@ -23,6 +23,8 @@ Read `hc --skill`; require `hc`, `git`, `jq`, `python3`, and caller-resolved `pi
   --base <base-branch> --model 'cursor-ide/composer-2.5:high'
 ```
 
+Add `--no-watch` for a chat, advisor, coaching or other conversational agent. By default `spawn.sh` also starts a watcher terminal `lw-<slug>` that sends the spawning session one line after every worker turn, which is only wanted for implementation or planning workers the spawner will review.
+
 This runs `git worktree add -b worktree/<slug> ~/.herdr/worktrees/<repo>/<slug> <base>`, optionally runs the reviewed repository `.herdr/worktree-setup.sh`, and launches Pi using `hc run --bg --no-parent`. Labels `herdr.space=<slug>`, `herdr.tab=<slug>:t1`, `ovis.workspace=<slug>`, `ovis.tab=worker`, `ovis.pane=<slug>` make it visible in Ovis/herdr-app. `dotfiles.worker=<slug>` identifies script-owned workers. The caller's Pi bin is prepended to PATH so the core need not see nvm/mise.
 
 The script records `terminal`, cwd, branch/base, repository and lead terminal in `~/.pi/agent/state/worktree-watchers/<slug>.json`. This compatibility state directory does **not** imply a watcher process. It waits once for Pi readiness, checks status, then sends the brief once. If readiness or delivery is uncertain, inspect `hc read <terminal>`; never blindly resend or force through a dialog.
@@ -46,5 +48,5 @@ No argv starts the machine's shell. Do not arrange windows or change focus; that
 - Read: `hc get <t>`, `hc read --lines 80 <t>`; attach for a human: `hc attach <t>`.
 - Prompt: sibling `lead/scripts/prompt.sh <slug> --file <brief>` (one send, no automatic retry).
 - On-demand status: sibling `lead/scripts/status.sh`; for a genuine immediate dependency: `hc wait <t>`. Do independent work or yield instead of polling or opening waiter agents.
-- hc observes Pi status directly (OSC 7501). Legacy socket reporters, watcher footer and `/workers` notifications are disabled on hc. `scripts/herdr-watch.py` keeps its compatibility filename but is only an on-demand hc read/optional wait command; it is not spawned.
+- hc observes Pi status directly (OSC 7501). Legacy socket reporters, watcher footer and `/workers` notifications are disabled on hc; the `lw-<slug>` watcher that `spawn.sh` starts is separate and is skipped with `--no-watch`. `scripts/herdr-watch.py` keeps its compatibility filename but is only an on-demand hc read/optional wait command; it is not spawned.
 - Close only explicitly approved workers with sibling `lead/scripts/close.sh <slug>`. It checks ownership/merge/dirty state, removes the terminal and registration, and **retains the worktree and branch**. Never move/delete existing `~/.herdr/worktrees` directories in this migration.

@@ -33,7 +33,7 @@ Default model is overridable; `delegate` and `scout` subagent frontmatter pins s
 
 ## 4. Wait
 
-Do not poll, sleep-loop, or start waiter subagents. You are told: `spawn.sh` starts a small watcher terminal `lw-<slug>` (own `watch` tab in the worker's workspace) that follows the worker's hc events and sends YOU one line, once per turn, with `hc send`:
+Pass `--no-watch` to `spawn.sh` for conversational agents (chat, advisor, coach) that should not report back to you; they then get no watcher and no `[lead-watch]` lines. Otherwise: do not poll, sleep-loop, or start waiter subagents. You are told: `spawn.sh` starts a small watcher terminal `lw-<slug>` (own `watch` tab in the worker's workspace) that follows the worker's hc events and sends YOU one line, once per turn, with `hc send`:
 
 ```text
 [lead-watch] worker <slug> (<terminal>) is done; report: hc read --lines 80 <terminal>. worktree/<slug> is N commit(s) ahead of <base>; M uncommitted file(s).

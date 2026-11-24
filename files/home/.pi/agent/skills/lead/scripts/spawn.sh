@@ -11,6 +11,7 @@ REPO=""
 BASE=""
 MODEL="claude-bridge/claude-sonnet-5-5:medium"
 SETUP=""
+WATCH=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -20,14 +21,15 @@ while [[ $# -gt 0 ]]; do
     --base) BASE="${2:?}"; shift 2 ;;
     --model) MODEL="${2:?}"; shift 2 ;;
     --setup) SETUP="${2:?}"; shift 2 ;;
+    --no-watch) WATCH=0; shift ;;
     -h|--help)
-      usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--base BRANCH] [--model ID] [--setup CMD]"
+      usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]"
       ;;
-    *) usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--base BRANCH] [--model ID] [--setup CMD]" ;;
+    *) usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]" ;;
   esac
 done
 
-[[ -n "$SLUG" && -n "$BRIEF" ]] || usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--base BRANCH] [--model ID] [--setup CMD]"
+[[ -n "$SLUG" && -n "$BRIEF" ]] || usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]"
 validate_slug "$SLUG"
 [[ -f "$BRIEF" ]] || { echo "brief file not found: $BRIEF" >&2; exit 2; }
 
@@ -112,7 +114,9 @@ if [[ -z "$READY" ]]; then
 fi
 
 # Before the first prompt, so no turn can end unseen. A failure here never blocks the worker.
-if [[ -n "$LEAD_TERMINAL" ]]; then
+if [[ "$WATCH" == 0 ]]; then
+  echo "no completion watcher (--no-watch): ${SLUG} will not report back; use status.sh or hc read ${TERMINAL}" >&2
+elif [[ -n "$LEAD_TERMINAL" ]]; then
   "$SCRIPT_DIR/watch.sh" "$SLUG" || echo "WARN: no completion watcher; run watch.sh ${SLUG} or check status.sh yourself" >&2
 else
   echo "WARN: spawned outside an hc terminal, so nobody is told when ${SLUG} finishes; run: watch.sh ${SLUG} --lead <your HC_TERMINAL_ID>" >&2
