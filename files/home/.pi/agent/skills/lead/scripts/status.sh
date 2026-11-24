@@ -61,7 +61,28 @@ last_watch_line() {
   echo "${status} ${time_part}"
 }
 
-printf "%-16s %-24s %5s %5s %6s\n" "SLUG" "LAST" "AHEAD" "DIRTY" "MERGED"
+worker_last_line() {
+  local info="$1"
+  local last state status_ms now_ms mins max_mins
+  last="$(jq -r 'if .state == "finished" then "exited" else (.status.state // "unknown") end' <<<"$info")"
+  state="$(jq -r '.status.state // empty' <<<"$info")"
+  status_ms="$(jq -r '.status_ms // empty' <<<"$info")"
+  if [[ -n "$state" && -n "$status_ms" && "$status_ms" =~ ^[0-9]+$ ]]; then
+    now_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
+    mins=$(( (now_ms - status_ms) / 60000 ))
+    [[ "$mins" -lt 0 ]] && mins=0
+    last="${state} ${mins}m"
+    if [[ "$state" == "working" ]]; then
+      max_mins="${LEAD_MAX_WORK_MINUTES:-90}"
+      if (( mins > max_mins )); then
+        last="${state} ${mins}m LONG-RUNNING"
+      fi
+    fi
+  fi
+  printf '%s' "$last"
+}
+
+printf "%-16s %-32s %5s %5s %6s\n" "SLUG" "LAST" "AHEAD" "DIRTY" "MERGED"
 found=0
 
 for f in "${FILES[@]}"; do
@@ -75,7 +96,7 @@ for f in "${FILES[@]}"; do
   base="$BASE"
 
   if [[ -z "$wt" || ! -d "$wt" ]]; then
-    printf "%-16s %-24s %5s %5s %6s\n" "$slug" "gone" "—" "—" "—"
+    printf "%-16s %-32s %5s %5s %6s\n" "$slug" "gone" "—" "—" "—"
     continue
   fi
 
@@ -93,17 +114,13 @@ for f in "${FILES[@]}"; do
     merged="yes"
   fi
 
-  terminal="$(jq -r '.terminal // empty' "$f")"
-  if [[ -n "$terminal" ]]; then
-    if terminal="$(terminal_for_state "$f" 2>/dev/null)" && info="$(hc get "$terminal" 2>/dev/null)"; then
-      last="$(jq -r 'if .state == "finished" then "exited" else (.status.state // "unknown") end' <<<"$info")"
-    else
-      last="unavailable"
-    fi
-  else
+  last="unavailable"
+  if terminal="$(terminal_for_state "$f" 2>/dev/null || true)" && [[ -n "$terminal" ]] && info="$(hc get "$terminal" 2>/dev/null)"; then
+    last="$(worker_last_line "$info")"
+  elif [[ -z "$(jq -r '.terminal // empty' "$f")" ]]; then
     last="legacy: $(last_watch_line "$log")"
   fi
-  printf "%-16s %-24s %5s %5s %6s\n" "$slug" "$last" "$ahead" "$dirty" "$merged"
+  printf "%-16s %-32s %5s %5s %6s\n" "$slug" "$last" "$ahead" "$dirty" "$merged"
 done
 
 [[ "$found" -eq 1 ]] || echo "no workers"

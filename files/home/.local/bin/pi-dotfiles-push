@@ -10,19 +10,31 @@ mkdir -p "$(dirname "$LOG")"
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG"; }
 
+secret_path_re='(auth\.json|telegram-bot-token|chief\.sqlite|(^|/)id_|\.env|credentials|token|\.pem$)'
+secret_content_re='(BEGIN (RSA |OPENSSH |EC )?PRIVATE KEY|sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,}|github_pat_)'
+
+refuse_outgoing_secrets() {
+	local range="origin/$BRANCH..HEAD"
+	local paths
+	paths="$(git diff --name-only "$range" 2>/dev/null || true)"
+	if [[ -n "$paths" ]] && grep -qiE "$secret_path_re" <<<"$paths"; then
+		log "FAIL outgoing commit contains secret-like path; refusing to push"
+		exit 1
+	fi
+	if git diff "$range" 2>/dev/null | grep -qiE "$secret_content_re"; then
+		log "FAIL outgoing diff contains secret-like content; refusing to push"
+		exit 1
+	fi
+}
+
 cd "$REPO" || { log "FAIL repo missing: $REPO"; exit 1; }
 
 current="$(git branch --show-current)"
 [ "$current" = "$BRANCH" ] || { log "SKIP on branch $current (expected $BRANCH)"; exit 0; }
 
-# Secrets and runtime state must never be pushed.
-if git diff --cached --name-only | grep -qiE '(auth\.json|telegram-bot-token|chief\.sqlite|\.env$|\.env\.local)'; then
-	log "FAIL staged secret-like file; refusing to push"
-	exit 1
-fi
-
 ahead="$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo 0)"
 [ "$ahead" != "0" ] || { log "SKIP nothing to push"; exit 0; }
+refuse_outgoing_secrets
 log "START ahead=$ahead branch=$BRANCH"
 
 # The agent decides whether the push is safe. It may only push commits that are already made.
@@ -53,16 +65,14 @@ If the tests fail or the diff looks wrong, do NOT push; report the problem inste
 	else
 		log "AGENT failed or timed out (see $LOG.agent)"
 	fi
+else
+	log "FAIL pi not found; refusing to push without agent review"
+	exit 1
 fi
 
-# Fallback: the commit was already reviewed before this job was scheduled, so a plain push is safe.
 if [ "$push_ok" != "1" ]; then
-	if git push origin "$BRANCH" >>"$LOG" 2>&1; then
-		log "FALLBACK pushed $BRANCH"
-	else
-		log "FAIL push failed"
-		exit 1
-	fi
+	log "FAIL agent review did not complete; not pushing"
+	exit 1
 fi
 
 log "DONE $(git rev-parse --short HEAD) origin/$BRANCH=$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo '?')"

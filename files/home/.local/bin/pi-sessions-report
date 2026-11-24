@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Read-only summary of ~/.pi/agent/sessions (never moves or deletes)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+@dataclass
+class DirStat:
+    name: str
+    sessions: int
+    bytes: int
+    newest_mtime: float | None
+    cwd: str | None
+    cwd_missing: bool
+    empty: bool
+
+
+def session_root() -> Path:
+    return Path(os.environ.get("PI_SESSIONS_DIR", Path.home() / ".pi/agent/sessions"))
+
+
+def archive_root() -> Path:
+    return Path(os.environ.get("PI_SESSIONS_ARCHIVE_DIR", Path.home() / ".pi/agent/sessions-archive"))
+
+
+def decode_cwd(encoded: str) -> str | None:
+    if not (encoded.startswith("--") and encoded.endswith("--")):
+        return None
+    body = encoded[2:-2]
+    if not body:
+        return None
+    return "/" + body.replace("-", "/")
+
+
+def read_cwd_from_dir(path: Path) -> str | None:
+    jsonls = sorted(path.glob("*.jsonl"))
+    for jf in jsonls:
+        try:
+            with jf.open(encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if rec.get("type") == "session" and rec.get("cwd"):
+                        return str(rec["cwd"])
+        except (OSError, json.JSONDecodeError):
+            continue
+    guess = decode_cwd(path.name)
+    return guess
+
+
+def scan_sessions(root: Path) -> list[DirStat]:
+    stats: list[DirStat] = []
+    if not root.is_dir():
+        return stats
+    for child in sorted(root.iterdir()):
+        if not child.is_dir():
+            continue
+        jsonls = list(child.glob("*.jsonl"))
+        total = 0
+        newest: float | None = None
+        for jf in jsonls:
+            try:
+                st = jf.stat()
+            except OSError:
+                continue
+            total += st.st_size
+            if newest is None or st.st_mtime > newest:
+                newest = st.st_mtime
+        cwd = read_cwd_from_dir(child)
+        cwd_missing = bool(cwd and not Path(cwd).exists())
+        stats.append(
+            DirStat(
+                name=child.name,
+                sessions=len(jsonls),
+                bytes=total,
+                newest_mtime=newest,
+                cwd=cwd,
+                cwd_missing=cwd_missing,
+                empty=len(jsonls) == 0,
+            )
+        )
+    return stats
+
+
+def fmt_mtime(ts: float | None) -> str:
+    if ts is None:
+        return "—"
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def fmt_bytes(n: int) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.1f}{unit}" if unit != "B" else f"{n}{unit}"
+        n /= 1024
+    return f"{n:.1f}GiB"
+
+
+def print_table(stats: list[DirStat]) -> None:
+    total_bytes = sum(s.bytes for s in stats)
+    total_sessions = sum(s.sessions for s in stats)
+    print(f"root {session_root()}  dirs={len(stats)}  sessions={total_sessions}  size={fmt_bytes(total_bytes)}")
+    print(f"{'DIR':<42} {'SESS':>5} {'SIZE':>9} {'NEWEST_UTC':>17} {'FLAGS':<24} CWD")
+    for s in stats:
+        flags = []
+        if s.empty:
+            flags.append("empty")
+        if s.cwd_missing:
+            flags.append("cwd-gone")
+        flag_s = ",".join(flags) if flags else "—"
+        cwd = s.cwd or "?"
+        if len(cwd) > 48:
+            cwd = "…" + cwd[-47:]
+        print(
+            f"{s.name:<42} {s.sessions:>5} {fmt_bytes(s.bytes):>9} {fmt_mtime(s.newest_mtime):>17} {flag_s:<24} {cwd}"
+        )
+
+
+def print_archive_plan(stats: list[DirStat]) -> None:
+    dest = archive_root()
+    candidates = [s for s in stats if s.empty or s.cwd_missing]
+    if not candidates:
+        print("archive-plan: nothing to suggest")
+        return
+    print(f"archive-plan (dry-run): would move {len(candidates)} dir(s) under {dest}/")
+    for s in candidates:
+        reason = "empty" if s.empty else "cwd missing"
+        print(f"  {s.name}  ({reason})  ->  {dest / s.name}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--archive-plan",
+        action="store_true",
+        help="List dirs that could be archived (no filesystem changes)",
+    )
+    args = parser.parse_args()
+    root = session_root()
+    stats = scan_sessions(root)
+    print_table(stats)
+    if args.archive_plan:
+        print()
+        print_archive_plan(stats)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

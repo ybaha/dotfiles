@@ -43,45 +43,57 @@ fi
 
 tmpdir=$(mktemp -d)
 fake_uname_dir=$(linux_path)
+REAL_HOME="$HOME"
+ORIG_PATH="$PATH"
+min_path="$fake_uname_dir:/usr/bin:/bin"
 trap 'rm -rf "$tmpdir" "$fake_uname_dir"' EXIT
 
-export HOME="$tmpdir"
-export PATH="$fake_uname_dir:$PATH"
+export HOME="$tmpdir/home"
+mkdir -p "$HOME"
+export PATH="$min_path"
 
-out=$("$INSTALL" --dry-run --omarchy-baseline 2>&1)
+out=$("$INSTALL" --dry-run 2>&1)
 assert "dry-run prints link lines" grep -q 'link.*\.zshrc' <<<"$out"
-assert "dry-run prints local.zsh create" grep -q 'create.*local.zsh' <<<"$out"
-assert "dry-run no home mutation" test ! -e "$tmpdir/.zshrc"
-assert "dry-run no backup dir" test ! -d "$tmpdir/.dotfiles-backups"
+assert "dry-run links local.zsh example" grep -q 'local.zsh.example' <<<"$out"
+assert "dry-run no home mutation" test ! -e "$HOME/.zshrc"
+assert "dry-run no backup dir" test ! -d "$HOME/.dotfiles-backups"
 
-printf 'legacy\n' >"$tmpdir/.zshrc"
-"$INSTALL" --omarchy-baseline >/dev/null
-assert "zshrc is symlink" test -L "$tmpdir/.zshrc"
-assert "backup created" test -n "$(find "$tmpdir/.dotfiles-backups" -name .zshrc -print -quit 2>/dev/null || true)"
+printf 'legacy\n' >"$HOME/.zshrc"
+"$INSTALL" >/dev/null
+assert "zshrc is symlink" test -L "$HOME/.zshrc"
+assert "backup created" test -n "$(find "$HOME/.dotfiles-backups" -name .zshrc -print -quit 2>/dev/null || true)"
 
-second=$("$INSTALL" --omarchy-baseline 2>&1)
+second=$("$INSTALL" 2>&1)
 assert "idempotent unchanged zshrc" grep -q 'unchanged.*\.zshrc' <<<"$second"
-assert "no gitconfig link" test ! -e "$tmpdir/.gitconfig"
-assert "no pi settings link" test ! -e "$tmpdir/.pi/agent/settings.json"
-assert "local.zsh created once" test -f "$tmpdir/.config/zsh/local.zsh"
+assert "local.zsh created once" test -f "$HOME/.config/zsh/local.zsh"
+
+pi_home=$(mktemp -d)
+mkdir -p "$pi_home"
+pi_out=$(env HOME="$pi_home" PATH="$min_path" "$INSTALL" --pi-only 2>&1)
+assert "pi-only links AGENTS.md" grep -q 'link.*\.pi/agent/AGENTS.md' <<<"$pi_out"
+assert "pi-only links pi-dotfiles-push" grep -q 'pi-dotfiles-push' <<<"$pi_out"
+assert "pi-only skips zshrc" test ! -e "$pi_home/.zshrc"
+pi_second=$(env HOME="$pi_home" PATH="$min_path" "$INSTALL" --pi-only 2>&1)
+assert "pi-only idempotent" grep -q 'unchanged.*AGENTS.md' <<<"$pi_second"
 
 set +e
-"$INSTALL" --omarchy-baseline --pi-only >/dev/null 2>&1
+env HOME="$pi_home" PATH="$min_path" "$INSTALL" --pi-only --packages >/dev/null 2>&1
 rc=$?
 set -e
-assert "omarchy+pi-only rejected" test "$rc" -eq 2
+assert "pi-only+packages rejected" test "$rc" -eq 2
 
-if [[ "$(uname -s)" == Darwin ]]; then
-  set +e
-  env -i HOME="$tmpdir" PATH="/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALL" --omarchy-baseline >/dev/null 2>&1
-  rc=$?
-  set -e
-  assert "omarchy rejected on real Darwin uname" test "$rc" -eq 2
+pi_path="${REAL_HOME}/.local/share/mise/shims:${REAL_HOME}/.local/bin:${ORIG_PATH}"
+if env HOME="$REAL_HOME" PATH="$pi_path" node -e "import('$ROOT/tests/pi-test-runtime.mjs').then((m) => m.resolvePiRoot())" >/dev/null 2>&1; then
+  assert "pi worktree-lead unit tests" env HOME="$REAL_HOME" PATH="$pi_path" node --test "$ROOT/tests/pi-worktree-lead.test.mjs"
+else
+  echo "skip pi worktree-lead (Pi runtime not installed)"
 fi
 
-assert "pi worktree-lead unit tests" node --test "$ROOT/tests/pi-worktree-lead.test.mjs"
-
 assert "lead close state fallback" bash "$ROOT/tests/lead-close-fallback.sh"
+assert "pi-dotfiles-push refuses agent failure" bash "$ROOT/tests/pi-dotfiles-push-no-fallback.sh"
+
+chmod +x "$ROOT/files/home/.local/bin/pi-sessions-report" 2>/dev/null || true
+assert "pi-sessions-report runs" "$ROOT/files/home/.local/bin/pi-sessions-report" >/dev/null
 
 if [[ "$FAIL" -gt 0 ]]; then
   echo "$PASS passed, $FAIL failed" >&2
