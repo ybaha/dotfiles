@@ -8,6 +8,7 @@ source "$SCRIPT_DIR/lib.sh"
 SLUG=""
 BRIEF=""
 REPO=""
+REPO_NAME=""
 BASE=""
 MODEL="claude-bridge/claude-sonnet-5-5:medium"
 SETUP=""
@@ -18,18 +19,19 @@ while [[ $# -gt 0 ]]; do
     --slug) SLUG="${2:?}"; shift 2 ;;
     --brief) BRIEF="${2:?}"; shift 2 ;;
     --repo) REPO="${2:?}"; shift 2 ;;
+    --repo-name) REPO_NAME="${2:?}"; shift 2 ;;
     --base) BASE="${2:?}"; shift 2 ;;
     --model) MODEL="${2:?}"; shift 2 ;;
     --setup) SETUP="${2:?}"; shift 2 ;;
     --no-watch) WATCH=0; shift ;;
     -h|--help)
-      usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]"
+      usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]"
       ;;
-    *) usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]" ;;
+    *) usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]" ;;
   esac
 done
 
-[[ -n "$SLUG" && -n "$BRIEF" ]] || usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]"
+[[ -n "$SLUG" && -n "$BRIEF" ]] || usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]"
 validate_slug "$SLUG"
 [[ -f "$BRIEF" ]] || { echo "brief file not found: $BRIEF" >&2; exit 2; }
 
@@ -58,7 +60,19 @@ else
   [[ "$rc" -eq 1 ]] || { echo "hc inventory failed; no worktree created" >&2; exit 1; }
 fi
 
-REPO_NAME="$(basename "$REPO")"
+resolve_repo_name() {
+  if [[ -n "$REPO_NAME" ]]; then
+    printf '%s\n' "$REPO_NAME"
+    return
+  fi
+  local base
+  base="$(basename "$REPO")"
+  case "$base" in
+    src|repo|code|app) basename "$(dirname "$REPO")" ;;
+    *) printf '%s\n' "$base" ;;
+  esac
+}
+REPO_NAME="$(resolve_repo_name)"
 WT_PATH="$HOME/.herdr/worktrees/${REPO_NAME}/${SLUG}"
 LEAD_TERMINAL="${HC_TERMINAL_ID:-}"
 LEAD_CWD="$PWD"
@@ -68,17 +82,20 @@ LEAD_CWD="$PWD"
 git -C "$REPO" worktree add -b "worktree/${SLUG}" "$WT_PATH" "$BASE"
 WORKSPACE_ID="$SLUG"
 
-SETUP_LOG="$WT_PATH/.herdr-setup.log"
-: >"$SETUP_LOG"
+SETUP_LOG_DIR="$HOME/.pi/agent/state/worktree-setup"
+mkdir -p "$SETUP_LOG_DIR"
+chmod 700 "$SETUP_LOG_DIR" 2>/dev/null || true
+SETUP_LOG="$SETUP_LOG_DIR/${SLUG}.log"
+( umask 077; : >"$SETUP_LOG" )
 if [[ -f "$REPO/.herdr/worktree-setup.sh" ]]; then
   if ! (cd "$WT_PATH" && REPO_ROOT="$REPO" bash "$REPO/.herdr/worktree-setup.sh" >>"$SETUP_LOG" 2>&1); then
-    tail -20 "$SETUP_LOG" >&2
+    echo "setup failed; log: $SETUP_LOG" >&2
     exit 1
   fi
 fi
 if [[ -n "$SETUP" ]]; then
   if ! (cd "$WT_PATH" && bash -c "$SETUP" >>"$SETUP_LOG" 2>&1); then
-    tail -20 "$SETUP_LOG" >&2
+    echo "setup failed; log: $SETUP_LOG" >&2
     exit 1
   fi
 fi
