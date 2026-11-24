@@ -9,6 +9,8 @@ Use only when a new durable worker/workspace is explicitly requested. For routin
 
 ## Preconditions
 
+**Preflight (put in the brief):** implementation workers verify toolchain and dependencies first (node/pnpm/bun versions, install deps, native modules like sharp/playwright, free ports) and report env failures instead of working around them.
+
 Read `hc --skill`; require `hc`, `git`, `jq`, `python3`, and caller-resolved `pi`. `HC_TERMINAL_ID` identifies the spawning terminal (not a pane). Check repository instructions, dirty state and quota. For implementation verify `cursor-ide/composer-2.5` and the local proxy are available; ask rather than silently change providers.
 
 ## Prompted worker
@@ -20,14 +22,14 @@ Read `hc --skill`; require `hc`, `git`, `jq`, `python3`, and caller-resolved `pi
 ```sh
 ~/.pi/agent/skills/lead/scripts/spawn.sh \
   --slug <slug> --brief <absolute-brief-file> --repo <repo-root> \
-  --base <base-branch> --model 'cursor-ide/composer-2.5:high'
+  [--repo-name <name>] --base <base-branch> --model 'cursor-ide/composer-2.5:high'
 ```
 
 Add `--no-watch` for a chat, advisor, coaching or other conversational agent. By default `spawn.sh` also starts a watcher terminal `lw-<slug>` that sends the spawning session one line after every worker turn, which is only wanted for implementation or planning workers the spawner will review.
 
-This runs `git worktree add -b worktree/<slug> ~/.herdr/worktrees/<repo>/<slug> <base>`, optionally runs the reviewed repository `.herdr/worktree-setup.sh`, and launches Pi using `hc run --bg --no-parent`. Labels `herdr.space=<slug>`, `herdr.tab=<slug>:t1`, `ovis.workspace=<slug>`, `ovis.tab=worker`, `ovis.pane=<slug>` make it visible in Ovis/herdr-app. `dotfiles.worker=<slug>` identifies script-owned workers. The caller's Pi bin is prepended to PATH so the core need not see nvm/mise.
+`--repo-name` overrides the path segment under `~/.herdr/worktrees/` (default: repo basename; generic names like `src` use the parent dir). This runs `git worktree add -b worktree/<slug> ~/.herdr/worktrees/<repo-name>/<slug> <base>`, optionally runs the reviewed repository `.herdr/worktree-setup.sh`, and launches Pi using `hc run --bg --no-parent`. Labels `herdr.space=<slug>`, `herdr.tab=<slug>:t1`, `ovis.workspace=<slug>`, `ovis.tab=worker`, `ovis.pane=<slug>` make it visible in Ovis/herdr-app. `dotfiles.worker=<slug>` identifies script-owned workers. The caller's Pi bin is prepended to PATH so the core need not see nvm/mise.
 
-The script records `terminal`, cwd, branch/base, repository and lead terminal in `~/.pi/agent/state/worktree-watchers/<slug>.json`. This compatibility state directory does **not** imply a watcher process. It waits once for Pi readiness, checks status, then sends the brief once. If readiness or delivery is uncertain, inspect `hc read <terminal>`; never blindly resend or force through a dialog.
+The script records `terminal`, cwd, branch/base, repository and lead terminal in `~/.pi/agent/state/worktree-watchers/<slug>.json`, starts an `lw-<slug>` completion watcher by default (`--no-watch` skips it), waits for Pi readiness, checks status, then sends the brief once. If readiness or delivery is uncertain, inspect `hc read <terminal>`; never blindly resend or force through a dialog.
 
 4. Report slug, branch, path, terminal address, workspace label, model, prompt summary and readiness/delivery failures. A failed setup/start retains the worktree for inspection, not silent cleanup.
 
