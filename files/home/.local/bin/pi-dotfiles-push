@@ -16,7 +16,7 @@ secret_content_re='(BEGIN (RSA |OPENSSH |EC )?PRIVATE KEY|sk-[a-zA-Z0-9]{20,}|gh
 refuse_outgoing_secrets() {
 	local range="origin/$BRANCH..HEAD"
 	local paths
-	paths="$(git diff --name-only "$range" 2>/dev/null || true)"
+	paths="$(git diff --name-only "$range" 2>/dev/null | grep -vE '\.example$' || true)"
 	if [[ -n "$paths" ]] && grep -qiE "$secret_path_re" <<<"$paths"; then
 		log "FAIL outgoing commit contains secret-like path; refusing to push"
 		exit 1

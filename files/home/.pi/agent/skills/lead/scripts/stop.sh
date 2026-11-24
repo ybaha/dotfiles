@@ -35,7 +35,7 @@ if ! jq -e --arg slug "$SLUG" --arg cwd "$EXPECTED_CWD" \
   exit 1
 fi
 
-hc keys "$TERMINAL" ctrl+c
+hc keys "$TERMINAL" esc   # Pi: escape = app.interrupt; ctrl+c only clears the editor
 
 deadline=$((SECONDS + GRACE))
 while (( SECONDS < deadline )); do
