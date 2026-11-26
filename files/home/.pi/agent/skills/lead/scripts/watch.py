@@ -176,6 +176,11 @@ def message(kind, state, address, extra=''):
     return head + f'{kind}; report: {read}{suffix}'
 
 
+def send_once(lead, text):
+    sent = hc('send', lead, text)
+    return sent.returncode == 0
+
+
 def deliver(lead, text, slug):
     unblock_waited = False
     for attempt in range(MAX_SEND_ATTEMPTS):
@@ -287,12 +292,15 @@ def main():
         nonlocal last_change
         last_change = time.monotonic()
 
-    def notify(kind, address, extra=''):
+    def notify(kind, address, extra='', once=False):
         state, lead = lead_of(args.state)
         if not lead:
             log('no lead terminal recorded; nothing to tell')
             return False
-        return deliver(lead, message(kind, state, address, extra), args.slug)
+        text = message(kind, state, address, extra)
+        if once:
+            return send_once(lead, text)
+        return deliver(lead, text, args.slug)
 
     def maybe_marker_notice(address):
         nonlocal last_marker_body, sent
@@ -308,12 +316,12 @@ def main():
             return True
         return False
 
-    def maybe_heuristic_notice(address, fp=None, send_attempt=0):
+    def maybe_heuristic_notice(address, fp=None, send_attempt=0, from_retry=False):
         nonlocal idle_since, sent, pending_heuristic
         if marker_path.is_file():
             pending_heuristic = None
             return False
-        if pending_heuristic is not None and send_attempt == 0:
+        if pending_heuristic is not None and not from_retry:
             return False
         if fp is None:
             if idle_since is None:
@@ -328,7 +336,7 @@ def main():
         if fp in heuristic_sent:
             pending_heuristic = None
             return False
-        if notify('heuristic', address):
+        if notify('heuristic', address, once=True):
             heuristic_sent.add(fp)
             pending_heuristic = None
             sent += 1
@@ -340,14 +348,24 @@ def main():
             heuristic_sent.add(fp)
             pending_heuristic = None
             return False
-        pending_heuristic = (address, fp, send_attempt)
+        delay = SEND_BACKOFF[min(send_attempt - 1, len(SEND_BACKOFF) - 1)]
+        log(f'heuristic send failed (attempt {send_attempt}/{MAX_SEND_ATTEMPTS}); retry in {delay}s')
+        pending_heuristic = {
+            'address': address,
+            'fp': fp,
+            'attempt': send_attempt,
+            'next_try_at': time.monotonic() + delay,
+        }
         return False
 
     def retry_pending_heuristic():
         if pending_heuristic is None:
             return False
-        address, fp, send_attempt = pending_heuristic
-        return maybe_heuristic_notice(address, fp, send_attempt)
+        if time.monotonic() < pending_heuristic['next_try_at']:
+            return False
+        p = pending_heuristic
+        return maybe_heuristic_notice(
+            p['address'], p['fp'], p['attempt'], from_retry=True)
 
     stream = Stream('--label', f'dotfiles.worker={args.slug}')
     status, worker, was_working, sent, pending = {}, None, False, 0, None
@@ -362,6 +380,8 @@ def main():
                 wait = min(wait, max(0.0, pending[1] - time.monotonic()))
             if idle_since is not None:
                 wait = min(wait, max(0.0, (idle_since + args.quiet) - time.monotonic()))
+            if pending_heuristic is not None:
+                wait = min(wait, max(0.0, pending_heuristic['next_try_at'] - time.monotonic()))
 
             event = stream.read(wait if wait > 0 else TIMER_POLL)
 
