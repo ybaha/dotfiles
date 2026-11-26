@@ -34,6 +34,7 @@ elif cmd == 'read':
     print(screens.pop(0) if screens else '')
     queue.write_text(json.dumps(screens))
 elif cmd == 'send':
+    import time as _time
     def log_send():
         with (root / 'calls.jsonl').open('a') as f:
             f.write(json.dumps(args) + '\\n')
@@ -46,6 +47,8 @@ elif cmd == 'send':
     attempts = root / 'send_attempts'
     n = int(attempts.read_text()) if attempts.exists() else 0
     attempts.write_text(str(n + 1))
+    with (root / 'send_times.jsonl').open('a') as tf:
+        tf.write(str(_time.time()) + '\\n')
     if os.environ.get('SEND_GONE'):
         sys.stderr.write(json.dumps({'error': {'kind': 'not_found'}}))
         sys.exit(3)
@@ -281,12 +284,27 @@ class WatchTests(unittest.TestCase):
     def test_failed_send_retries_then_succeeds(self):
         (self.root / 'screens.json').write_text(json.dumps([''] * 30))
         env = dict(self.env, SEND_FAILS='2')
-        self.run_watch([snapshot('idle'), status('working'), status('done'), {'sleep': 0.8}],
-                       quiet='0.2', env=env)
+        t0 = time.time()
+        self.run_watch([snapshot('idle'), status('working'), status('done'), {'sleep': 8}],
+                       quiet='0.2', env=env, timeout=30)
         attempts = int((self.root / 'send_attempts').read_text())
         self.assertEqual(attempts, 3)
         heuristic = [c for c in self.sends() if 'heuristic' in c[2]]
         self.assertEqual(len(heuristic), 1)
+        times = [float(line) for line in (self.root / 'send_times.jsonl').read_text().splitlines()]
+        self.assertEqual(len(times), 3)
+        self.assertGreaterEqual(times[1] - times[0], 0.45)
+        self.assertGreaterEqual(times[2] - times[1], 0.9)
+        self.assertGreaterEqual(times[-1] - t0, 1.3)
+
+    def test_permanent_send_failure_stops_after_cap(self):
+        (self.root / 'screens.json').write_text(json.dumps([''] * 30))
+        env = dict(self.env, SEND_FAILS='99')
+        result = self.run_watch([snapshot('idle'), status('working'), status('done'), {'sleep': 20}],
+                                quiet='0.2', env=env, timeout=90)
+        self.assertIn('giving up heuristic', result.stderr)
+        self.assertEqual(int((self.root / 'send_attempts').read_text()), 5)
+        self.assertEqual(self.sends(), [])
 
     def test_marker_notice_while_worker_still_working(self):
         self.write_marker('during-work')
@@ -321,6 +339,8 @@ class WatchTests(unittest.TestCase):
         pf.parent.mkdir(parents=True, exist_ok=True)
         pf.write_text('abc\n')
         self.assertNotEqual(self.run_lib('read_watcher_pid_file fix || exit 1').returncode, 0)
+        pf.write_text('12345x\n')
+        self.assertNotEqual(self.run_lib('read_watcher_pid_file fix || exit 1').returncode, 0)
         pf.write_text('')
         self.assertNotEqual(self.run_lib('read_watcher_pid_file fix || exit 1').returncode, 0)
         pf.write_text('12\n34\n56\n')
@@ -351,6 +371,12 @@ class WatchTests(unittest.TestCase):
         self.assertIn('yes', ok.stdout)
         wrong = self.run_lib(f'watch_py_cmdline_ok {proc.pid} other-slug && echo yes || echo no')
         self.assertIn('no', wrong.stdout)
+        wrapped = subprocess.Popen(['bash', '-c', 'sleep 30'], env=self.env)
+        self.addCleanup(wrapped.terminate)
+        bash_cmd = self.run_lib(f'watch_py_cmdline_ok {wrapped.pid} fix && echo yes || echo no')
+        self.assertIn('no', bash_cmd.stdout)
+        wrapped.terminate()
+        wrapped.wait(timeout=5)
         self.assertEqual(proc.wait(timeout=15), 0)
         self.assertFalse(pf.exists())
 
@@ -386,6 +412,19 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(pf.exists())
         calls = [json.loads(line) for line in (self.root / 'calls.jsonl').read_text().splitlines()] if (self.root / 'calls.jsonl').exists() else []
         self.assertFalse(any(c[0] in ('kill', 'rm') for c in calls))
+
+    def test_watch_gc_skips_state_lookup_for_invalid_slug(self):
+        pid_dir = self.state_dir / 'watch-pid'
+        pid_dir.mkdir(parents=True, exist_ok=True)
+        trap = self.state_dir.parent / 'gc-trap.json'
+        trap.write_text('{}')
+        (pid_dir / 'x..-slash.pid').write_text('99999\n1\n')
+        gc = subprocess.run(['bash', str(SCRIPTS / 'watch-gc.sh')],
+                            env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(gc.returncode, 0, gc.stderr)
+        self.assertIn('invalid-slug', gc.stdout)
+        self.assertIn('x..-slash', gc.stdout)
+        self.assertEqual(trap.read_text(), '{}')
 
 
 if __name__ == '__main__':
