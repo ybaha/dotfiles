@@ -2,15 +2,16 @@
 """Tell a lead terminal, once per turn, that its worker stopped working.
 
 Runs as a small hc terminal started by watch.sh (spawn.sh does this). It follows
-the worker's hc events (no polling, no sleeping) and, when a turn ends in done,
-blocked or error, or the worker exits, sends ONE short line to the lead with
-`hc send`. It never forces input into a blocked lead, never repeats a notice, and
+the worker's hc events (no polling, no sleeping) and, when a turn ends in done
+(unless its footer still shows running background agents: it resumes), blocked or
+error, or the worker exits, sends ONE short line to the lead with `hc send`. It never forces input into a blocked lead, never repeats a notice, and
 exits when the worker's terminal is gone. The line holds only the slug, addresses
 and git counts, never the worker's own text.
 """
 import argparse
 import json
 import os
+import re
 import select
 import subprocess
 import sys
@@ -79,6 +80,15 @@ def state_of(event):
     if params.get('type') == 'finished':
         return 'finished', None
     return None, None
+
+
+def agents_running(address):
+    """True while the worker's footer still shows `N running agent(s)` (Pi background subagents).
+    hc reports `done` when the turn ends, but the worker resumes once those finish. Only a yes/no
+    leaves here: screen text is never forwarded."""
+    screen = hc('read', '--lines', '10', address, timeout=30)
+    tail = [line for line in screen.stdout.splitlines() if line.strip()][-6:]
+    return screen.returncode == 0 and any(re.fullmatch(r'\s*[1-9]\d* running agents?\s*', line) for line in tail)
 
 
 def git_counts(state):
@@ -168,7 +178,11 @@ def main():
         while sent < MAX_NOTICES:
             wait = None if pending is None else max(0.0, pending[1] - time.monotonic())
             event = stream.read(wait)
-            if event is None:  # a done/idle stood still for the settle time: the turn really ended
+            if event is None:  # a done/idle stood still for the settle time: the turn ended
+                if agents_running(worker):  # not the worker's end: it resumes, and its next done is announced
+                    log('turn ended with background agents still running; waiting for the next done')
+                    pending = None
+                    continue
                 notify(pending[0], worker)
                 sent, pending, was_working = sent + 1, None, False
                 continue
