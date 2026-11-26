@@ -110,6 +110,15 @@ class LeadTests(unittest.TestCase):
         self.assertIn('idle', self.script('status.sh').stdout)
         self.assertFalse((wt / '.herdr-watcher.pid').exists())
 
+    def test_spawn_no_watch_skips_watcher(self):
+        result = self.script('spawn.sh', '--slug', 'nw', '--brief', str(self.brief),
+                               '--base', 'chosen-base', '--model', 'test/model:high', '--no-watch')
+        self.assertIn('no completion watcher', result.stderr)
+        runs = [c for c in self.calls() if c[0] == 'run']
+        self.assertEqual(len(runs), 1)
+        self.assertIn('dotfiles.worker=nw', runs[0])
+        self.assertNotIn('dotfiles.watcher', str(runs[0]))
+
     def test_spawn_starts_a_watcher_for_the_lead_before_the_first_prompt(self):
         self.spawn()
         calls = self.calls()
