@@ -82,7 +82,7 @@ worker_last_line() {
   printf '%s' "$last"
 }
 
-printf "%-16s %-32s %5s %5s %6s\n" "SLUG" "LAST" "AHEAD" "DIRTY" "MERGED"
+printf "%-16s %-32s %5s %5s %6s %s\n" "SLUG" "LAST" "AHEAD" "DIRTY" "MERGED" "WATCHER"
 found=0
 
 for f in "${FILES[@]}"; do
@@ -95,8 +95,9 @@ for f in "${FILES[@]}"; do
   repo="$REPO"
   base="$BASE"
 
+  watch_status="$(watcher_live_status "$slug" 2>/dev/null || echo "—")"
   if [[ -z "$wt" || ! -d "$wt" ]]; then
-    printf "%-16s %-32s %5s %5s %6s\n" "$slug" "gone" "—" "—" "—"
+    printf "%-16s %-32s %5s %5s %6s %s\n" "$slug" "gone" "—" "—" "—" "$watch_status"
     continue
   fi
 
@@ -120,7 +121,7 @@ for f in "${FILES[@]}"; do
   elif [[ -z "$(jq -r '.terminal // empty' "$f")" ]]; then
     last="legacy: $(last_watch_line "$log")"
   fi
-  printf "%-16s %-32s %5s %5s %6s\n" "$slug" "$last" "$ahead" "$dirty" "$merged"
+  printf "%-16s %-32s %5s %5s %6s %s\n" "$slug" "$last" "$ahead" "$dirty" "$merged" "$watch_status"
 done
 
 [[ "$found" -eq 1 ]] || echo "no workers"

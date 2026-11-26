@@ -36,11 +36,15 @@ if [[ -n "$EXISTING" ]]; then
 fi
 
 resolve_state_fields "$STATE_FILE"
+mkdir -p "$(state_dir)/done" "$(state_dir)/watch-pid"
 PYTHON_BIN="$(command -v python3)"
 HC_DIR="$(dirname "$(command -v hc)")"
 NAME="$(watcher_name "$SLUG")"
-printf -v LAUNCH 'PATH=%q:$PATH exec %q %q --slug %q --state %q' \
-  "$HC_DIR" "$PYTHON_BIN" "$SCRIPT_DIR/watch.py" "$SLUG" "$STATE_FILE"
+EXTRA_ARGS=()
+[[ -n "${LEAD_WATCH_QUIET_SEC:-}" ]] && EXTRA_ARGS+=(--quiet "$LEAD_WATCH_QUIET_SEC")
+[[ -n "${LEAD_WATCH_TTL_SEC:-}" ]] && EXTRA_ARGS+=(--ttl "$LEAD_WATCH_TTL_SEC")
+printf -v LAUNCH 'PATH=%q:$PATH exec %q %q --slug %q --state %q %s' \
+  "$HC_DIR" "$PYTHON_BIN" "$SCRIPT_DIR/watch.py" "$SLUG" "$STATE_FILE" "${EXTRA_ARGS[*]}"
 # Own tab in the worker's workspace; removed by hc when the worker's terminal is gone.
 OUT="$(hc run --bg --no-parent --rm --name "$NAME" --cwd "$WT" \
   --label "herdr.space=$SLUG" --label "herdr.tab=$SLUG:watch" \
