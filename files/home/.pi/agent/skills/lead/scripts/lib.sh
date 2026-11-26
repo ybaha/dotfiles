@@ -121,8 +121,8 @@ read_watcher_pid_file() {
   mapfile -t line <"$file"
   ((${#line[@]} == 0)) && return 1
   ((${#line[@]} > 2)) && { echo "refuse: malformed watcher PID file: $file" >&2; return 1; }
-  pid="${line[0]%%[[:space:]]*}"
-  [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || { echo "refuse: invalid PID in $file" >&2; return 1; }
+  pid="${line[0]}"
+  [[ "$pid" =~ ^[0-9]+$ ]] || { echo "refuse: invalid PID in $file" >&2; return 1; }
   if (( pid < 2 || pid == $$ )); then
     echo "refuse: unsafe watcher PID $pid in $file" >&2
     return 1
@@ -145,23 +145,19 @@ watcher_pid() {
 watch_py_cmdline_ok() {
   local pid="$1" slug="$2"
   local -a argv=()
-  local py="" i seen_slug=0 seen_py=0
+  local py="" i
   [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/cmdline" ]] || return 1
   mapfile -d '' -t argv <"/proc/$pid/cmdline" 2>/dev/null || return 1
-  ((${#argv[@]} < 3)) && return 1
+  ((${#argv[@]} < 4)) && return 1
   py="${argv[0]##*/}"
   [[ "$py" == python || "$py" == python3 ]] || return 1
   for ((i = 0; i < ${#argv[@]}; i++)); do
-    if [[ "${argv[i]}" == "$LEAD_WATCH_PY" ]]; then
-      seen_py=1
-    fi
-    if [[ "${argv[i]}" == --slug ]]; then
-      (( i + 1 < ${#argv[@]} )) || return 1
-      [[ "${argv[i + 1]}" == "$slug" ]] || return 1
-      seen_slug=1
-    fi
+    [[ "${argv[i]}" == "$LEAD_WATCH_PY" ]] || continue
+    (( i + 2 < ${#argv[@]} )) || return 1
+    [[ "${argv[i + 1]}" == --slug && "${argv[i + 2]}" == "$slug" ]] || return 1
+    return 0
   done
-  [[ "$seen_py" == 1 && "$seen_slug" == 1 ]]
+  return 1
 }
 
 stop_watcher_pid() {

@@ -41,15 +41,17 @@ for pf in "$PID_DIR"/*.pid; do
   elif ! watch_py_cmdline_ok "$pid" "$slug"; then
     flag="orphan"; reason="wrong-cmdline"
   fi
-  state_file="$(state_file_for "$slug")"
 
-  if [[ ! -f "$state_file" ]]; then
-    flag="orphan"; reason="${reason:+$reason,}no-state"
-  else
-    if ! terminal="$(terminal_for_state "$state_file" 2>/dev/null || true)" || [[ -z "${terminal:-}" ]]; then
-      flag="orphan"; reason="${reason:+$reason,}worker-gone"
-    elif ! hc get "$terminal" >/dev/null 2>&1; then
-      flag="orphan"; reason="${reason:+$reason,}worker-missing"
+  if [[ "$reason" != invalid-slug ]]; then
+    state_file="$(state_file_for "$slug")"
+    if [[ ! -f "$state_file" ]]; then
+      flag="orphan"; reason="${reason:+$reason,}no-state"
+    else
+      if ! terminal="$(terminal_for_state "$state_file" 2>/dev/null || true)" || [[ -z "${terminal:-}" ]]; then
+        flag="orphan"; reason="${reason:+$reason,}worker-gone"
+      elif ! hc get "$terminal" >/dev/null 2>&1; then
+        flag="orphan"; reason="${reason:+$reason,}worker-missing"
+      fi
     fi
   fi
 
