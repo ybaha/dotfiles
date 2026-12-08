@@ -3,7 +3,7 @@ name: oracle
 description: High-context decision-consistency oracle that protects inherited state and prevents drift (read-only advisor)
 color: purple
 tools: read, grep, find, ls, bash
-model: openai-codex/gpt-6.1-sol
+model: claude-bridge/claude-opus-5-5
 thinking: high
 prompt_mode: append
 inherit_context: true

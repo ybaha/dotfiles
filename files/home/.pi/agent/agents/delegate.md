@@ -3,7 +3,7 @@ name: delegate
 description: Lightweight general-purpose subagent for bounded tasks, on a cheaper model
 color: gray
 tools: read, grep, find, ls, bash, edit, write
-model: openai-codex/gpt-6-luna
+model: claude-bridge/claude-haiku-5-5
 thinking: medium
 prompt_mode: append
 skills: false

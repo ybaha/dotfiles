@@ -6,19 +6,19 @@ Audited 2026-10-13 against installed Pi 1.1.0 and `@tintinweb/pi-subagents@0.21.
 
 ## Roles
 
-> <!-- CODEX-DISABLED --> **[Codex disabled — subscription expired]** Roles marked ⛔ pin `openai-codex` models, which are unavailable. The pins in `agents/*.md` are unchanged (reversible); repin or avoid these roles until Codex returns. Working today: `worker`, `reviewer-sonnet`, `artist-opus`.
+> <!-- CODEX-DISABLED --> **[Codex disabled — subscription expired]** Former Sol/Luna pins were moved to `claude-bridge` models (table below); original pins and restore steps are in [PROVIDERS.md](PROVIDERS.md). Role names are unchanged, so `worker-sol` now runs Sonnet.
 
 | Type | Pinned model / thinking | Scope |
 |---|---|---|
-| `scout` ⛔ | Luna / medium | Fast recon; no edits. |
-| `delegate` ⛔ | Luna / medium | Bounded tasks; not Composer implementation. |
+| `scout` | Haiku / medium | Fast recon; no edits. |
+| `delegate` | Haiku / medium | Bounded tasks; not Composer implementation. |
 | `worker` | Composer 2.5 / high | Single-writer implementation; stop on unapproved product/architecture shifts. |
-| `worker-sol` ⛔ | Sol / high | Implementation when Composer is unavailable or explicitly chosen. |
+| `worker-sol` | Sonnet / high (was Sol) | Implementation when Composer is unavailable or explicitly chosen. |
 | `reviewer-sonnet` | Sonnet / high | Default review; read-only, supervisor runs proof. |
-| `reviewer` ⛔ | Sol / high | Alternate reviewer (Codex disabled; use `reviewer-sonnet`). |
-| `oracle` ⛔ | Sol / high | Inherited-context advisor; inspection shell, no writes. |
-| `artist` ⛔ | Sol / high | Procedural SVG/scene art; single writer. |
-| `artist-opus` | Opus / high | Heavier art pass when Sonnet is not enough (Sol is disabled). |
+| `reviewer` | Opus / high (was Sol) | Alternate reviewer with a different model from `reviewer-sonnet`. |
+| `oracle` | Opus / high (was Sol) | Inherited-context advisor; inspection shell, no writes. |
+| `artist` | Sonnet / high (was Sol) | Procedural SVG/scene art; single writer. |
+| `artist-opus` | Opus / high | Heavier art pass when Sonnet is not enough. |
 
 Every definition disables skills and extensions. Supply the relevant workflow requirements in the handoff; do not assume a child will discover or execute the parent's skill. Scout replaces the default system prompt; the others append. Oracle explicitly inherits context; the other definitions do not require inheritance.
 
@@ -32,7 +32,7 @@ Every definition disables skills and extensions. Supply the relevant workflow re
 - `backgroundByDefault: true`: an Agent call with no explicit background flag returns an ID immediately; the child continues and notifies on completion. Explicitly set `run_in_background: true` for independent work. Continue useful work or give a short status and yield; do not block with `get_subagent_result(wait: true)` just to wait. Use `false` only for a genuine immediate dependency when no useful parallel work can proceed. A caller or agent frontmatter can still explicitly request blocking.
 - `maxConcurrent: 2` bounds only the background queue. Foreground has a separate `maxConcurrentForeground` setting, omitted here and defaulting to `0` (unlimited). Two background plus two foreground agents can run at once; this is not a global cap. Scheduled fires bypass the background queue; workflows have their own pool. Review those separately before unattended fan-out.
 - `scopeModels: true` checks caller-selected models against Pi's `enabledModels`. It is not a hard billing boundary: out-of-scope frontmatter pins warn and still run.
-- Agent frontmatter takes precedence over caller `model`, `thinking`, and other pinned fields. `Agent({subagent_type: "reviewer", model: "claude-bridge/..."})` still uses the reviewer's Sol pin. Do not advertise same-model reviewers as model diversity.
+- Agent frontmatter takes precedence over caller `model`, `thinking`, and other pinned fields. `Agent({subagent_type: "reviewer", model: "claude-bridge/..."})` still uses the reviewer's Opus pin. Do not advertise same-model reviewers as model diversity.
 - The package's model resolver can fall back across providers or inherit the parent when a pin is unavailable. Inspect `/agents` resolved models and verify provider availability; policy forbids silently accepting a billing/execution fallback.
 
 These behaviors are from the installed package's `README.md` (Persistent settings, Model scope, Concurrency, Agent configuration), `src/invocation-config.ts`, and `src/agent-manager.ts`. Recheck on upgrade.

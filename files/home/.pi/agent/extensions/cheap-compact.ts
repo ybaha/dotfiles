@@ -8,7 +8,8 @@
  *
  *   1. minimax/MiniMax-M3.1-Flash
  *   2. claude-bridge/claude-haiku-5-5
- *   3. openai-codex/gpt-6-luna
+ *   (3. openai-codex/gpt-6-luna — DISABLED, Codex subscription expired; restore the
+ *       commented candidate below when it returns)
  *
  * The active session model and thinking level are never changed. Only the
  * one-off summarization request uses a cheap model.
@@ -46,7 +47,7 @@ export const OWNED_COMPACTION_MARKER = "cheap-compact" as const;
 export const CHEAP_SUMMARIZER_CANDIDATES = [
 	{ provider: "minimax", modelId: "MiniMax-M3.1-Flash" },
 	{ provider: "claude-bridge", modelId: "claude-haiku-5-5" },
-	{ provider: "openai-codex", modelId: "gpt-6-luna" },
+	// { provider: "openai-codex", modelId: "gpt-6-luna" }, // CODEX-DISABLED: subscription expired
 ] as const;
 
 export type SummarizerCandidate = (typeof CHEAP_SUMMARIZER_CANDIDATES)[number];

@@ -3,7 +3,7 @@ name: scout
 description: Fast read-only codebase recon that returns compressed context for handoff
 color: cyan
 tools: read, grep, find, ls, bash
-model: openai-codex/gpt-6-luna
+model: claude-bridge/claude-haiku-5-5
 thinking: medium
 prompt_mode: replace
 skills: false

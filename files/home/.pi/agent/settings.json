@@ -16,9 +16,6 @@
     "claude-bridge/claude-opus-5-5",
     "claude-bridge/claude-sonnet-5-5",
     "claude-bridge/claude-haiku-5-5",
-    "openai-codex/gpt-6.1-sol",
-    "openai-codex/gpt-6-luna",
-    "openai-codex/gpt-6-astra",
     "minimax/MiniMax-M3.1-Flash",
     "cursor-ide/composer-2.5"
   ],

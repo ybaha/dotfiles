@@ -4,9 +4,9 @@ Before substantial delegation: `bash ~/.pi/agent/extensions/quota-status.sh`; co
 
 | Role | Model / rule |
 |---|---|
-| Planning/review | Shared main-session default is `claude-bridge/claude-sonnet-5-5` / high (`settings.json`). Route reviews to `reviewer-sonnet`; use Opus via `claude-bridge` for a different-model opinion. <!-- CODEX-DISABLED --> ~~Oracle pins Sol/high; Codex `reviewer` hits usage limits often (~50×); Astra for cheaper planning.~~ **[Codex disabled — subscription expired]**: do not route to Codex/Sol/Astra (oracle/reviewer pins are unusable until repinned). |
+| Planning/review | Shared main-session default is `claude-bridge/claude-sonnet-5-5` / high (`settings.json`). Oracle and `reviewer` pin Opus/high; route routine reviews to `reviewer-sonnet`. <!-- CODEX-DISABLED --> ~~Sol oracle/reviewer (hit usage limits ~50×), Astra for cheaper planning.~~ **[Codex disabled — subscription expired]** |
 | Implementation | After plan approval, Cursor Composer 2.5 via `cursor-ide` and the local IDE proxy; never Cursor `agent` CLI or `composer-2.5-fast`. |
-| Bounded native work | MiniMax M3.1 Flash only for mechanical work followed by stronger review. <!-- CODEX-DISABLED --> ~~Luna~~ **[Codex disabled — subscription expired]**. |
+| Bounded native work | `scout`/`delegate` (Haiku); MiniMax M3.1 Flash only for mechanical work followed by stronger review. <!-- CODEX-DISABLED --> ~~Luna~~ **[Codex disabled — subscription expired]** |
 | Delegation | Background by default. Explicitly use `run_in_background: true` for independent work; continue or yield for notifications, not a blocking join. pi-subagents are temporary Pi children, not durable hc terminals. One writer per worktree; compact fresh handoffs and fresh review. |
 
 Never use the direct Anthropic API for Claude. If a service/model is unavailable on this host, ask rather than silently changing billing or execution mode.

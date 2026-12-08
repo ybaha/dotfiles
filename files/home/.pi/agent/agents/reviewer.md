@@ -3,7 +3,7 @@ name: reviewer
 description: Read-only review specialist for code diffs, plans, proposed solutions, codebase health, and PR/issue validation
 color: orange
 tools: read, grep, find, ls
-model: openai-codex/gpt-6.1-sol
+model: claude-bridge/claude-opus-5-5
 thinking: high
 prompt_mode: append
 skills: false

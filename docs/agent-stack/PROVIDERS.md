@@ -2,7 +2,15 @@
 
 > **Codex / OpenAI (`openai-codex`) is DISABLED: subscription expired, not used going forward.** Treat Sol, Astra and Luna as unavailable. Nothing was deleted; Codex text below is kept for restoring later and is tagged `<!-- CODEX-DISABLED -->` (`grep -rn CODEX-DISABLED docs/`). Footer quota, quota fetching and `quota-status.sh` are switched off by the absence of `~/.pi/agent/extensions/codex-quota.enabled`. **To re-enable:** `touch ~/.pi/agent/extensions/codex-quota.enabled`, `/reload`, and re-check `pi --list-models` and `/agents`.
 >
-> Known gap: the pins in `agents/*.md` (`scout`, `delegate`, `reviewer`, `oracle`, `artist`, `worker-sol`) still name Codex models and will fail or fall back until repinned. Use `worker`, `reviewer-sonnet` and `artist-opus` meanwhile.
+> Nothing depends on Codex any more. Agent pins were moved to `claude-bridge` (original pins below, restore them when Codex returns); the three Codex entries were removed from `enabledModels` in `settings.json`; `cheap-compact` no longer tries Luna. `models.json` Codex context overrides and the unused `chief-of-staff/` (Chief is disabled) were left as-is.
+>
+> | Agent | Now | Restore to |
+> |---|---|---|
+> | `scout`, `delegate` | `claude-bridge/claude-haiku-5-5` / medium | `openai-codex/gpt-6-luna` |
+> | `oracle`, `reviewer` | `claude-bridge/claude-opus-5-5` / high | `openai-codex/gpt-6.1-sol` |
+> | `artist`, `worker-sol` | `claude-bridge/claude-sonnet-5-5` / high | `openai-codex/gpt-6.1-sol` (also restore their descriptions/prompts: "GPT-6.1 Sol") |
+>
+> Also restore the `enabledModels` entries `openai-codex/gpt-6.1-sol`, `gpt-6-luna`, `gpt-6-astra` and the commented candidate in `cheap-compact.ts`.
 
 - `claude-bridge` uses the local Claude CLI/subscription, never direct Anthropic model API. The quota fetcher calls only Claude Code's read-only OAuth usage endpoint; it never sends a model prompt or prints/stores the token.
 - <!-- CODEX-DISABLED --> `openai-codex` (disabled, subscription expired): shared settings currently default to Sol/high; reviewer and oracle also pin Sol/high. Astra is available for deliberate lower-cost main-session work; scout and delegate pin Luna/medium.
@@ -19,7 +27,7 @@ Credentials: `~/.pi/agent/auth.json` (0600), never Git. Keep host-specific servi
 
 1. `minimax/MiniMax-M3.1-Flash`
 2. `claude-bridge/claude-haiku-5-5`
-3. <!-- CODEX-DISABLED --> `openai-codex/gpt-6-luna` (disabled, subscription expired; harmless last fallback)
+3. <!-- CODEX-DISABLED --> ~~`openai-codex/gpt-6-luna`~~ (removed from the chain, subscription expired; commented candidate in `cheap-compact.ts`)
 
 The active session model and thinking level never change; only the one-off summarization request uses the cheap model. Plain `/compact` keeps Pi's default behavior (the active model summarizes), and automatic compaction is untouched.
 
