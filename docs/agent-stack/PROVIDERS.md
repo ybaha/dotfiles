@@ -8,7 +8,8 @@
 > |---|---|---|
 > | `scout`, `delegate` | `claude-bridge/claude-haiku-5-5` / medium | `openai-codex/gpt-6-luna` |
 > | `oracle`, `reviewer` | `claude-bridge/claude-opus-5-5` / high | `openai-codex/gpt-6.1-sol` |
-> | `artist`, `worker-sol` | `claude-bridge/claude-sonnet-5-5` / high | `openai-codex/gpt-6.1-sol` (also restore their descriptions/prompts: "GPT-6.1 Sol") |
+> | `artist` | `claude-bridge/claude-sonnet-5-5` / high | `openai-codex/gpt-6.1-sol` (also restore its description/prompt: "GPT-6.1 Sol") |
+> | `worker-sol` | removed (`worker` is the implementation agent) | recreate from git history: `git show 2297d5a^:files/home/.pi/agent/agents/worker-sol.md` |
 >
 > Also restore the `enabledModels` entries `openai-codex/gpt-6.1-sol`, `gpt-6-luna`, `gpt-6-astra` and the commented candidate in `cheap-compact.ts`.
 

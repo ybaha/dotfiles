@@ -6,14 +6,13 @@ Audited 2026-10-13 against installed Pi 1.1.0 and `@tintinweb/pi-subagents@0.21.
 
 ## Roles
 
-> <!-- CODEX-DISABLED --> **[Codex disabled — subscription expired]** Former Sol/Luna pins were moved to `claude-bridge` models (table below); original pins and restore steps are in [PROVIDERS.md](PROVIDERS.md). Role names are unchanged, so `worker-sol` now runs Sonnet.
+> <!-- CODEX-DISABLED --> **[Codex disabled — subscription expired]** Former Sol/Luna pins were moved to `claude-bridge` models (table below); original pins and restore steps are in [PROVIDERS.md](PROVIDERS.md). `worker-sol` was removed; `worker` (Composer) is the only implementation agent.
 
 | Type | Pinned model / thinking | Scope |
 |---|---|---|
 | `scout` | Haiku / medium | Fast recon; no edits. |
 | `delegate` | Haiku / medium | Bounded tasks; not Composer implementation. |
 | `worker` | Composer 2.5 / high | Single-writer implementation; stop on unapproved product/architecture shifts. |
-| `worker-sol` | Sonnet / high (was Sol) | Implementation when Composer is unavailable or explicitly chosen. |
 | `reviewer-sonnet` | Sonnet / high | Default review; read-only, supervisor runs proof. |
 | `reviewer` | Opus / high (was Sol) | Alternate reviewer with a different model from `reviewer-sonnet`. |
 | `oracle` | Opus / high (was Sol) | Inherited-context advisor; inspection shell, no writes. |
