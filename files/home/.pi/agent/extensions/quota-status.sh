@@ -4,6 +4,9 @@
 # owns all network fetches; this script just dumps the cache for humans and
 # the legacy /usage parser.
 #
+# Codex is HIDDEN (subscription expired): it is neither read nor reported unless
+# ~/.pi/agent/extensions/codex-quota.enabled exists (`touch` it to restore).
+#
 # Usage: bash scripts/quota-status.sh
 
 set -euo pipefail
@@ -24,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 CACHE = Path.home() / ".cache" / "pi-orchestra" / "quota"
+CODEX_FLAG = Path.home() / ".pi" / "agent" / "extensions" / "codex-quota.enabled"
 
 
 def stamp(value):
@@ -107,6 +111,9 @@ def minimax_block() -> str:
 
 print(f"Quota status — {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M %Z')}")
 print("=" * 64)
-for block in (claude_block(), cursor_block(), codex_block(), minimax_block()):
-    print(block)
+blocks = [claude_block, cursor_block, minimax_block]
+if CODEX_FLAG.exists():
+    blocks.insert(2, codex_block)
+for block in blocks:
+    print(block())
 PY

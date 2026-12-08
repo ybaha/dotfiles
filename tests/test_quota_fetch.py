@@ -99,5 +99,24 @@ class CodexQuotaTests(unittest.TestCase):
             cli.assert_not_called()
 
 
+class CodexDisabledTests(unittest.TestCase):
+    def test_codex_fetch_refused_without_flag(self):
+        with patch.object(Path, "exists", return_value=False), \
+             patch.object(quota.sys, "argv", ["quota-fetch.py", "codex"]), \
+             patch.object(quota, "fetch_codex") as fetch, \
+             contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            quota.main()
+        fetch.assert_not_called()
+        self.assertIn("codex: disabled", stderr.getvalue())
+
+    def test_codex_fetch_allowed_with_flag(self):
+        with patch.object(Path, "exists", return_value=True), \
+             patch.object(quota.sys, "argv", ["quota-fetch.py", "codex"]), \
+             patch.dict(quota.HANDLERS, {"codex": lambda: {"ok": True}}), \
+             contextlib.redirect_stdout(io.StringIO()) as stdout:
+            quota.main()
+        self.assertEqual(json.loads(stdout.getvalue()), {"ok": True})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@ const source = stripTypeScriptTypes(readFileSync(path, "utf8"))
   .replace(/^import .*;\n/gm, "")
   .replace("export default function", "function setup");
 
-for (const stale of [false, true]) {
+for (const [stale, codexOn] of [[false, false], [true, false], [false, true], [true, true]]) {
   const snapshots = Object.fromEntries(["codex", "claude", "minimax", "cursor"].map(name => [
     `${name}.json`, { primaryLeft: 97, weeklyLeft: 66, currentLeft: 80,
       state: "running", live: true, fetchedAt: Date.now() - (stale ? 300_000 : 0) },
@@ -21,7 +21,7 @@ for (const stale of [false, true]) {
     bold(text) { return text; },
   };
   const sandbox = {
-    existsSync: () => true,
+    existsSync: path => !path.endsWith("codex-quota.enabled") || codexOn,
     readFileSync: path => JSON.stringify(snapshots[path.split("/").pop()]),
     homedir: () => "/fake-home", join,
     truncateToWidth: (text, width) => text.slice(0, width),
@@ -40,10 +40,12 @@ for (const stale of [false, true]) {
   });
   for (const width of [80, 119, 120, 149, 150, 200]) {
     const lines = footer.render(width);
-    assert.match(lines[1], /Codex .*97%.*66%/);
+    if (codexOn) assert.match(lines[1], /Codex .*97%.*66%/);
+    else assert.doesNotMatch(lines[1], /Codex/);
+    assert.match(lines[1], /Claude/);
     for (const line of lines) assert.ok(line.length <= width);
   }
   footer.dispose();
   handlers.get("session_shutdown")();
 }
-console.log("usage-status: fresh/stale quota rendering passed at six widths");
+console.log("usage-status: fresh/stale quota rendering passed at six widths, Codex hidden by default and shown when enabled");

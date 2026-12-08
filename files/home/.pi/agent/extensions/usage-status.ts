@@ -2,7 +2,11 @@
  * Compact pi footer.
  *
  * Line 1: active provider/model, reasoning level, current context use.
- * Line 2: 5h/7d quota for Claude and Codex, MiniMax quota, Cursor IDE proxy state.
+ * Line 2: 5h/7d quota for Claude (and Codex, when enabled), MiniMax quota, Cursor IDE proxy state.
+ *
+ * Codex is HIDDEN (subscription expired). To restore it everywhere (footer,
+ * quota fetch, quota-status.sh): `touch ~/.pi/agent/extensions/codex-quota.enabled`
+ * then run /reload. Remove the file to hide it again. All the Codex code is kept.
  *
  * Reads from ~/.cache/pi-orchestra/quota/<provider>.json which is owned and
  * refreshed by the quota-cache extension. This extension never blocks the
@@ -16,6 +20,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { truncateToWidth } from "@earendil-works/pi-tui";
 
 const CACHE_DIR = join(homedir(), ".cache", "pi-orchestra", "quota");
+const CODEX_FLAG = join(homedir(), ".pi", "agent", "extensions", "codex-quota.enabled");
+const codexEnabled = (): boolean => existsSync(CODEX_FLAG);
 
 type Codex = { primaryLeft: number; weeklyLeft: number; live: boolean; fetchedAt: number };
 type Claude = { primaryLeft: number; weeklyLeft: number; live: boolean; fetchedAt: number };
@@ -90,7 +96,7 @@ export default function (pi: ExtensionAPI) {
 	const redraw = () => requestRender?.();
 
 	function readQuota(): Quota {
-		const codex = readJson<Codex>("codex");
+		const codex = codexEnabled() ? readJson<Codex>("codex") : undefined;
 		const claude = readJson<Claude>("claude");
 		const minimax = readJson<MiniMax>("minimax");
 		const cursor = readJson<Cursor>("cursor");
@@ -160,7 +166,9 @@ export default function (pi: ExtensionAPI) {
 							: theme.fg("warning", `Cursor IDE ${quota.cursor.state === "stopped" ? "stopped" : "?"}`)
 						: theme.fg("warning", "Cursor ?");
 					const sep = theme.fg("dim", ultraCompact ? " | " : "   |   ");
-					const lineTwo = fit([theme.bold(theme.fg("muted", "Usage  ")), codex, sep, claude, sep, minimax, sep, cursor, ultraCompact ? "" : theme.fg("dim", "   ↻ /usage-cache")], width);
+					const segments = [...(codexEnabled() ? [codex] : []), claude, minimax, cursor];
+					const body = segments.flatMap((segment, index) => (index === 0 ? [segment] : [sep, segment]));
+					const lineTwo = fit([theme.bold(theme.fg("muted", "Usage  ")), ...body, ultraCompact ? "" : theme.fg("dim", "   ↻ /usage-cache")], width);
 
 					const extensionStatuses = footerData.getExtensionStatuses();
 					if (extensionStatuses.size === 0) return [lineOne, lineTwo];

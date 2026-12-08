@@ -24,6 +24,9 @@ import urllib.request
 from pathlib import Path
 
 HOME = Path.home()
+# Codex is HIDDEN (subscription expired). Restore with:
+#   touch ~/.pi/agent/extensions/codex-quota.enabled
+CODEX_FLAG = HOME / ".pi" / "agent" / "extensions" / "codex-quota.enabled"
 NOW_MS = int(time.time() * 1000)
 
 
@@ -35,6 +38,8 @@ def bail(message: str) -> "None":
 def bail_if_unknown(provider: str) -> None:
     if provider not in {"claude", "codex", "minimax", "cursor"}:
         bail(f"unknown provider: {provider}")
+    if provider == "codex" and not CODEX_FLAG.exists():
+        bail("codex: disabled (subscription expired; touch ~/.pi/agent/extensions/codex-quota.enabled to restore)")
 
 
 def fetch_claude() -> dict:

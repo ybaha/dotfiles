@@ -6,17 +6,19 @@ Audited 2026-10-13 against installed Pi 1.1.0 and `@tintinweb/pi-subagents@0.21.
 
 ## Roles
 
+> <!-- CODEX-DISABLED --> **[Codex disabled — subscription expired]** Roles marked ⛔ pin `openai-codex` models, which are unavailable. The pins in `agents/*.md` are unchanged (reversible); repin or avoid these roles until Codex returns. Working today: `worker`, `reviewer-sonnet`, `artist-opus`.
+
 | Type | Pinned model / thinking | Scope |
 |---|---|---|
-| `scout` | Luna / medium | Fast recon; no edits. |
-| `delegate` | Luna / medium | Bounded tasks; not Composer implementation. |
+| `scout` ⛔ | Luna / medium | Fast recon; no edits. |
+| `delegate` ⛔ | Luna / medium | Bounded tasks; not Composer implementation. |
 | `worker` | Composer 2.5 / high | Single-writer implementation; stop on unapproved product/architecture shifts. |
-| `worker-sol` | Sol / high | Implementation when Composer is unavailable or explicitly chosen. |
+| `worker-sol` ⛔ | Sol / high | Implementation when Composer is unavailable or explicitly chosen. |
 | `reviewer-sonnet` | Sonnet / high | Default review; read-only, supervisor runs proof. |
-| `reviewer` | Sol / high | Alternate reviewer; watch Codex quota. |
-| `oracle` | Sol / high | Inherited-context advisor; inspection shell, no writes. |
-| `artist` | Sol / high | Procedural SVG/scene art; single writer. |
-| `artist-opus` | Opus / high | Heavier art pass when Sonnet/Sol is not enough. |
+| `reviewer` ⛔ | Sol / high | Alternate reviewer (Codex disabled; use `reviewer-sonnet`). |
+| `oracle` ⛔ | Sol / high | Inherited-context advisor; inspection shell, no writes. |
+| `artist` ⛔ | Sol / high | Procedural SVG/scene art; single writer. |
+| `artist-opus` | Opus / high | Heavier art pass when Sonnet is not enough (Sol is disabled). |
 
 Every definition disables skills and extensions. Supply the relevant workflow requirements in the handoff; do not assume a child will discover or execute the parent's skill. Scout replaces the default system prompt; the others append. Oracle explicitly inherits context; the other definitions do not require inheritance.
 

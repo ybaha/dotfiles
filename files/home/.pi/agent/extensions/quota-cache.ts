@@ -1,8 +1,11 @@
 /**
  * quota-cache — single-writer quota cache with per-provider TTLs.
  *
- * Owns all rate-limit budgets for Claude, Codex, MiniMax, and the Cursor IDE
- * launchd service. Each provider writes its last good reading to
+ * Owns all rate-limit budgets for Claude, Codex (HIDDEN: see below), MiniMax,
+ * and the Cursor IDE launchd service.
+ *
+ * Codex is not fetched while its subscription is expired. To restore it:
+ * `touch ~/.pi/agent/extensions/codex-quota.enabled` and run /reload. Each provider writes its last good reading to
  * ~/.cache/pi-orchestra/quota/<provider>.json on its own timer plus jitter.
  * The pi footer reads those files; it never blocks on a network call.
  *
@@ -31,12 +34,20 @@ type Snapshot = {
 
 type Slots = Partial<Record<Provider, Snapshot>>;
 
-const TTL_MS: Record<Provider, number> = {
+const ALL_TTL_MS: Record<Provider, number> = {
 	claude: 60_000,
 	codex: 90_000,
 	minimax: 60_000,
 	cursor: 15_000,
 };
+
+const CODEX_FLAG = join(homedir(), ".pi", "agent", "extensions", "codex-quota.enabled");
+
+/** Providers currently fetched; Codex is only included when the flag file exists. */
+function activeProviders(): Provider[] {
+	const codexOn = existsSync(CODEX_FLAG);
+	return (Object.keys(ALL_TTL_MS) as Provider[]).filter((provider) => provider !== "codex" || codexOn);
+}
 
 const STALE_MS = 1_000;
 const refreshInFlight = new Set<Provider>();
@@ -103,7 +114,7 @@ async function refresh(provider: Provider, { force = false }: { force?: boolean 
 	if (refreshInFlight.has(provider)) return;
 	const cached = readCache(provider);
 	const age = cached ? Date.now() - cached.fetchedAt : Infinity;
-	const halfTtl = TTL_MS[provider] / 2;
+	const halfTtl = ALL_TTL_MS[provider] / 2;
 	if (!force && age < halfTtl) return; // coalesce: skip if cache is fresh enough
 	refreshInFlight.add(provider);
 	try {
@@ -117,10 +128,10 @@ async function refresh(provider: Provider, { force = false }: { force?: boolean 
 
 function start(): void {
 	stop();
-	for (const provider of Object.keys(TTL_MS) as Provider[]) {
+	for (const provider of activeProviders()) {
 		const jitter = Math.floor(Math.random() * 5_000);
 		intervals.push(
-			setInterval(() => void refresh(provider), TTL_MS[provider] + jitter),
+			setInterval(() => void refresh(provider), ALL_TTL_MS[provider] + jitter),
 		);
 		// Initial fire (jittered) so the footer isn't blank on startup.
 		setTimeout(() => void refresh(provider, { force: true }), Math.random() * 2_000);
@@ -146,14 +157,14 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_settled", () => {
 		// Nudge, but the per-provider guard inside refresh() decides whether to fetch.
-		for (const provider of Object.keys(TTL_MS) as Provider[]) void refresh(provider);
+		for (const provider of activeProviders()) void refresh(provider);
 	});
 
 	pi.registerCommand("usage-cache", {
-		description: "Force-refresh Claude/Codex/MiniMax quota and Cursor IDE proxy cache",
+		description: "Force-refresh Claude/MiniMax quota (and Codex when enabled) and Cursor IDE proxy cache",
 		handler: async (_args, ctx) => {
 			const tasks: Promise<void>[] = [];
-			for (const provider of Object.keys(TTL_MS) as Provider[]) {
+			for (const provider of activeProviders()) {
 				tasks.push(refresh(provider, { force: true }));
 			}
 			await Promise.all(tasks);
@@ -177,7 +188,7 @@ export default function (pi: ExtensionAPI) {
 	pi.events.on("footer_subscribe", (handler: (slots: Slots) => void) => {
 		const tick = () => {
 			const slots: Slots = {};
-			for (const provider of Object.keys(TTL_MS) as Provider[]) {
+			for (const provider of activeProviders()) {
 				const snap = readCache(provider);
 				if (snap) slots[provider] = snap;
 			}
