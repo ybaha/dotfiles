@@ -63,7 +63,7 @@ if ! is_branch_merged_into_base "$REPO" fix1 "$BASE"; then
 fi
 
 status_out=$("$SCRIPTS/status.sh" --all)
-if ! grep -qE 'fix1\s+.*\s+yes\s*$' <<<"$status_out"; then
+if ! grep -qE 'fix1\s+.*\s+yes(\s+\S+)?\s*$' <<<"$status_out"; then
   echo "status.sh --all did not show merged yes:" >&2
   echo "$status_out" >&2
   exit 1

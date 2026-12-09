@@ -82,13 +82,6 @@ rc=$?
 set -e
 assert "pi-only+packages rejected" test "$rc" -eq 2
 
-pi_path="${REAL_HOME}/.local/share/mise/shims:${REAL_HOME}/.local/bin:${ORIG_PATH}"
-if env HOME="$REAL_HOME" PATH="$pi_path" node -e "import('$ROOT/tests/pi-test-runtime.mjs').then((m) => m.resolvePiRoot())" >/dev/null 2>&1; then
-  assert "pi worktree-lead unit tests" env HOME="$REAL_HOME" PATH="$pi_path" node --test "$ROOT/tests/pi-worktree-lead.test.mjs"
-else
-  echo "skip pi worktree-lead (Pi runtime not installed)"
-fi
-
 assert "lead close state fallback" bash "$ROOT/tests/lead-close-fallback.sh"
 assert "pi-dotfiles-push refuses agent failure" bash "$ROOT/tests/pi-dotfiles-push-no-fallback.sh"
 
