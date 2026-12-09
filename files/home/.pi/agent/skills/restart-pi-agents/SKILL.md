@@ -1,6 +1,7 @@
 ---
 name: restart-pi-agents
 description: Restart replaceable local hc Pi terminals, resuming the session Pi identifies on exit and restarting the caller last. Use after a Pi update or via /restart-pi-agents.
+disable-model-invocation: true
 ---
 
 # Restart Pi agents on hc

@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""machine-hygiene: list stale dev servers and stray browsers; optionally SIGTERM them.
+
+  machine-hygiene                         table + memory summary (read-only)
+  machine-hygiene --older-than 30m        stale if older than 30 minutes
+  machine-hygiene --kill PID [PID ...]    terminate listed PIDs after safety checks
+
+Linux only; reads /proc directly. Never kills by name — only explicit numeric PIDs.
+Skips agent stack processes themselves (pi, hc, herdr*, claude); matched by process name, not substring.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import re
+import signal
+import sys
+import time
+from dataclasses import dataclass
+
+if sys.platform != "linux":
+    print("machine-hygiene: Linux only", file=sys.stderr)
+    sys.exit(2)
+
+_CLK = os.sysconf("SC_CLK_TCK")
+_DUR = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])", re.I)
+_UNIT = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+_PROTECTED = ("pi", "hc", "herdr", "claude")
+_DEV_PHRASES = ("next dev", "next-server", "vite", "tsx watch", "nodemon", "webpack serve", "astro dev")
+_CMD_MAX = 72
+
+
+def parse_older_than(text: str) -> float:
+    s = text.strip()
+    if s == "0":
+        return 0.0
+    parts = _DUR.findall(s)
+    if not parts or _DUR.sub("", s).strip():
+        raise SystemExit(f"machine-hygiene: bad --older-than {text!r}; use 30m, 12h, 2d, 0")
+    return sum(float(n) * _UNIT[u.lower()] for n, u in parts)
+
+
+def format_age(seconds: float) -> str:
+    sec, mins = int(seconds), int(seconds) // 60
+    if sec < 60:
+        return f"{sec}s"
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem_m = divmod(mins, 60)
+    if hours < 24:
+        return f"{hours}h{rem_m}m" if rem_m else f"{hours}h"
+    days, rem_h = divmod(hours, 24)
+    return f"{days}d{rem_h}h" if rem_h else f"{days}d"
+
+
+def human_kib(kib: int) -> str:
+    v, u = float(kib), "KiB"
+    for u in ("KiB", "MiB", "GiB", "TiB"):
+        if v < 1024 or u == "TiB":
+            return f"{int(v)} {u}" if u == "KiB" else f"{v:.1f} {u}"
+        v /= 1024
+    return f"{kib} KiB"
+
+
+def mem_summary() -> str:
+    info: dict[str, int] = {}
+    for line in open("/proc/meminfo"):
+        k, _, rest = line.partition(":")
+        if rest.strip().endswith("kB"):
+            info[k] = int(rest.split()[0])
+    total, avail = info.get("MemTotal", 0), info.get("MemAvailable", info.get("MemFree", 0))
+    stot, sfree = info.get("SwapTotal", 0), info.get("SwapFree", 0)
+    return (
+        f"Memory: {human_kib(max(0, total - avail))} used / {human_kib(total)} total "
+        f"({human_kib(avail)} available); Swap: {human_kib(max(0, stot - sfree))} used / {human_kib(stot)} total"
+    )
+
+
+def _read(pid: int, name: str) -> str:
+    try:
+        return open(f"/proc/{pid}/{name}", "rb").read().decode(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def cmdline(pid: int) -> str:
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+    except OSError:
+        return ""
+    return " ".join(raw.decode(errors="replace").split("\0")).strip()
+
+
+def comm(pid: int) -> str:
+    try:
+        return open(f"/proc/{pid}/comm").read().strip()
+    except OSError:
+        return ""
+
+
+def exe(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return ""
+
+
+def status_uid_ppid(pid: int) -> tuple[int, int]:
+    uid, ppid = -1, 0
+    try:
+        for line in open(f"/proc/{pid}/status"):
+            if line.startswith("Uid:"):
+                uid = int(line.split()[1])
+            elif line.startswith("PPid:"):
+                ppid = int(line.split()[1])
+    except OSError:
+        pass
+    return uid, ppid
+
+
+def proc_age(pid: int, uptime: float) -> float:
+    try:
+        data = open(f"/proc/{pid}/stat").read()
+        # starttime is field 22 after ')'; tail index 19 (state=0 .. starttime=19).
+        start = int(data[data.rfind(")") + 1 :].split()[19])
+    except (OSError, IndexError, ValueError):
+        return 0.0
+    return max(0.0, uptime - start / _CLK)
+
+
+def cwd_bad(pid: int) -> tuple[str, bool]:
+    try:
+        path = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return "?", True
+    bad = path.endswith(" (deleted)") or (not path.endswith(" (deleted)") and not os.path.isdir(path))
+    return path, bad
+
+
+def ppid_map() -> dict[int, int]:
+    m: dict[int, int] = {}
+    for ent in os.listdir("/proc"):
+        if ent.isdigit():
+            pid = int(ent)
+            _, pp = status_uid_ppid(pid)
+            m[pid] = pp
+    return m
+
+
+def ancestors(pid: int, parents: dict[int, int]) -> set[int]:
+    seen, cur = set(), pid
+    while cur > 0 and cur not in seen:
+        seen.add(cur)
+        cur = parents.get(cur, 0)
+    return seen
+
+
+def parent_chain(me: int, parents: dict[int, int]) -> set[int]:
+    """Ancestors of machine-hygiene (parents only, excluding init)."""
+    seen, cur = set(), parents.get(me, 0)
+    while cur > 1 and cur not in seen:
+        seen.add(cur)
+        cur = parents.get(cur, 0)
+    return seen
+
+
+def protected(pid: int, cmd: str, parents: dict[int, int]) -> bool:
+    """Agent-stack processes themselves (pi/hc/herdr/claude), matched on comm or argv[0..1] basename, never substrings."""
+    names = set(_PROTECTED)
+    if comm(pid) in names or comm(pid).startswith("herdr"):
+        return True
+    for tok in cmd.split()[:2]:
+        base = os.path.basename(tok)
+        if base in names or base.startswith("herdr"):
+            return True
+    return False
+
+
+_RUNTIMES = {"node", "nodejs", "bun", "deno", "pnpm", "npm", "npx", "yarn", "tsx"}
+
+
+def kind_of(cmd: str, c: str, ex: str) -> str | None:
+    toks = cmd.split()
+    argv0 = os.path.basename(toks[0]) if toks else ""
+    lcmd = cmd.lower()
+    if "crashpad" in lcmd:
+        return None
+    if any(p in lcmd for p in _DEV_PHRASES) and (argv0 in _RUNTIMES or argv0.startswith(("next", "vite"))):
+        return "dev-server"
+    if argv0 in _RUNTIMES and any(t in ("dev", "serve", "watch") for t in toks[1:]):
+        return "dev-server"
+    names = (c.lower(), os.path.basename(ex).lower(), argv0.lower())
+    if any(re.search(r"chrome|chromium|playwright", n) for n in names):
+        return "browser"
+    return None
+
+
+@dataclass
+class Row:
+    pid: int
+    age: float
+    owner: str
+    kind: str
+    cwd: str
+    cmd: str
+    stale: bool
+
+
+def scan(uid: int, user: str, threshold: float, uptime: float, parents: dict[int, int]) -> list[Row]:
+    out: list[Row] = []
+    for ent in os.listdir("/proc"):
+        if not ent.isdigit():
+            continue
+        pid = int(ent)
+        if pid == os.getpid():
+            continue
+        puid, _ = status_uid_ppid(pid)
+        if puid != uid:
+            continue
+        cmd = cmdline(pid)
+        if protected(pid, cmd, parents):
+            continue
+        kind = kind_of(cmd, comm(pid), exe(pid))
+        if not kind:
+            continue
+        cwd, bad = cwd_bad(pid)
+        age = proc_age(pid, uptime)
+        disp = cmd if len(cmd) <= _CMD_MAX else cmd[: _CMD_MAX - 1] + "…"
+        out.append(Row(pid, age, user, kind, cwd, disp, age > threshold or bad))
+    out.sort(key=lambda r: (-r.age, r.pid))
+    return out
+
+
+def print_table(rows: list[Row]) -> None:
+    print(f"{'PID':>7}  {'AGE':>7}  {'OWNER':<8}  {'KIND':<11}  {'STALE':<5}  {'CWD':<24}  CMD")
+    print("-" * 100)
+    for r in rows:
+        cw = r.cwd if len(r.cwd) <= 24 else "…" + r.cwd[-23:]
+        print(f"{r.pid:>7}  {format_age(r.age):>7}  {r.owner:<8}  {r.kind:<11}  "
+              f"{'yes' if r.stale else 'no':<5}  {cw:<24}  {r.cmd}")
+
+
+def kill_ok(pid: int, uid: int, me: int, thr: float, uptime: float, parents: dict[int, int], zero: bool) -> str | None:
+    if pid == me:
+        return "refusing self"
+    if pid in parent_chain(me, parents):
+        return "ancestor of machine-hygiene"
+    if not os.path.exists(f"/proc/{pid}"):
+        return "not found"
+    puid, _ = status_uid_ppid(pid)
+    if puid != uid:
+        return "other user"
+    cmd = cmdline(pid)
+    if protected(pid, cmd, parents):
+        return "protected pi-hc process"
+    if not kind_of(cmd, comm(pid), exe(pid)):
+        return "not a candidate"
+    age = proc_age(pid, uptime)
+    if not zero and age <= thr:
+        return "younger than threshold"
+    return None
+
+
+def kill_pid(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        print(f"{pid}: already gone")
+        return
+    except PermissionError:
+        print(f"{pid}: permission denied")
+        return
+    end = time.time() + 3
+    while time.time() < end:
+        if not os.path.exists(f"/proc/{pid}"):
+            print(f"{pid}: SIGTERM ok")
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+        print(f"{pid}: SIGKILL after SIGTERM")
+    except ProcessLookupError:
+        print(f"{pid}: gone during wait")
+    except PermissionError:
+        print(f"{pid}: SIGKILL permission denied")
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="machine-hygiene", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--older-than", default="12h", metavar="DURATION")
+    p.add_argument("--kill", nargs="+", metavar="PID")
+    args = p.parse_args(argv)
+    thr = parse_older_than(args.older_than)
+    zero = thr == 0.0
+    uid, user = os.getuid(), getpass.getuser()
+    uptime = float(open("/proc/uptime").read().split()[0])
+    parents = ppid_map()
+
+    if args.kill:
+        bad = False
+        for tok in args.kill:
+            if not tok.isdigit():
+                print(f"{tok}: not a numeric PID")
+                bad = True
+                continue
+            pid = int(tok)
+            why = kill_ok(pid, uid, os.getpid(), thr, uptime, parents, zero)
+            if why:
+                print(f"{pid}: refused ({why})")
+                bad = True
+            else:
+                kill_pid(pid)
+        return 1 if bad else 0
+
+    rows = scan(uid, user, thr, uptime, parents)
+    print_table(rows)
+    print()
+    print(mem_summary())
+    stale = [r for r in rows if r.stale]
+    ex = " ".join(str(r.pid) for r in stale[:3]) or (str(rows[0].pid) if rows else "")
+    hint = "machine-hygiene --kill" + (f" {ex}" if ex else "")
+    print(f"{len(stale)} stale candidate(s). Example: {hint}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
