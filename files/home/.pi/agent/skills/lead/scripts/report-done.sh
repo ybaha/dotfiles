@@ -54,3 +54,6 @@ jq -n --arg slug "$SLUG" --arg sha "$HEAD" --argjson ahead "$ahead" --argjson di
   '{slug:$slug, sha:$sha, ahead:$ahead, dirty:$dirty, note:$note, at:$at}' >"$tmp"
 mv "$tmp" "$MARKER"
 echo "marker: ${MARKER_DIR}/${SLUG}.json sha=${HEAD} ahead=${ahead} dirty=${dirty}"
+summary="report ready: ${ahead} commit(s) ahead, ${dirty} uncommitted"
+[[ -z "$NOTE" ]] || summary="${summary}; ${NOTE}"
+inbox_append "$SLUG" "done" "$summary" "$HEAD" || echo "warning: inbox event not recorded" >&2

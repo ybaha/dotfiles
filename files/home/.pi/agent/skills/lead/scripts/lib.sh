@@ -217,3 +217,38 @@ watcher_terminal() {
   jq -e --arg s "$slug" '.labels["dotfiles.watcher"] == $s' <<<"$info" >/dev/null && printf '%s' "$address"
   return 0
 }
+
+# --- Inbox: append-only per-worker event log (JSONL) plus per-lead "seen" cursors. ---
+inbox_dir() { printf '%s/inbox' "$(state_dir)"; }
+inbox_file() { printf '%s/%s.jsonl' "$(inbox_dir)" "$1"; }
+inbox_seen_dir() { printf '%s/inbox-seen' "$(state_dir)"; }
+lead_key() { local k="${HC_TERMINAL_ID:-default}"; printf '%s' "${k//[^A-Za-z0-9_.-]/_}"; }
+
+# inbox_append SLUG KIND MSG [SHA]: one line, a single O_APPEND write (atomic for short lines).
+inbox_append() {
+  local slug="$1" kind="$2" msg="$3" sha="${4:-}" dir file line
+  dir="$(inbox_dir)"
+  file="$(inbox_file "$slug")"
+  [[ ! -L "$dir" && ! -L "$file" ]] || { echo "refuse: symlinked inbox path" >&2; return 1; }
+  mkdir -p "$dir"
+  msg="$(printf '%s' "$msg" | tr -d '\000-\037' | cut -c1-200)"
+  line="$(jq -cn --argjson ts "$(date +%s)" --arg slug "$slug" --arg kind "$kind" --arg msg "$msg" --arg sha "$sha" \
+    '{ts:$ts, slug:$slug, kind:$kind, msg:$msg} + (if $sha != "" then {sha:$sha} else {} end)')"
+  printf '%s\n' "$line" >>"$file"
+}
+
+# Remove per-worker inbox/status state; only the exact computed paths under the state dir.
+clean_slug_state() {
+  local slug="$1" dir seen tmp f
+  validate_slug "$slug"
+  dir="$(state_dir)"
+  rm -f -- "$(inbox_file "$slug")" "$dir/status/$slug.json"
+  seen="$(inbox_seen_dir)"
+  if [[ -d "$seen" && ! -L "$seen" ]]; then
+    for f in "$seen"/*.json; do
+      [[ -f "$f" && ! -L "$f" ]] || continue
+      tmp="$f.$$"
+      if jq --arg s "$slug" 'del(.[$s])' "$f" >"$tmp" 2>/dev/null; then mv "$tmp" "$f"; else rm -f "$tmp"; fi
+    done
+  fi
+}

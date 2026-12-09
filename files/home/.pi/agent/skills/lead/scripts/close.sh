@@ -64,5 +64,6 @@ if [[ "$(jq -r '.state' <<<"$INFO")" == live ]]; then
 fi
 hc rm "$TERMINAL" >/dev/null
 rm -f "$STATE_FILE"
+clean_slug_state "$SLUG"
 echo "close: ${SLUG} terminal and state removed"
 echo "retained: $WT and worktree/${SLUG}; worktree deletion requires separate owner approval"

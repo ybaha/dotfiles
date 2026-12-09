@@ -5,7 +5,7 @@ description: Run one lead session that spawns and reviews labeled hc worktree wo
 
 # Lead (worktree workers)
 
-One Pi session plans work, spawns isolated worktree workers, reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts: `~/.pi/agent/skills/lead/scripts/{spawn.sh,prompt.sh,status.sh,stop.sh,watch.sh,close.sh,report-done.sh,watch-gc.sh}`.
+One Pi session plans work, spawns isolated worktree workers, reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts: `~/.pi/agent/skills/lead/scripts/{spawn.sh,prompt.sh,status.sh,stop.sh,watch.sh,close.sh,report-done.sh,watch-gc.sh}` (`watch.py` is the watcher; `tests/` holds its unittests). Inbox: `status.sh --inbox [--peek]`, `/status`.
 
 ## 1. Role
 
@@ -46,18 +46,21 @@ Pick the model by `--role`, not `--model`. `delegate` and `scout` subagent front
 
 Pass `--no-watch` to `spawn.sh` for conversational or founder-driven terminals (chat, advisor, `demo-preview`-style direct chat) that must not ping you every turn. Attach a watcher later with `watch.sh <slug> --lead $HC_TERMINAL_ID` only for lead-owned implementation workers.
 
-Otherwise: do not poll or sleep-loop. `spawn.sh` starts watcher `lw-<slug>` which `hc send`s ONE short line per **distinct report event**:
+Otherwise: do not poll or sleep-loop. Workers no longer type into your chat for routine events. `spawn.sh` starts watcher `lw-<slug>`, which appends every event to an inbox (`~/.pi/agent/state/worktree-watchers/inbox/<slug>.jsonl`; kinds `done idle blocked error exited stall nudged`; carries only a one-line summary, no worker text):
 
-- **`REPORT READY (marker)`** — worker ran `report-done.sh --slug <slug>` (last action in every worker brief). One notice per changed marker in `~/.pi/agent/state/worktree-watchers/done/<slug>.json`.
-- **`idle, no report (heuristic)`** — rare fallback: worker idle, no background subagents, no marker, quiet ≥ `LEAD_WATCH_QUIET_SEC` (default 300s). At most once per distinct git/screen fingerprint.
-- **`blocked` / `error` / `exited`** — unchanged; blocked is never forced.
+- **Immediate (one `hc send` line)** — `[lead-watch] <slug> NEEDS YOU: blocked|error|exited`. Blocked is never forced.
+- **Batched (recorded only)** — `done` (worker ran `report-done.sh --slug <slug>`, the last action of every brief; it still writes the marker `done/<slug>.json` and now also the inbox event), `idle` (heuristic: idle, no marker, no background agents, quiet ≥ `LEAD_WATCH_QUIET_SEC`, default 300s), `stall`, `nudged`.
+- **Digest** — one line `[lead-inbox] 3 reports ready (a, b, c); 1 stalled (d). Run: status.sh --inbox`, sent only when your terminal is idle/done (never `working`) and either all your workers have settled for ≥30s (`LEAD_DIGEST_DEBOUNCE_SEC`) or ≥ `LEAD_DIGEST_MIN_GAP_SEC` (900) have passed since the later of the last digest and the oldest unreported event. A flock makes exactly one watcher send. Events you already read with `--inbox` are not repeated.
+- **Stall watchdog** — status `working` (or idle/done with a dirty tree and no marker) and no commit/dirty-file change/status change for `LEAD_STALL_MIN` (45) min → `stall` event; if the turn ended (idle/done) ONE nudge is sent per episode (`nudged` event). Never nudges working/blocked terminals.
 
-A done while the footer still shows `N running agents` is held until they finish. Notices carry no worker text — `hc read` the report. `watch-gc.sh [--kill]` lists stale watchers by PID file; `status.sh` shows watcher liveness. Watchers exit when the worker is gone, after `close.sh` (stops by PID), or TTL `LEAD_WATCH_TTL_SEC` (default 12h).
+Read events with `~/.pi/agent/skills/lead/scripts/status.sh --inbox` (marks them seen; `--peek` does not) or the `/status` prompt; the footer (`extensions/lead-inbox.ts`) shows `N working · N done · N needs you` for your session. Digest delivery is `hc send`: an extension `sendMessage` custom message cannot be raised from the watcher process, and an extension poll that injected one would cost a turn too; the footer is the quiet channel. Then `hc read --lines 80 <terminal>` for the report.
 
-- After yielding with workers running, just yield; the line wakes you. Do not tell the user "I will bring you the result" unless a watcher is running (`hc ls`: `lw-<slug>`).
+A done while the footer still shows `N running agents` is held until they finish. `watch-gc.sh [--kill]` lists stale watchers (and inbox files without a worker) by PID file; `status.sh` shows watcher liveness. Watchers exit when the worker is gone, after `close.sh` (stops by PID, removes that worker's inbox and status), or TTL `LEAD_WATCH_TTL_SEC` (default 12h).
+
+- After yielding with workers running, just yield; a digest or a NEEDS YOU line wakes you. Do not tell the user "I will bring you the result" unless a watcher is running (`hc ls`: `lw-<slug>`).
 - Lead restarted (new `$HC_TERMINAL_ID`)? `watch.sh <slug> --lead $HC_TERMINAL_ID` re-points the notice; a worker spawned outside a terminal, or one started by hand, gets its watcher with the same command.
 - A failed delivery is logged on the watcher's screen (`hc read lw-<slug>`); it exits when the worker's terminal is gone and `close.sh` stops it first.
-- On demand: `hc get <terminal>`, `hc read --lines 80 <terminal>`, `status.sh` / `status.sh --all`. `hc wait <terminal>` only for an immediate dependency. The legacy `worktree-lead` footer and `/workers` command stay disabled on hc.
+- On demand: `hc get <terminal>`, `hc read --lines 80 <terminal>`, `status.sh` / `status.sh --all`. `hc wait <terminal>` only for an immediate dependency. The legacy `worktree-lead` footer is removed; its `/workers` command stays gone.
 
 ## 5. Review
 
@@ -90,7 +93,8 @@ Refuses an unmerged branch or dirty worktree unless `--force`, and always verifi
 ## 8. Gotchas
 
 - On setup/start/readiness failure, worktree/state may remain. Inspect before retrying; do not automatically delete branches/directories.
-- The watcher is `lw-<slug>` (hc) running `watch.py`; it records `~/.pi/agent/state/worktree-watchers/watch-pid/<slug>.pid`. Stop it with `close.sh` or `watch-gc.sh --kill`, never `pkill`/`killall`. Restart watchers after script updates so they load new code.
+- The watcher is `lw-<slug>` (hc) running `watch.py`; it records `~/.pi/agent/state/worktree-watchers/watch-pid/<slug>.pid`. Stop it with `close.sh` or `watch-gc.sh --kill`, never `pkill`/`killall`. Restart watchers after script updates so they load new code (`close.sh` stops one by PID; `watch.sh <slug>` starts it again; old watchers keep the old chatty behaviour until then).
+- Inbox state lives under the watcher state dir (`inbox/`, `inbox-seen/`, `status/`, `digest/`); `close.sh` and `watch-gc.sh --kill` remove only a slug's own files. `inbox-seen` cursors are line counts per lead terminal (`$HC_TERMINAL_ID`).
 - `hc ls` shows no labels; scripts verify ownership with `hc get`. hc addresses are base 36 (`t3s`), which the scripts accept.
 - `prompt.sh` sends without `--if`, so it works on a `done` terminal; `hc send --if` accepts only `idle|working`, so `--if idle` fails with `status_mismatch` on `done`. `turn` in `hc get` counts finished turns, so it stays 0 during the first one.
 - `delegate` / `scout` ignore caller `model`; frontmatter pins win — check `/agents`.
