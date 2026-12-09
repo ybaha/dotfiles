@@ -18,7 +18,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 PID_DIR="$(state_dir)/watch-pid"
-[[ -d "$PID_DIR" ]] || { echo "no watcher PID files"; exit 0; }
 
 now=$(date +%s)
 shopt -s nullglob
@@ -68,6 +67,20 @@ for pf in "$PID_DIR"/*.pid; do
       kill "$pid" 2>/dev/null || true
     fi
     rm -f "$pf"
+    [[ "$reason" == *no-state* ]] && clean_slug_state "$slug"
   fi
 done
 [[ "$found" -eq 1 ]] || echo "no watcher PID files"
+
+# Inbox files whose worker registration is gone.
+INBOX_DIR="$(inbox_dir)"
+if [[ -d "$INBOX_DIR" && ! -L "$INBOX_DIR" ]]; then
+  for inbox in "$INBOX_DIR"/*.jsonl; do
+    [[ -f "$inbox" ]] || continue
+    slug="${inbox##*/}"; slug="${slug%.jsonl}"
+    (validate_slug "$slug") 2>/dev/null || continue
+    [[ -f "$(state_file_for "$slug")" ]] && continue
+    printf '%-16s %-8s %s\n' "$slug" orphan "inbox-without-state"
+    [[ "$KILL" == true ]] && clean_slug_state "$slug"
+  done
+fi

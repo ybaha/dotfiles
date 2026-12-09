@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Fake `hc` for the lead tests. State: $FAKE_HC_DIR/state.json.
+
+{"terminals": {"t1": {"name": "w", "status": "idle", "status_ms": 0, "send_rc": 0}},
+ "events": [ ... json lines printed by `hc events` ... ]}
+Sends are appended to $FAKE_HC_DIR/sends.jsonl as {"to", "text"}.
+"""
+import json
+import os
+import sys
+import time
+
+root = os.environ['FAKE_HC_DIR']
+state = json.load(open(os.path.join(root, 'state.json')))
+terms = state.get('terminals', {})
+args = sys.argv[1:]
+cmd = args[0] if args else ''
+
+
+def find(ref):
+    for addr, t in terms.items():
+        if ref in (addr, t.get('name')):
+            return addr, t
+    return None, None
+
+
+if cmd == 'ls':
+    print(json.dumps({'terminals': [
+        {'address': a, 'name': t.get('name'), 'state': t.get('state', 'live'), 'status': t.get('status')}
+        for a, t in terms.items()]}))
+elif cmd == 'get':
+    addr, t = find(args[1])
+    if t is None:
+        sys.exit(1)
+    print(json.dumps({'address': addr, 'name': t.get('name'), 'state': t.get('state', 'live'),
+                      'status': {'state': t.get('status')}, 'status_ms': t.get('status_ms', 0)}))
+elif cmd == 'send':
+    addr, t = find(args[1])
+    time.sleep(float(os.environ.get('FAKE_HC_SEND_SLEEP', 0)))
+    rc = (t or {}).get('send_rc', 0 if t else 1)
+    if rc == 0:
+        with open(os.path.join(root, 'sends.jsonl'), 'a') as handle:
+            handle.write(json.dumps({'to': addr, 'text': args[2]}) + '\n')
+    sys.exit(rc)
+elif cmd == 'events':
+    for event in state.get('events', []):
+        print(json.dumps(event), flush=True)
+elif cmd == 'read':
+    pass
+else:
+    sys.exit(2)

@@ -6,20 +6,30 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 SHOW_ALL=false
+INBOX=false
+PEEK=false
+USAGE="Usage: status.sh [--all] [--inbox [--peek]]"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --all) SHOW_ALL=true; shift ;;
-    -h|--help) usage_die "Usage: status.sh [--all]" ;;
-    *) usage_die "Usage: status.sh [--all]" ;;
+    --inbox) INBOX=true; shift ;;
+    --peek) INBOX=true; PEEK=true; shift ;;
+    -h|--help) usage_die "$USAGE" ;;
+    *) usage_die "$USAGE" ;;
   esac
 done
 
 DIR="$(state_dir)"
-[[ -d "$DIR" ]] || { echo "no workers"; exit 0; }
+if [[ "$INBOX" == true ]]; then
+  empty_msg="no new events"
+else
+  empty_msg="no workers"
+fi
+[[ -d "$DIR" ]] || { echo "$empty_msg"; exit 0; }
 
 shopt -s nullglob
 FILES=("$DIR"/*.json)
-[[ ${#FILES[@]} -gt 0 ]] || { echo "no workers"; exit 0; }
+[[ ${#FILES[@]} -gt 0 ]] || { echo "$empty_msg"; exit 0; }
 
 LEAD_TERMINAL="${HC_TERMINAL_ID:-}"
 LEAD_CWD="$PWD"
@@ -33,6 +43,44 @@ matches_lead() {
     jq -e --arg p "$LEAD_TERMINAL" --arg c "$LEAD_CWD" '.lead.terminal == $p or .lead.cwd == $c' "$f" >/dev/null 2>&1
   else
     jq -e --arg c "$LEAD_CWD" '.lead.cwd == $c' "$f" >/dev/null 2>&1
+  fi
+}
+
+# Print unseen inbox events of this lead's workers (oldest first); advance the cursor unless --peek.
+show_inbox() {
+  local seen_dir seen_file seen_json f slug inbox seen total printed=0 updates="{}" lines
+  seen_dir="$(inbox_seen_dir)"
+  seen_file="$seen_dir/$(lead_key).json"
+  seen_json="{}"
+  [[ -f "$seen_file" && ! -L "$seen_file" ]] && seen_json="$(jq -c 'if type == "object" then . else {} end' "$seen_file" 2>/dev/null || echo '{}')"
+  lines=""
+  for f in "${FILES[@]}"; do
+    matches_lead "$f" || continue
+    slug="$(jq -r '.slug // empty' "$f")"
+    validate_slug "$slug" 2>/dev/null || continue
+    inbox="$(inbox_file "$slug")"
+    [[ -f "$inbox" && ! -L "$inbox" ]] || continue
+    seen="$(jq -r --arg s "$slug" '.[$s] // 0' <<<"$seen_json")"
+    [[ "$seen" =~ ^[0-9]+$ ]] || seen=0
+    total="$(wc -l <"$inbox")"
+    (( total > seen )) || continue
+    lines+="$(tail -n +"$((seen + 1))" "$inbox" | head -n "$((total - seen))" | jq -r '[(.ts | strftime("%H:%M")), .slug, .kind, .msg, (.sha // "" | .[0:7])] | @tsv' 2>/dev/null | awk -F'\t' '{printf "%s %-14s %-8s %s%s\n", $1, $2, $3, $4, ($5 == "" ? "" : " (" $5 ")")}')"$'\n'
+    updates="$(jq -c --arg s "$slug" --argjson n "$total" '. + {($s): $n}' <<<"$updates")"
+    printed=1
+  done
+  if [[ "$printed" -eq 0 || -z "${lines//$'\n'/}" ]]; then
+    echo "no new events"
+  else
+    printf '%s' "$lines" | sort -s -k1,1
+  fi
+  if [[ "$PEEK" != true && "$updates" != "{}" ]]; then
+    mkdir -p "$seen_dir"
+    (
+      flock 9
+      cur="{}"
+      [[ -f "$seen_file" ]] && cur="$(jq -c 'if type == "object" then . else {} end' "$seen_file" 2>/dev/null || echo '{}')"
+      jq -c --argjson u "$updates" '. + $u' <<<"$cur" >"$seen_file.$$" && mv "$seen_file.$$" "$seen_file"
+    ) 9>"$seen_dir/.lock"
   fi
 }
 
@@ -81,6 +129,11 @@ worker_last_line() {
   fi
   printf '%s' "$last"
 }
+
+if [[ "$INBOX" == true ]]; then
+  show_inbox
+  exit 0
+fi
 
 printf "%-16s %-32s %5s %5s %6s %s\n" "SLUG" "LAST" "AHEAD" "DIRTY" "MERGED" "WATCHER"
 found=0

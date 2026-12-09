@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start (or point) the completion watcher of one worker: it tells the lead terminal once per turn.
+# Start (or point) the watcher of one worker: records inbox events, interrupts the lead only for blocked/error/exited, and batches the rest into a digest.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,11 +43,18 @@ NAME="$(watcher_name "$SLUG")"
 EXTRA_ARGS=()
 [[ -n "${LEAD_WATCH_QUIET_SEC:-}" ]] && EXTRA_ARGS+=(--quiet "$LEAD_WATCH_QUIET_SEC")
 [[ -n "${LEAD_WATCH_TTL_SEC:-}" ]] && EXTRA_ARGS+=(--ttl "$LEAD_WATCH_TTL_SEC")
-printf -v LAUNCH 'PATH=%q:$PATH exec %q %q --slug %q --state %q %s' \
-  "$HC_DIR" "$PYTHON_BIN" "$SCRIPT_DIR/watch.py" "$SLUG" "$STATE_FILE" "${EXTRA_ARGS[*]}"
+ENV_PREFIX=""
+for var in LEAD_STALL_MIN LEAD_STALL_POLL_SEC LEAD_DIGEST_MIN_GAP_SEC LEAD_DIGEST_DEBOUNCE_SEC; do
+  if [[ -n "${!var:-}" ]]; then
+    [[ "${!var}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || usage_die "$var must be a number"
+    ENV_PREFIX+="$var=${!var} "
+  fi
+done
+printf -v LAUNCH '%sPATH=%q:$PATH exec %q %q --slug %q --state %q %s' \
+  "$ENV_PREFIX" "$HC_DIR" "$PYTHON_BIN" "$SCRIPT_DIR/watch.py" "$SLUG" "$STATE_FILE" "${EXTRA_ARGS[*]}"
 # Own tab in the worker's workspace; removed by hc when the worker's terminal is gone.
 OUT="$(hc run --bg --no-parent --rm --name "$NAME" --cwd "$WT" \
   --label "herdr.space=$SLUG" --label "herdr.tab=$SLUG:watch" \
   --label "ovis.workspace=$SLUG" --label "ovis.tab=watch" --label "ovis.pane=$NAME" \
   --label "dotfiles.watcher=$SLUG" "$LAUNCH")"
-echo "watcher: $NAME ($(jq -r '.address' <<<"$OUT")) tells ${LEAD_TERMINAL} when ${SLUG} finishes a turn"
+echo "watcher: $NAME ($(jq -r '.address' <<<"$OUT")) records ${SLUG} events for ${LEAD_TERMINAL}"
