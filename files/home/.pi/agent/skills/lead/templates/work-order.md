@@ -27,6 +27,7 @@ Explicit non-goals and files owned by another worker or deliverable.
 - You are the orchestrator in this worktree only.
 - Delegate code edits to `worker` (Composer 2.5) subagents with self-contained prompts (files, current behaviour, target behaviour, checks).
 - Review every diff; you commit in logical steps. Do not push.
+- Follow the "Standing rules" in the worker brief (background long processes, `qa-slot.sh` for e2e, no name-based kills).
 
 ## Verify
 

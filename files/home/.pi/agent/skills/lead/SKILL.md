@@ -17,21 +17,30 @@ You manage; you do not write product code in the base repo worktree. One writer 
 - Commit the work order under the target repo’s `docs/.../work-orders/` (often inside the worker’s tree after spawn).
 - Parallel workers only when file sets do not overlap; give distinct ports per worker.
 
+## Session hygiene
+
+- Keep a `STATUS.md` (from `templates/STATUS.md`) updated at every merge.
+- Compact around 150k tokens.
+- Start a fresh lead for a new phase and read `STATUS.md` first.
+
 ## 3. Spawn
 
 ```bash
 ~/.pi/agent/skills/lead/scripts/spawn.sh \
   --slug <kebab≤16> --brief <file> \
   [--repo <root>] [--repo-name <name>] [--base <branch>] \
-  [--model <id>]  # default claude-bridge/claude-sonnet-5-5:medium \
-  [--setup "cmd"] [--no-watch]
+  [--role impl|complex|review|mech]  # default impl; table in roles.conf \
+  [--model <id> --allow-model-override]  # exception only; prints a warning \
+  [--setup "cmd"] [--no-watch] [--dry-run]
 ```
+
+Roles (`roles.conf`): `impl` Sonnet high (default), `complex` Opus high, `review` Sonnet high, `mech` MiniMax M3.1 Flash medium. `--dry-run` prints the resolved role/model/path/branch and creates nothing.
 
 `--repo-name` defaults to the repo basename; generic names like `src` use the parent directory. Setup output goes to `~/.pi/agent/state/worktree-setup/<slug>.log` and is never printed.
 
 Build the brief from `templates/worker-brief.md`. If `<repo>/.herdr/worktree-setup.sh` exists, `spawn.sh` runs it in the new worktree (copy env, install deps, etc.) — never log env contents.
 
-Default model is overridable; `delegate` and `scout` subagent frontmatter pins still win — check `/agents`.
+Pick the model by `--role`, not `--model`. `delegate` and `scout` subagent frontmatter pins still win — check `/agents`.
 
 ## 4. Wait
 

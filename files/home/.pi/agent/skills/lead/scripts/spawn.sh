@@ -10,7 +10,11 @@ BRIEF=""
 REPO=""
 REPO_NAME=""
 BASE=""
-MODEL="claude-bridge/claude-sonnet-5-5:medium"
+ROLE="impl"
+MODEL=""
+ALLOW_OVERRIDE=0
+DRY_RUN=0
+USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|complex|review|mech] [--model ID --allow-model-override] [--setup CMD] [--no-watch] [--dry-run]'
 SETUP=""
 WATCH=1
 
@@ -21,18 +25,31 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO="${2:?}"; shift 2 ;;
     --repo-name) REPO_NAME="${2:?}"; shift 2 ;;
     --base) BASE="${2:?}"; shift 2 ;;
+    --role) ROLE="${2:?}"; shift 2 ;;
     --model) MODEL="${2:?}"; shift 2 ;;
+    --allow-model-override) ALLOW_OVERRIDE=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
     --setup) SETUP="${2:?}"; shift 2 ;;
     --no-watch) WATCH=0; shift ;;
     -h|--help)
-      usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]"
+      usage_die "$USAGE"
       ;;
-    *) usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]" ;;
+    *) usage_die "$USAGE" ;;
   esac
 done
 
-[[ -n "$SLUG" && -n "$BRIEF" ]] || usage_die "Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--model ID] [--setup CMD] [--no-watch]"
+[[ -n "$SLUG" && -n "$BRIEF" ]] || usage_die "$USAGE"
 validate_slug "$SLUG"
+
+ROLES_FILE="$SCRIPT_DIR/../roles.conf"
+ROLE_MODEL="$(awk -v r="$ROLE" '$1 == r && $1 !~ /^#/ {print $2; exit}' "$ROLES_FILE" 2>/dev/null)"
+[[ -n "$ROLE_MODEL" ]] || { echo "unknown role: $ROLE (see $ROLES_FILE)" >&2; exit 2; }
+if [[ -n "$MODEL" ]]; then
+  [[ "$ALLOW_OVERRIDE" == 1 ]] || { echo "--model requires --allow-model-override; use --role (roles.conf)" >&2; exit 2; }
+  echo "WARN: model override ${MODEL} replaces role ${ROLE} (${ROLE_MODEL})" >&2
+else
+  MODEL="$ROLE_MODEL"
+fi
 [[ -f "$BRIEF" ]] || { echo "brief file not found: $BRIEF" >&2; exit 2; }
 
 if [[ -z "$REPO" ]]; then
@@ -76,6 +93,16 @@ REPO_NAME="$(resolve_repo_name)"
 WT_PATH="$HOME/.herdr/worktrees/${REPO_NAME}/${SLUG}"
 LEAD_TERMINAL="${HC_TERMINAL_ID:-}"
 LEAD_CWD="$PWD"
+
+if [[ "$DRY_RUN" == 1 ]]; then
+  echo "dry-run: no worktree or terminal created"
+  echo "role=${ROLE}"
+  echo "model=${MODEL}"
+  echo "path=${WT_PATH}"
+  echo "branch=worktree/${SLUG}"
+  echo "base=${BASE}"
+  exit 0
+fi
 
 # Existing ~/.herdr/worktrees directories are user data: never replace them.
 [[ ! -e "$WT_PATH" ]] || { echo "worktree path already exists: $WT_PATH" >&2; exit 1; }
