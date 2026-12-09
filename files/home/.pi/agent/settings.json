@@ -22,26 +22,29 @@
   "packages": [
     "npm:pi-claude-bridge",
     "npm:@tintinweb/pi-subagents@0.21.0",
-    "npm:@machine-made/pi-effort@0.1.2"
+    "npm:@machine-made/pi-effort@0.1.2",
+    "npm:pi-idle-compact"
   ],
   "steeringMode": "one-at-a-time",
   "followUpMode": "one-at-a-time",
   "transport": "auto",
   "defaultProjectTrust": "ask",
   "enableInstallTelemetry": true,
-  "lastChangelogVersion": "1.5.2",
+  "lastChangelogVersion": "1.9.0",
   "extensionChangelogVersions": {
-    "{\"source\":\"npm:@tintinweb/pi-subagents@0.21.0\",\"scope\":\"user\"}": "0.21.0"
+    "{\"source\":\"npm:@tintinweb/pi-subagents@0.21.0\",\"scope\":\"user\"}": "0.21.0",
+    "{\"source\":\"npm:@machine-made/pi-effort@0.1.2\",\"scope\":\"user\"}": "0.1.2",
+    "{\"source\":\"npm:pi-idle-compact\",\"scope\":\"user\"}": "0.2.0"
   },
   "extensions": [
     "-extensions/herdr-agent-state.ts",
-    "-extensions/herdr-subagent-state/index.ts",
-    "-extensions/worktree-lead.ts",
-    "-extensions/worktree-watcher-status.ts"
+    "-extensions/herdr-subagent-state/index.ts"
   ],
   "pi-effort": {
     "modelEffort": {
-      "claude-bridge/claude-sonnet-5-5": "high"
+      "claude-bridge/claude-sonnet-5-5": "high",
+      "claude-bridge/claude-opus-5-5": "high",
+      "claude-bridge/claude-fable-5-2": "medium"
     },
     "showModelEffortInFooter": false
   }

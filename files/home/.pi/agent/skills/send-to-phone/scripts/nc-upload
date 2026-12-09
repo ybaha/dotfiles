@@ -42,8 +42,10 @@ done
 
 token=${NC_AGENT_TOKEN:-}
 if [[ -z $token ]]; then
+  # macOS Keychain, else the Linux Secret Service keyring (secret-tool).
   token=$(security find-generic-password -s nextcloud-agent -a "$NC_USER" -w 2>/dev/null) ||
-    { echo "nc-upload: no app password in Keychain service nextcloud-agent; see 'New machine' in SKILL.md" >&2; exit 1; }
+    token=$(secret-tool lookup service nextcloud-agent account "$NC_USER" 2>/dev/null) ||
+    { echo "nc-upload: no app password in Keychain/keyring service nextcloud-agent; see 'New machine' in SKILL.md" >&2; exit 1; }
 fi
 
 urlencode_path() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$1"; }
