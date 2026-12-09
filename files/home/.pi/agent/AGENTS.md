@@ -14,4 +14,12 @@
 - Do not put credentials in repositories or prompts. Keep Pi auth local in `~/.pi/agent/auth.json`. Ask before installing/updating integrations, packages, or plugins on a machine.
 - Tailnet directory: `http://agents/` lists every durable home-cluster and dev service with URL, auth location and examples (agents: `/index.md`, `/services.json`, `/status.json`). Look there before guessing a URL or port. When you add, move or remove a front end/API reachable on the tailnet (Tailscale Serve, LXC/VM service, durable dev tool; not temporary `/preview` URLs), update `directory/registry.toml` in the dotfiles repo and run `directory/deploy` in the same task if both exist on this machine. List where credentials live, never the credentials.
 
+## Communication
+
+- Short, plain answers; lead with the result.
+- No internal codes (WO-xx, SHAs, lane names) unless asked.
+- Status: one line per item.
+- Ask all open decisions in one batch; never assume.
+- When resuming a session, start with a one-sentence "where we were".
+
 When relevant, consult the short guides in the dotfiles repo's `docs/agent-stack/`; do not load them for every task.

@@ -22,6 +22,19 @@ You are the **worker** in this worktree — not the lead. You orchestrate; you d
 
 Follow `~/.pi/agent/AGENTS.md` and this repo’s `AGENTS.md`. No secrets in prompts or commits.
 
+## Standing rules
+
+- Never run a dev server/watcher/long process in the foreground: background it with `timeout` and a log file; stop only what you started.
+- Wrap any command that can exceed 2 min in `timeout`; if one blocks >10 min, interrupt it and report.
+- Never `pkill`/`killall` by name; kill only PIDs you started.
+- Use only the ports from your brief.
+- Never end a turn with plain text while work remains: call a tool, run `report-done.sh`, or ask one concrete question and stop.
+- Commit WIP before long/risky steps and before ending.
+- Open every screenshot with the read tool; state what is visible and its dimensions before claiming UI done.
+- e2e/Playwright/browser runs only through `~/.pi/agent/skills/lead/scripts/qa-slot.sh -- CMD`.
+- Review your diff against `templates/review-checklist.md` before the report.
+- Stay inside owned files; no secrets.
+
 ## Verify before reporting done
 
 Run the work order’s verify section. Capture screenshots if UI changed.

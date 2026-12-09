@@ -4,12 +4,25 @@ Before substantial delegation: `bash ~/.pi/agent/extensions/quota-status.sh`; co
 
 | Role | Model / rule |
 |---|---|
-| Planning/review | Shared main-session default is `claude-bridge/claude-sonnet-5-5` / high (`settings.json`). Oracle and `reviewer` pin Opus/high; route routine reviews to `reviewer-sonnet`. <!-- CODEX-DISABLED --> ~~Sol oracle/reviewer (hit usage limits ~50×), Astra for cheaper planning.~~ **[Codex disabled — subscription expired]** |
+| Planning/review | Shared main-session default is `claude-bridge/claude-sonnet-5-5` / high (`settings.json`). Oracle and `reviewer` pin Opus/high; route routine reviews to `reviewer-sonnet`. |
 | Implementation | After plan approval, Cursor Composer 2.5 via `cursor-ide` and the local IDE proxy; never Cursor `agent` CLI or `composer-2.5-fast`. |
-| Bounded native work | `scout`/`delegate` (Haiku); MiniMax M3.1 Flash only for mechanical work followed by stronger review. <!-- CODEX-DISABLED --> ~~Luna~~ **[Codex disabled — subscription expired]** |
+| Bounded native work | `scout`/`delegate` (Haiku); MiniMax M3.1 Flash only for mechanical work followed by stronger review. |
 | Delegation | Background by default. Explicitly use `run_in_background: true` for independent work; continue or yield for notifications, not a blocking join. pi-subagents are temporary Pi children, not durable hc terminals. One writer per worktree; compact fresh handoffs and fresh review. |
 
 Never use the direct Anthropic API for Claude. If a service/model is unavailable on this host, ask rather than silently changing billing or execution mode.
+
+### Lead worker roles
+
+`lead/scripts/spawn.sh --role` resolves from `skills/lead/roles.conf`; `--model` needs `--allow-model-override`.
+
+| Role | Model |
+|---|---|
+| `impl` (default) | `claude-bridge/claude-sonnet-5-5:high` |
+| `complex` | `claude-bridge/claude-opus-5-5:high` |
+| `review` | `claude-bridge/claude-sonnet-5-5:high` |
+| `mech` | `minimax/MiniMax-M3.1-Flash:medium` |
+
+Edits inside a worker still go to the `worker` (Composer) subagent. Codex is disabled; restore steps are in [PROVIDERS.md](PROVIDERS.md).
 
 Persistent terminals use hc; Ovis/herdr-app grouping is label-based, not old Herdr pane IDs. Chief is disabled pending an hc port. See [HC.md](HC.md) for lifecycle and command mappings.
 
