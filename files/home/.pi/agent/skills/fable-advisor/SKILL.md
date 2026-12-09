@@ -1,6 +1,7 @@
 ---
 name: fable-advisor
 description: Get a plan from the latest Fable in its own worktree, then have the latest Sonnet implement it in a second worktree. Use for /skill:fable-advisor <goal> or "ask Fable how to build X, then build it".
+disable-model-invocation: true
 ---
 
 # Fable advisor, Sonnet builder
