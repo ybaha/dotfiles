@@ -111,6 +111,7 @@ link_pi_paths() {
   link_path .pi/agent/extensions
   link_path .pi/agent/skills
   link_path .pi/agent/prompts
+  link_path .pi/agent/jobs
   link_path .pi/agent/chief-of-staff
   link_path .agents/skills
   link_path .local/share/preview-hub
