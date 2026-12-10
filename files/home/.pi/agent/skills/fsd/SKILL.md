@@ -1,6 +1,6 @@
 ---
 name: fsd
-description: Build an agreed change end to end: capture "before", build in worktrees, independent code review, browser e2e when the UI changed, then one before/after page published with /preview. Use only for /skill:fsd after the user and lead agreed what to build.
+description: "Build an agreed change end to end: capture \"before\", build in worktrees, independent code review, browser e2e when the UI changed, then one before/after page published with /preview. Use only for /skill:fsd after the user and lead agreed what to build."
 disable-model-invocation: true
 ---
 
