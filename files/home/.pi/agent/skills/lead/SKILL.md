@@ -99,6 +99,7 @@ Refuses an unmerged branch or dirty worktree unless `--force`, and always verifi
 - `prompt.sh` sends without `--if`, so it works on a `done` terminal; `hc send --if` accepts only `idle|working`, so `--if idle` fails with `status_mismatch` on `done`. `turn` in `hc get` counts finished turns, so it stays 0 during the first one.
 - `delegate` / `scout` ignore caller `model`; frontmatter pins win — check `/agents`.
 - `HC_TERMINAL_ID` is an hc address, not a legacy pane ID. Old state files cannot safely target hc; migrate them manually. After an hc Pi restart, scripts resolve the preserved unique worker name to its new address and recheck ownership; read-only lead listing can fall back to cwd.
+- Do not poll workers with recurring subagents or `stuck-check.sh` loops. Each run wakes the lead and fills its chat (a postmixr lead ran one every 30 min, 83 times). The watcher's stall nudge and `status.sh --inbox` replace it; `schedulingEnabled` is false in `subagents.json`.
 - Shared services and ports belong to other projects — never stop them.
 - No secrets in briefs or work orders.
 - One writer per worktree; ask before push/deploy.

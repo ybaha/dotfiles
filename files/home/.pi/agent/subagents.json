@@ -5,5 +5,6 @@
   "disableDefaultAgents": true,
   "fallbackSubagent": "none",
   "maxSubagentDepth": 1,
-  "workflowsEnabled": false
+  "workflowsEnabled": false,
+  "schedulingEnabled": false
 }
