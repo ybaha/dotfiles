@@ -1,6 +1,6 @@
 ---
 name: remind
-description: Schedule a reminder or a future agent job (e.g. "in 2 hours"), delivered by desktop notification and Telegram. Use for /remind, "remind me in X", "do Y in 2 hours", "check on Z later", or "wake me/this agent at 17:00". Linux only.
+description: Schedule a reminder or a future agent job (e.g. "in 2 hours"), delivered by desktop notification and Telegram. Recurring unattended agent jobs too. Use for /remind, "remind me in X", "do Y in 2 hours", "check on Z later", "wake me/this agent at 17:00", or recurring daily/weekly checks. Linux only.
 ---
 
 # Remind
@@ -14,3 +14,14 @@ Use the `remind` CLI (systemd user timers; survives reboots, fires late if the m
 - Confirm back in one line: the id and the local time it fires.
 
 Setup (once, Baha only): `remind token` (hidden prompt), message the bot in Telegram, `remind setup`. Never ask for, print or log the token; it lives in `~/.config/remind/` (0600). Until set up, reminders still show as desktop notifications and `remind` prints a note. If `remind status` shows `hc` missing, `--job` is unavailable.
+
+## Recurring jobs
+
+Job definitions: `~/.pi/agent/jobs/<name>.md` (dotfiles `files/home/.pi/agent/jobs/`). YAML frontmatter (`name`, `schedule` as systemd OnCalendar, `cwd`, plus optional `model`, `timeout`, `enabled`, `notify`, `max_quota_used`); body = the prompt.
+
+1. Write the `.md` file, then `remind job install <name>` (user timers `remind-job-<name>.*`, `Persistent=true`).
+2. `remind job ls [--json]` — schedule, state, next run, last result.
+3. `remind job run <name> --dry-run` before a real test; `remind job run <name> --now` starts a manual run (uses quota).
+4. `remind job pause|resume <name>`, `remind job logs <name> [-n N]`.
+
+Details: `docs/agent-stack/JOBS.md` in dotfiles. To create or change jobs from chat, use `/skill:jobs`.

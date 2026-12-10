@@ -1,0 +1,1 @@
+Run `remind job ls`. For each listed job, read the first lines of its newest report in `~/.pi/agent/state/job-runs/<name>/` (newest file: `ls -t` that directory, then `head`). Reply in at most 8 short plain lines: name, verdict, date, one-line gist; put ACTION NEEDED first. If `$ARGUMENTS` is non-empty, read `~/.pi/agent/skills/jobs/SKILL.md` and follow it for: $ARGUMENTS
