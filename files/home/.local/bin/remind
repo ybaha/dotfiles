@@ -8,6 +8,10 @@
                                                   start an interactive agent in an hc terminal at that time
   remind ls | cancel <id|all> | notify <text> | ping | setup | token | status
 
+  remind job ls | job install [--all|<name>] | job pause|resume <name>
+  remind job run <name> [--now] [--dry-run] | job logs <name> | job digest [--notify]
+  Scheduled agent jobs from ~/.pi/agent/jobs/*.md (systemd OnCalendar timers).
+
 Each reminder is a persistent systemd unit pair (~/.config/systemd/user/remind-<id>.*) with
 Persistent=true, so it survives reboots and fires late if the machine was off. State lives in
 ~/.local/share/remind/; the Telegram token and chat id in ~/.config/remind/ (0600, never printed).
@@ -16,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import getpass
 import json
 import os
@@ -293,6 +298,498 @@ def prune_done(keep: int = 50) -> None:
         p.unlink(missing_ok=True)
 
 
+# ---- scheduled jobs (markdown defs + systemd remind-job-*.timer) --------------------------------
+
+JOB_NAME_RE = re.compile(r"^[a-z0-9_][a-z0-9_-]{0,18}$")
+JOB_KNOWN_KEYS = frozenset(
+    {"name", "schedule", "cwd", "model", "timeout", "enabled", "notify", "max_quota_used"}
+)
+JOB_DEFAULT_MODEL = "claude-bridge/claude-sonnet-5-5:high"
+JOB_NOTIFY_VALUES = frozenset({"on-action", "always", "never"})
+JOB_VERDICT_RE = re.compile(r"^Verdict:\s*(OK|ACTION NEEDED|FAILED)\b", re.I)
+JOB_QUOTA_RE = re.compile(r"5h:\s*(\d+)% used")
+
+JOB_PREAMBLE = """\
+Scheduled unattended job {name} (run {run_id}). Nobody is watching; this is a one-shot run—do not ask questions.
+READ-ONLY unless the job text explicitly says otherwise: never push, deploy, restart services, run migrations, spend money, change production, or print secrets or personal data (aggregates only). No subagents unless the job says so.
+Write the final report to {report_path} (create parent directories). Short plain English. FIRST line exactly one of: Verdict: OK | Verdict: ACTION NEEDED | Verdict: FAILED. Then findings, then proposed actions each with severity (P1/P2/P3), likely cause, and an exact next step.
+Last step: run {finish_cmd} (records the result and sends notification), then end your turn; do not keep waiting.
+If you cannot complete the job, write a report with Verdict: FAILED and the reason, and still run the finish command.
+"""
+
+
+def jobdefs_dir() -> Path:
+    return Path(os.environ.get("REMIND_JOBDEFS_DIR") or HOME / ".pi" / "agent" / "jobs")
+
+
+def job_runs_dir() -> Path:
+    return Path(os.environ.get("REMIND_JOB_RUNS_DIR") or HOME / ".pi" / "agent" / "state" / "job-runs")
+
+
+def job_history_path(name: str) -> Path:
+    return data_dir() / "job-history" / f"{name}.jsonl"
+
+
+def job_lock_path(name: str) -> Path:
+    return data_dir() / "job-locks" / f"{name}.lock"
+
+
+def job_paused_path(name: str) -> Path:
+    return data_dir() / "job-paused" / name
+
+
+def job_paused(name: str) -> bool:
+    return job_paused_path(name).exists()
+
+
+def parse_job_bool(text: str, *, path: Path, key: str) -> bool:
+    s = text.strip().lower()
+    if s in ("true", "yes", "1"):
+        return True
+    if s in ("false", "no", "0"):
+        return False
+    raise RemindError(f"{path}: invalid {key}: {text!r}")
+
+
+def validate_job_schedule(schedule: str, path: Path) -> None:
+    if "\n" in schedule:
+        raise RemindError(f"{path}: schedule must not contain a newline")
+    if os.environ.get("REMIND_NO_SYSTEMD") == "1":
+        return
+    exe = shutil.which("systemd-analyze")
+    if not exe:
+        return
+    r = subprocess.run([exe, "calendar", schedule], capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or "").strip() or f"exit {r.returncode}"
+        raise RemindError(f"{path}: invalid schedule {schedule!r}: {msg}")
+
+
+def parse_jobfile(path: Path) -> dict:
+    try:
+        text = path.read_text()
+    except OSError as e:
+        raise RemindError(f"{path}: cannot read: {e}") from e
+    if not text.startswith("---"):
+        raise RemindError(f"{path}: missing frontmatter")
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        raise RemindError(f"{path}: missing closing --- in frontmatter")
+    fm_raw, body = parts[1], parts[2].strip()
+    if not body:
+        raise RemindError(f"{path}: empty job body")
+    fm: dict[str, str] = {}
+    for lineno, raw in enumerate(fm_raw.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" not in line:
+            raise RemindError(f"{path}: invalid frontmatter line {lineno}: {raw!r}")
+        key, _, val = line.partition(":")
+        key, val = key.strip(), val.strip()
+        if (len(val) >= 2 and val[0] == val[-1] and val[0] in "'\""):
+            val = val[1:-1]
+        if key in fm:
+            raise RemindError(f"{path}: duplicate key {key!r}")
+        if key not in JOB_KNOWN_KEYS:
+            raise RemindError(f"{path}: unknown key {key!r}")
+        fm[key] = val
+    stem = path.stem
+    if "name" not in fm:
+        raise RemindError(f"{path}: missing required key name")
+    if fm["name"] != stem:
+        raise RemindError(f"{path}: name {fm['name']!r} must match file stem {stem!r}")
+    if not JOB_NAME_RE.fullmatch(stem):
+        raise RemindError(f"{path}: invalid job name {stem!r}")
+    for req in ("schedule", "cwd"):
+        if req not in fm:
+            raise RemindError(f"{path}: missing required key {req}")
+    schedule = fm["schedule"].strip()
+    validate_job_schedule(schedule, path)
+    cwd = str(Path(fm["cwd"]).expanduser())
+    if not cwd.startswith("/"):
+        raise RemindError(f"{path}: cwd must be an absolute path")
+    model = fm.get("model", JOB_DEFAULT_MODEL).strip() or JOB_DEFAULT_MODEL
+    timeout_s = fm.get("timeout", "45m")
+    try:
+        timeout_sec = parse_duration(timeout_s)
+    except RemindError as e:
+        raise RemindError(f"{path}: invalid timeout: {e}") from e
+    enabled = parse_job_bool(fm.get("enabled", "true"), path=path, key="enabled") if "enabled" in fm else True
+    notify = fm.get("notify", "on-action").strip().lower()
+    if notify not in JOB_NOTIFY_VALUES:
+        raise RemindError(f"{path}: invalid notify {notify!r}; use on-action, always, or never")
+    max_raw = fm.get("max_quota_used", "85")
+    try:
+        max_quota = int(max_raw)
+    except ValueError as e:
+        raise RemindError(f"{path}: invalid max_quota_used {max_raw!r}") from e
+    if max_quota < 0 or max_quota > 100:
+        raise RemindError(f"{path}: max_quota_used must be 0-100")
+    return {
+        "name": stem,
+        "schedule": schedule,
+        "cwd": cwd,
+        "model": model,
+        "timeout": timeout_s,
+        "timeout_sec": timeout_sec,
+        "enabled": enabled,
+        "notify": notify,
+        "max_quota_used": max_quota,
+        "body": body,
+        "path": str(path),
+    }
+
+
+def load_jobdef(name: str) -> dict:
+    path = jobdefs_dir() / f"{name}.md"
+    if not path.is_file():
+        raise RemindError(f"No job definition {name}")
+    return parse_jobfile(path)
+
+
+def all_jobdefs() -> list[tuple[str, dict | str]]:
+    d = jobdefs_dir()
+    if not d.is_dir():
+        return []
+    out: list[tuple[str, dict | str]] = []
+    for p in sorted(d.glob("*.md")):
+        try:
+            out.append((p.stem, parse_jobfile(p)))
+        except RemindError as e:
+            out.append((p.stem, str(e)))
+    return out
+
+
+def append_job_history(name: str, event: dict) -> None:
+    path = job_history_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = dict(event)
+    row.setdefault("ts", dt.datetime.now().isoformat(timespec="seconds"))
+    with path.open("a") as f:
+        f.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+
+def read_job_history(name: str) -> list[dict]:
+    path = job_history_path(name)
+    if not path.is_file():
+        return []
+    out: list[dict] = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line:
+            out.append(json.loads(line))
+    return out
+
+
+def job_run_id(now: dt.datetime | None = None) -> str:
+    t = now or dt.datetime.now()
+    return t.strftime("%Y%m%d-%H%M%S")
+
+
+def job_report_path(name: str, day: dt.date | None = None) -> Path:
+    d = day or dt.date.today()
+    return job_runs_dir() / name / f"{d.isoformat()}.md"
+
+
+def quota_command() -> list[str]:
+    raw = os.environ.get("REMIND_QUOTA_CMD")
+    if raw:
+        return shlex.split(raw)
+    return ["bash", os.path.expanduser("~/.pi/agent/extensions/quota-status.sh")]
+
+
+def read_quota_percent() -> tuple[int | None, str]:
+    try:
+        r = subprocess.run(quota_command(), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"quota unknown ({e})"
+    if r.returncode != 0:
+        return None, "quota unknown"
+    for i, line in enumerate(r.stdout.splitlines()):
+        if line.startswith("Claude"):
+            for j in range(i, min(i + 6, len(r.stdout.splitlines()))):
+                m = JOB_QUOTA_RE.search(r.stdout.splitlines()[j])
+                if m:
+                    return int(m.group(1)), ""
+    return None, "quota unknown"
+
+
+def hc_get_json(target: str) -> dict | None:
+    if not shutil.which("hc"):
+        return None
+    try:
+        r = subprocess.run(["hc", "get", target, "--json"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def terminal_status_state(term: dict) -> str | None:
+    st = term.get("status")
+    if st is None:
+        return None
+    if isinstance(st, dict):
+        return st.get("state")
+    return None
+
+
+def terminal_is_working(term: dict) -> bool:
+    state = term.get("state")
+    if state == "finished":
+        return False
+    if state != "live":
+        return False
+    st = terminal_status_state(term)
+    return st not in ("done", "idle", "error")
+
+
+def terminal_labels(term: dict) -> dict[str, str]:
+    labels = term.get("labels") or {}
+    if isinstance(labels, dict):
+        return {str(k): str(v) for k, v in labels.items()}
+    return {}
+
+
+def parse_report_verdict(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = JOB_VERDICT_RE.match(line)
+        if m:
+            return m.group(1).upper()
+        return None
+    return None
+
+
+def job_notify_text(name: str, verdict: str, report: Path) -> str:
+    return f"{name}: {verdict} — {report}"
+
+
+def job_should_notify(jdef: dict, verdict: str) -> bool:
+    mode = jdef.get("notify", "on-action")
+    if mode == "never":
+        return False
+    if mode == "always":
+        return True
+    return verdict != "OK"
+
+
+def quota_notified_today(name: str) -> bool:
+    today = dt.date.today().isoformat()
+    for ev in reversed(read_job_history(name)):
+        if not ev.get("ts", "").startswith(today):
+            break
+        if ev.get("status") == "skipped: quota" and ev.get("notified"):
+            return True
+    return False
+
+
+def find_open_start(name: str) -> dict | None:
+    events = read_job_history(name)
+    open_runs: dict[str, dict] = {}
+    last_open: dict | None = None
+    for ev in events:
+        run = ev.get("run")
+        if not run:
+            continue
+        if ev.get("event") == "start":
+            open_runs[run] = ev
+            last_open = ev
+        elif ev.get("event") in ("end", "skip"):
+            open_runs.pop(run, None)
+            if last_open and last_open.get("run") == run:
+                last_open = None
+    if not open_runs:
+        return None
+    for ev in reversed(events):
+        if ev.get("event") == "start" and ev.get("run") in open_runs:
+            return ev
+    return None
+
+
+def overlap_skip_needed(name: str, jdef: dict) -> bool:
+    start = find_open_start(name)
+    if not start:
+        return False
+    try:
+        started = dt.datetime.fromisoformat(start["ts"])
+    except (KeyError, ValueError):
+        return False
+    if (dt.datetime.now() - started).total_seconds() >= jdef["timeout_sec"]:
+        return False
+    addr = start.get("address") or start.get("terminal", "")
+    if not addr:
+        return False
+    term = hc_get_json(addr)
+    if not term:
+        return False
+    labels = terminal_labels(term)
+    if labels.get("remind.job") != name:
+        return False
+    return terminal_is_working(term)
+
+
+def job_cleanup() -> None:
+    if not shutil.which("hc"):
+        return
+    try:
+        r = subprocess.run(["hc", "ls", "--all", "--json", "--label", "remind=job"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return
+    if r.returncode != 0:
+        return
+    try:
+        rows = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return
+    if isinstance(rows, dict):
+        rows = rows.get("terminals") or rows.get("items") or []
+    if not isinstance(rows, list):
+        return
+    cutoff = dt.datetime.now().timestamp() * 1000 - 3 * 86400 * 1000
+    for row in rows:
+        if isinstance(row, str):
+            addr = row
+        elif isinstance(row, dict):
+            addr = row.get("address") or row.get("name") or ""
+        else:
+            continue
+        if not addr:
+            continue
+        term = hc_get_json(addr)
+        if not term:
+            continue
+        labels = terminal_labels(term)
+        if "remind.job" not in labels:
+            continue
+        state = term.get("state")
+        st = terminal_status_state(term)
+        ok = state == "finished" or (state == "live" and st in ("done", "idle"))
+        if not ok:
+            continue
+        created = term.get("created_ms")
+        if created is None or created >= cutoff:
+            continue
+        if state == "live":
+            subprocess.run(["hc", "kill", addr], capture_output=True, text=True, timeout=30)
+        subprocess.run(["hc", "rm", addr], capture_output=True, text=True, timeout=30)
+
+
+def job_unit_name(name: str) -> str:
+    return f"remind-job-{name}"
+
+
+def job_service_text(name: str) -> str:
+    script = os.path.realpath(__file__)
+    env_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    return (
+        f"[Unit]\nDescription=remind scheduled job {name}\n\n"
+        f"[Service]\nType=oneshot\n"
+        f"Environment={unit_quote('PATH=' + env_path)}\n"
+        f"ExecStart={unit_quote(script)} job run {name}\n"
+        f"TimeoutStartSec=300\n"
+    )
+
+
+def job_timer_text(name: str, schedule: str) -> str:
+    return (
+        f"[Unit]\nDescription=remind job timer {name}\n\n"
+        f"[Timer]\nOnCalendar={schedule}\n"
+        f"Persistent=true\nAccuracySec=30s\n\n"
+        f"[Install]\nWantedBy=timers.target\n"
+    )
+
+
+def write_job_unit_file(path: Path, content: str) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file() and path.read_text() == content:
+        return False
+    path.write_text(content)
+    return True
+
+
+def list_stale_job_units(desired: set[str]) -> list[str]:
+    udir = unit_dir()
+    if not udir.is_dir():
+        return []
+    stale: list[str] = []
+    for p in udir.glob("remind-job-*.timer"):
+        base = p.name[: -len(".timer")]
+        if not base.startswith("remind-job-"):
+            continue
+        jname = base[len("remind-job-"):]
+        if jname not in desired:
+            stale.append(jname)
+    return sorted(set(stale))
+
+
+def remove_job_units(name: str, *, reload: bool = True) -> bool:
+    changed = False
+    systemctl("disable", "--now", f"{job_unit_name(name)}.timer", check=False)
+    for suffix in ("timer", "service"):
+        p = unit_dir() / f"{job_unit_name(name)}.{suffix}"
+        if p.exists():
+            p.unlink()
+            changed = True
+    if changed and reload:
+        systemctl("daemon-reload", check=False)
+    return changed
+
+
+def job_timer_next(name: str) -> str:
+    if os.environ.get("REMIND_NO_SYSTEMD") == "1":
+        return "not installed"
+    r = systemctl("show", f"{job_unit_name(name)}.timer", "-p", "NextElapseUSecRealtime", "--value", check=False)
+    val = (r.stdout or "").strip()
+    if r.returncode != 0 or not val or val in ("n/a", "-", "0"):
+        return "not installed"
+    return val
+
+
+def job_display_state(name: str, jdef_or_err: dict | str) -> str:
+    if isinstance(jdef_or_err, str):
+        return "invalid"
+    if job_paused(name):
+        return "paused"
+    if not jdef_or_err.get("enabled", True):
+        return "disabled"
+    return "enabled"
+
+
+def job_last_result(name: str) -> str:
+    for ev in reversed(read_job_history(name)):
+        if ev.get("event") == "end" and ev.get("status"):
+            return f"{ev['status']} {ev.get('ts', '')[:10]}"
+        if ev.get("event") == "skip" and ev.get("status"):
+            return f"{ev['status']} {ev.get('ts', '')[:10]}"
+    return "-"
+
+
+def pick_terminal_name(name: str, now: dt.datetime) -> str:
+    primary = f"job-{name}-{now.strftime('%Y%m%d')}"
+    alt = f"job-{name}-{now.strftime('%m%d%H%M')}"
+    term = hc_get_json(primary)
+    if term and term.get("state") == "live":  # a live terminal (even finished its turn) still owns the name
+        return alt
+    return primary
+
+
+def record_job_skip(name: str, status: str, detail: str = "", *, notified: bool = False) -> str:
+    run = job_run_id()
+    append_job_history(name, {"run": run, "event": "skip", "status": status, "detail": detail, "notified": notified})
+    return run
+
+
 # ---- commands -----------------------------------------------------------------------------------
 
 def schedule(args: argparse.Namespace, due: dt.datetime, now: dt.datetime) -> int:
@@ -486,6 +983,419 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_job_ls(args: argparse.Namespace) -> int:
+    rows = []
+    for name, jdef in all_jobdefs():
+        schedule = jdef["schedule"] if isinstance(jdef, dict) else "-"
+        rows.append({
+            "name": name,
+            "schedule": schedule,
+            "state": job_display_state(name, jdef),
+            "next": job_timer_next(name),
+            "last": job_last_result(name),
+        })
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("No job definitions.")
+        return 0
+    for row in rows:
+        print(f"{row['name']:<20} {row['schedule']:<22} {row['state']:<10} {row['next']:<24} {row['last']}")
+    return 0
+
+
+def _job_units_exist(name: str) -> bool:
+    udir = unit_dir()
+    if not udir.is_dir():
+        return False
+    return any(udir.glob(f"remind-job-{name}.*"))
+
+
+def _install_one_job(name: str) -> str:
+    path = jobdefs_dir() / f"{name}.md"
+    if not path.is_file():
+        if _job_units_exist(name):
+            remove_job_units(name)
+            return "removed"
+        raise RemindError(f"No job definition {name}")
+    jdef = parse_jobfile(path)  # invalid file: raise, leave existing units untouched
+    if not jdef.get("enabled", True) or job_paused(name):
+        remove_job_units(name)
+        return "skipped (disabled)"
+    service = job_service_text(name)
+    timer = job_timer_text(name, jdef["schedule"])
+    changed = False
+    changed |= write_job_unit_file(unit_dir() / f"{job_unit_name(name)}.service", service)
+    changed |= write_job_unit_file(unit_dir() / f"{job_unit_name(name)}.timer", timer)
+    if changed:
+        systemctl("daemon-reload", check=False)
+    systemctl("enable", "--now", f"{job_unit_name(name)}.timer", check=False)
+    return "installed" if changed else "unchanged"
+
+
+def cmd_job_install(args: argparse.Namespace) -> int:
+    if not args.all and not args.name:
+        raise RemindError("job install needs a job name or --all")
+    desired: set[str] = set()
+    if args.all:
+        for name, jdef in all_jobdefs():
+            if isinstance(jdef, str):
+                desired.add(name)  # invalid file: keep its units, report below
+            elif jdef.get("enabled", True) and not job_paused(name):
+                desired.add(name)
+        targets = sorted({name for name, _ in all_jobdefs()})
+        stale = list_stale_job_units(desired) if args.all else []
+        for name in stale:
+            remove_job_units(name)
+            print(f"{name}: removed")
+    else:
+        targets = [args.name]
+    for name in targets:
+        try:
+            outcome = _install_one_job(name)
+        except RemindError as e:
+            if args.all:
+                print(f"{name}: error: {e}", file=sys.stderr)
+                continue
+            raise
+        print(f"{name}: {outcome}")
+    return 0
+
+
+def cmd_job_pause(args: argparse.Namespace) -> int:
+    load_jobdef(args.name)
+    job_paused_path(args.name).parent.mkdir(parents=True, exist_ok=True)
+    job_paused_path(args.name).touch()
+    systemctl("disable", "--now", f"{job_unit_name(args.name)}.timer", check=False)
+    print(f"paused {args.name}")
+    return 0
+
+
+def cmd_job_resume(args: argparse.Namespace) -> int:
+    load_jobdef(args.name)
+    job_paused_path(args.name).unlink(missing_ok=True)
+    svc = unit_dir() / f"{job_unit_name(args.name)}.timer"
+    if svc.is_file():
+        systemctl("enable", "--now", f"{job_unit_name(args.name)}.timer", check=False)
+        print(f"resumed {args.name}")
+    else:
+        print(f"resumed {args.name} (run: remind job install {args.name})")
+    return 0
+
+
+def _format_history_line(ev: dict) -> str:
+    ts = ev.get("ts", "?")
+    event = ev.get("event", "?")
+    run = ev.get("run", "-")
+    parts = [ts, event, run]
+    if ev.get("status"):
+        parts.append(ev["status"])
+    if ev.get("detail"):
+        parts.append(ev["detail"])
+    return "  ".join(parts)
+
+
+def cmd_job_logs(args: argparse.Namespace) -> int:
+    load_jobdef(args.name)
+    events = read_job_history(args.name)
+    tail = events[-args.n:] if args.n else events
+    for ev in tail:
+        print(_format_history_line(ev))
+    if shutil.which("journalctl") and os.environ.get("REMIND_NO_SYSTEMD") != "1":
+        r = subprocess.run(
+            ["journalctl", "--user", "-u", f"{job_unit_name(args.name)}.service", "-n", str(args.n), "--no-pager"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if r.stdout:
+            print(r.stdout.rstrip())
+    return 0
+
+
+def cmd_job_digest(args: argparse.Namespace) -> int:
+    yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    lines = [f"Jobs {yesterday}:"]
+    all_ok = True
+    had_line = False
+    for name, jdef in all_jobdefs():
+        if isinstance(jdef, str):
+            continue
+        verdict = None
+        for ev in reversed(read_job_history(name)):
+            if not ev.get("ts", "").startswith(yesterday):
+                continue
+            if ev.get("event") == "end":
+                verdict = ev.get("status", "?")
+                break
+            if ev.get("event") == "skip":
+                verdict = ev.get("status", "skipped")
+                break
+        if verdict is None:
+            if jdef.get("enabled", True):
+                lines.append(f"{name}: no run")
+                all_ok = False
+                had_line = True
+            continue
+        lines.append(f"{name}: {verdict}")
+        had_line = True
+        if verdict != "OK":
+            all_ok = False
+    if not had_line:
+        lines.append("(no jobs)")
+    elif all_ok and had_line:
+        lines.append("All enabled jobs: OK")
+    text = "\n".join(lines)
+    print(text)
+    if args.notify:
+        deliver(text)
+    return 0
+
+
+def cmd_job_run(args: argparse.Namespace) -> int:
+    timer_path = not args.now and not args.dry_run
+    try:
+        jdef = load_jobdef(args.name)
+    except RemindError as e:
+        if timer_path:
+            deliver(f"remind job {args.name}: invalid job file: {e}")
+        raise
+    if args.dry_run:
+        if job_paused(args.name):
+            print("note: job is paused")
+        if not jdef.get("enabled", True):
+            print("note: job is disabled")
+        used, detail = read_quota_percent()
+        now = dt.datetime.now()
+        run = job_run_id(now)
+        term = pick_terminal_name(args.name, now)
+        report = job_report_path(args.name, now.date())
+        script = os.path.realpath(__file__)
+        finish_cmd = shlex.join([script, "job", "finish", args.name, "--run", run])
+        preamble = JOB_PREAMBLE.format(
+            name=args.name, run_id=run, report_path=report,
+            finish_cmd=finish_cmd,
+        )
+        prompt = preamble + "\n\n" + jdef["body"]
+        cmd = [
+            "hc", "run", "--bg", "--json", "--no-parent", "--name", term,
+            "--label", "remind=job", "--label", f"remind.job={args.name}",
+            "--label", f"remind.run={run}", "--cwd", jdef["cwd"],
+            "pi", "--model", jdef["model"], prompt,
+        ]
+        print(f"model: {jdef['model']}")
+        print(f"cwd: {jdef['cwd']}")
+        print(f"terminal: {term}")
+        print(f"report: {report}")
+        print(f"timeout: {jdef['timeout']}")
+        qtxt = f"{used}%" if used is not None else "unknown"
+        print(f"quota: {qtxt}" + (f" ({detail})" if detail and used is None else ""))
+        print("hc argv:", shlex.join(cmd[:-1]) + " " + shlex.quote(prompt))
+        print("--- prompt ---")
+        print(prompt)
+        print("(dry run: nothing started, no history written)")
+        return 0
+    if not args.now:
+        if job_paused(args.name):
+            record_job_skip(args.name, "skipped: paused")
+            print(f"skipped: paused {args.name}")
+            return 0
+        if not jdef.get("enabled", True):
+            record_job_skip(args.name, "skipped: disabled")
+            print(f"skipped: disabled {args.name}")
+            return 0
+    lock_path = job_lock_path(args.name)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    lock_file = os.fdopen(lock_fd, "r+")
+    try:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            record_job_skip(args.name, "skipped: overlap", "overlap")
+            print(f"skipped: overlap {args.name} (lock)")
+            return 0
+        if overlap_skip_needed(args.name, jdef):
+            record_job_skip(args.name, "skipped: overlap")
+            print(f"skipped: overlap {args.name}")
+            return 0
+        quota_detail = ""
+        used, qunk = read_quota_percent()
+        if used is not None and used > jdef["max_quota_used"]:
+            notified = quota_notified_today(args.name)
+            if not notified:
+                deliver(f"remind job {args.name}: skipped: quota ({used}% > {jdef['max_quota_used']}%)")
+                notified = True
+            record_job_skip(args.name, "skipped: quota", f"{used}% > {jdef['max_quota_used']}%", notified=notified)
+            print(f"skipped: quota {args.name}")
+            return 0
+        if qunk:
+            quota_detail = qunk
+        job_cleanup()
+        if not Path(jdef["cwd"]).is_dir():
+            msg = f"cwd missing: {jdef['cwd']}"
+            append_job_history(args.name, {"run": job_run_id(), "event": "skip", "status": "failed", "detail": msg})
+            deliver(f"remind job {args.name}: {msg}")
+            raise RemindError(msg)
+        now = dt.datetime.now()
+        run = job_run_id(now)
+        term = pick_terminal_name(args.name, now)
+        report = job_report_path(args.name, now.date())
+        report.parent.mkdir(parents=True, exist_ok=True)
+        script = os.path.realpath(__file__)
+        finish_cmd = shlex.join([script, "job", "finish", args.name, "--run", run])
+        preamble = JOB_PREAMBLE.format(name=args.name, run_id=run, report_path=report, finish_cmd=finish_cmd)
+        prompt = preamble + "\n\n" + jdef["body"]
+        cmd = [
+            "hc", "run", "--bg", "--json", "--no-parent", "--name", term,
+            "--label", "remind=job", "--label", f"remind.job={args.name}",
+            "--label", f"remind.run={run}", "--cwd", jdef["cwd"],
+            "pi", "--model", jdef["model"], prompt,
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout).strip()[:300]
+            append_job_history(args.name, {"run": run, "event": "end", "status": "failed",
+                                          "detail": f"hc run failed: {err}"})
+            deliver(f"remind job {args.name}: could not start: {err}")
+            raise RemindError(f"hc run failed: {err}")
+        address = term
+        try:
+            out = json.loads(r.stdout)
+            address = out.get("address") or term
+        except json.JSONDecodeError:
+            pass
+        watcher_note = ""
+        if os.environ.get("REMIND_NO_SYSTEMD") != "1" and shutil.which("systemd-run"):
+            sec = int(jdef["timeout_sec"])
+            unit = f"remind-jobwatch-{args.name}-{run}".replace(":", "-")
+            wr = subprocess.run(
+                ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}",
+                 f"--on-active={sec}s", script, "job", "reap", args.name, run, address],
+                capture_output=True, text=True, timeout=30,
+            )
+            if wr.returncode != 0:
+                watcher_note = "no timeout watcher"
+        else:
+            watcher_note = "no timeout watcher"
+        start_ev = {
+            "run": run, "event": "start", "terminal": term, "address": address,
+            "report": str(report), "model": jdef["model"], "timeout": jdef["timeout"],
+            "notify": jdef["notify"],
+        }
+        if quota_detail:
+            start_ev["detail"] = quota_detail
+        if watcher_note:
+            start_ev.setdefault("detail", watcher_note)
+        append_job_history(args.name, start_ev)
+        print(f"started {args.name} in hc terminal {address} (report: {report})")
+        return 0
+    finally:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+        lock_file.close()
+
+
+def _job_finish_record(name: str, run_id: str) -> tuple[str, Path]:
+    events = read_job_history(name)
+    for ev in events:
+        if ev.get("run") == run_id and ev.get("event") == "end":
+            print("already finished")
+            return "", Path()
+    report = Path("")
+    for ev in events:
+        if ev.get("run") == run_id and ev.get("event") == "start":
+            report = Path(ev.get("report", ""))
+            break
+    if not report or not str(report):
+        report = job_report_path(name)
+    verdict = parse_report_verdict(report)
+    detail = ""
+    if verdict is None:
+        verdict = "FAILED"
+        detail = "no report" if not report.is_file() else "no verdict line"
+    append_job_history(name, {"run": run_id, "event": "end", "status": verdict,
+                              "report": str(report), "detail": detail})
+    return verdict, report
+
+
+def job_run_settings(name: str, run_id: str) -> dict:
+    """Notify mode and timeout of one run: from its start event, so a finish/reap still works if the job file changed or moved."""
+    start: dict | None = None
+    for ev in read_job_history(name):
+        if ev.get("run") == run_id and ev.get("event") == "start":
+            start = ev
+            break
+    try:
+        jdef = load_jobdef(name)
+    except RemindError:
+        jdef = None
+    if start:
+        notify = start.get("notify") or (jdef["notify"] if jdef else "on-action")
+        timeout = start.get("timeout") or (jdef["timeout"] if jdef else "?")
+        return {"notify": notify, "timeout": timeout}
+    if jdef:
+        return {"notify": jdef["notify"], "timeout": jdef["timeout"]}
+    return {"notify": "on-action", "timeout": "?"}
+
+
+def cmd_job_finish(args: argparse.Namespace) -> int:
+    jdef = job_run_settings(args.name, args.run)
+    verdict, report = _job_finish_record(args.name, args.run)
+    if not verdict:
+        return 0
+    systemctl("stop", f"remind-jobwatch-{args.name}-{args.run}.timer", check=False)  # timeout watcher no longer needed
+    if job_should_notify(jdef, verdict):
+        reached, problems = deliver(job_notify_text(args.name, verdict, report))
+        for p in problems:
+            print(f"remind job {args.name}: {p}", file=sys.stderr)
+    return 0
+
+
+def cmd_job_reap(args: argparse.Namespace) -> int:
+    jdef = job_run_settings(args.name, args.run_id)
+    events = read_job_history(args.name)
+    for ev in events:
+        if ev.get("run") == args.run_id and ev.get("event") == "end":
+            return 0
+    start: dict | None = None
+    for ev in events:
+        if ev.get("run") == args.run_id and ev.get("event") == "start":
+            start = ev
+            break
+    term = hc_get_json(args.address)
+    if not start or not term:
+        append_job_history(args.name, {"run": args.run_id, "event": "end", "status": "FAILED",
+                                      "detail": "reap refused: terminal mismatch"})
+        print(f"reap refused: terminal mismatch", file=sys.stderr)
+        return 0
+    labels = terminal_labels(term)
+    if (term.get("name") != start.get("terminal") or labels.get("remind.job") != args.name
+            or labels.get("remind.run") != args.run_id or args.address != start.get("address")):
+        append_job_history(args.name, {"run": args.run_id, "event": "end", "status": "FAILED",
+                                      "detail": "reap refused: terminal mismatch"})
+        print("reap refused: terminal mismatch", file=sys.stderr)
+        return 0
+    if term.get("state") == "finished":
+        pass
+    elif terminal_is_working(term):
+        subprocess.run(["hc", "interrupt", args.address], capture_output=True, text=True, timeout=30)
+        term2 = hc_get_json(args.address)
+        if term2 and terminal_is_working(term2):
+            subprocess.run(["hc", "kill", args.address], capture_output=True, text=True, timeout=30)
+    report = Path(start.get("report", "")) or job_report_path(args.name)
+    verdict = parse_report_verdict(report)
+    if verdict:
+        fin_verdict, fin_report = _job_finish_record(args.name, args.run_id)
+        if fin_verdict and job_should_notify(jdef, fin_verdict):
+            deliver(job_notify_text(args.name, fin_verdict, fin_report))
+        return 0
+    timeout = jdef["timeout"]
+    append_job_history(args.name, {"run": args.run_id, "event": "end", "status": "FAILED",
+                                  "detail": f"timeout after {timeout}"})
+    if jdef.get("notify") != "never":
+        deliver(f"{args.name}: FAILED — timed out after {timeout} without a report")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="remind", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -530,6 +1440,43 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("fire", help=argparse.SUPPRESS)
     s.add_argument("id")
     s.set_defaults(fn=cmd_fire)
+
+    job = sub.add_parser("job", help="scheduled agent jobs (markdown defs + systemd timers)")
+    job_sub = job.add_subparsers(dest="job_cmd", required=True)
+    s = job_sub.add_parser("ls", help="list job definitions")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_job_ls)
+    s = job_sub.add_parser("install", help="write/enable systemd units for jobs")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_job_install)
+    s = job_sub.add_parser("pause", help="pause a job (disable timer, keep units)")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_job_pause)
+    s = job_sub.add_parser("resume", help="resume a paused job")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_job_resume)
+    s = job_sub.add_parser("logs", help="job history and service journal")
+    s.add_argument("name")
+    s.add_argument("-n", type=int, default=20)
+    s.set_defaults(fn=cmd_job_logs)
+    s = job_sub.add_parser("digest", help="yesterday's job results")
+    s.add_argument("--notify", action="store_true")
+    s.set_defaults(fn=cmd_job_digest)
+    s = job_sub.add_parser("run", help="run a job once (systemd timer entry point)")
+    s.add_argument("name")
+    s.add_argument("--now", action="store_true", help="manual run (ignore disabled/paused)")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_job_run)
+    s = job_sub.add_parser("finish", help=argparse.SUPPRESS)
+    s.add_argument("name")
+    s.add_argument("--run", required=True)
+    s.set_defaults(fn=cmd_job_finish)
+    s = job_sub.add_parser("reap", help=argparse.SUPPRESS)
+    s.add_argument("name")
+    s.add_argument("run_id")
+    s.add_argument("address")
+    s.set_defaults(fn=cmd_job_reap)
     return p
 
 
