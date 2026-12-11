@@ -327,7 +327,7 @@ clean_slug_state() {
   local slug="$1" dir seen tmp f
   validate_slug "$slug"
   dir="$(state_dir)"
-  rm -f -- "$(inbox_file "$slug")" "$dir/status/$slug.json"
+  rm -f -- "$(inbox_file "$slug")" "$dir/status/$slug.json" "$dir/notified/$slug.json"
   seen="$(inbox_seen_dir)"
   if [[ -d "$seen" && ! -L "$seen" ]]; then
     for f in "$seen"/*.json; do

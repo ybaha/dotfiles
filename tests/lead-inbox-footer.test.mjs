@@ -11,7 +11,10 @@ const extensionPath = join(here, "../files/home/.pi/agent/extensions/lead-inbox.
 const {
 	buildHiddenNote,
 	countOpenLedger,
+	flagsFromLines,
 	formatFooterCounts,
+	inboxFlagsForFile,
+	MAX_INBOX_BYTES,
 	resolveMainRepoProject,
 	summarizeCounts,
 } = await import(extensionPath);
@@ -45,6 +48,36 @@ function writeLeadFixture({ stateDir, ledgerDir, terminalId, slug, inboxLines, l
 		writeFileSync(join(ledgerDir, `${project}.json`), JSON.stringify({ items: ledgerItems }));
 	}
 }
+
+test("large inbox respects seen line cursor", () => {
+	const stateDir = mkdtempSync(join(tmpdir(), "lead-inbox-large-"));
+	const inbox = join(stateDir, "inbox", "big.jsonl");
+	mkdirSync(dirname(inbox), { recursive: true });
+	const line = `${JSON.stringify({ kind: "done" })}\n`;
+	const pad = "x".repeat(80);
+	const lines = [];
+	while (Buffer.byteLength(lines.join("") + line + pad) < MAX_INBOX_BYTES + 50000) {
+		lines.push(JSON.stringify({ kind: "done", pad }));
+	}
+	lines.push(JSON.stringify({ kind: "done" }));
+	writeFileSync(inbox, `${lines.join("\n")}\n`);
+	const total = lines.length;
+	assert.equal(inboxFlagsForFile(inbox, { big: total }, "big").done, false);
+	assert.equal(inboxFlagsForFile(inbox, { big: total - 1 }, "big").done, true);
+	assert.equal(inboxFlagsForFile(inbox, { big: 0 }, "big").done, true);
+	try {
+		rmSync(stateDir, { recursive: true, force: true });
+	} catch {
+		// ignore
+	}
+});
+
+test("flagsFromLines honors firstIndex and seen cursor", () => {
+	const lines = [JSON.stringify({ kind: "done" }), JSON.stringify({ kind: "blocked" })];
+	assert.deepEqual(flagsFromLines(lines, 10, 10), { done: true, needs: true });
+	assert.deepEqual(flagsFromLines(lines, 10, 11), { done: false, needs: true });
+	assert.deepEqual(flagsFromLines(lines, 10, 12), { done: false, needs: false });
+});
 
 test("countOpenLedger counts open need and only-you only", () => {
 	assert.equal(countOpenLedger(undefined), 0);

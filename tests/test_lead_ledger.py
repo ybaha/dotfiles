@@ -221,6 +221,33 @@ class LedgerTests(unittest.TestCase):
         )
         self.assertTrue((self.ledger_dir / "flagproj.json").is_file())
 
+    def test_reply_ok_multi_id_forms(self):
+        for i in range(1, 5):
+            self.run_ledger("add", "need", f"n{i}", "--rec", f"a{i}")
+        for text in ("ok 1,3", "ok 1 and 3", "ok #1 #3", "ok 1, 3", "ok #1, #3"):
+            with self.subTest(text=text):
+                for i in range(1, 5):
+                    subprocess.run(
+                        [str(LEDGER_SH), "reopen", str(i)], env=self.env, capture_output=True)
+                out = self.run_ledger("reply", text).stdout
+                self.assertIn("#1 answered", out)
+                self.assertIn("#3 answered", out)
+
+    def test_reply_superscript_unknown_no_traceback(self):
+        self.run_ledger("add", "need", "n", "--rec", "r")
+        r = self.run_ledger("reply", "ok ²", check=False)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn('unknown: "ok ²"', r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_corrupt_ledger_one_stderr_line(self):
+        (self.ledger_dir / "testproj.json").write_text("{")
+        r = self.run_ledger("ls", "--json", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ledger unreadable:", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+
     def test_ledger_dir_files_only(self):
         self.run_ledger("add", "need", "x")
         names = {p.name for p in self.ledger_dir.iterdir()}

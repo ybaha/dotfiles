@@ -9,6 +9,8 @@ export const MAX_INBOX_BYTES = 1024 * 1024;
 const TAIL_BYTES = 256 * 1024;
 const DONE_KINDS = new Set(["done", "idle"]);
 const NEEDS_KINDS = new Set(["blocked", "error", "exited", "stall"]);
+const LINE_COUNT_CHUNK = 64 * 1024;
+const lineCountCache = new Map<string, number>();
 
 export type WorkerReg = { slug: string; lead?: { terminal?: string; cwd?: string } };
 export type InboxEvent = { kind?: string };
@@ -197,32 +199,18 @@ function loadSeen(): Record<string, number> {
 	return readJson<Record<string, number>>(join(stateDir(), "inbox-seen", `${key}.json`)) ?? {};
 }
 
-function readInboxText(path: string): { text: string; tailOnly: boolean } | undefined {
-	try {
-		if (!existsSync(path)) return undefined;
-		const size = statSync(path).size;
-		if (size <= MAX_INBOX_BYTES) {
-			return { text: readFileSync(path, "utf-8"), tailOnly: false };
-		}
-		const fd = openSync(path, "r");
-		const start = Math.max(0, size - TAIL_BYTES);
-		const buf = Buffer.alloc(Math.min(TAIL_BYTES, size));
-		readSync(fd, buf, 0, buf.length, start);
-		closeSync(fd);
-		return { text: buf.toString("utf-8"), tailOnly: true };
-	} catch {
-		return undefined;
-	}
-}
-
-function inboxFlags(slug: string, seen: Record<string, number>): { done: boolean; needs: boolean } {
-	const raw = readInboxText(join(stateDir(), "inbox", `${slug}.jsonl`));
-	if (!raw) return { done: false, needs: false };
-	const lines = raw.text.split("\n").filter((l) => l.trim());
-	const slice = raw.tailOnly ? lines : lines.slice(seen[slug] ?? 0);
+export function flagsFromLines(
+	lines: string[],
+	firstIndex: number,
+	seenCursor: number,
+): { done: boolean; needs: boolean } {
 	let done = false;
 	let needs = false;
-	for (const line of slice) {
+	for (let i = 0; i < lines.length; i++) {
+		const index = firstIndex + i;
+		if (index < seenCursor) continue;
+		const line = lines[i].trim();
+		if (!line) continue;
 		try {
 			const ev = JSON.parse(line) as InboxEvent;
 			const kind = ev.kind;
@@ -234,6 +222,66 @@ function inboxFlags(slug: string, seen: Record<string, number>): { done: boolean
 		}
 	}
 	return { done, needs };
+}
+
+function countFileLines(path: string, size: number, mtimeMs: number): number {
+	const key = `${path}\0${size}\0${mtimeMs}`;
+	const cached = lineCountCache.get(key);
+	if (cached !== undefined) return cached;
+	let total = 0;
+	const fd = openSync(path, "r");
+	try {
+		const buf = Buffer.alloc(LINE_COUNT_CHUNK);
+		let pos = 0;
+		while (pos < size) {
+			const toRead = Math.min(buf.length, size - pos);
+			const n = readSync(fd, buf, 0, toRead, pos);
+			if (n <= 0) break;
+			for (let i = 0; i < n; i++) {
+				if (buf[i] === 10) total++;
+			}
+			pos += n;
+		}
+	} finally {
+		closeSync(fd);
+	}
+	lineCountCache.set(key, total);
+	return total;
+}
+
+export function inboxFlagsForFile(
+	path: string,
+	seen: Record<string, number>,
+	slug: string,
+): { done: boolean; needs: boolean } {
+	try {
+		if (!existsSync(path)) return { done: false, needs: false };
+		const st = statSync(path);
+		if (st.size <= MAX_INBOX_BYTES) {
+			const lines = readFileSync(path, "utf-8").split("\n").filter((l) => l.trim());
+			return flagsFromLines(lines, 0, seen[slug] ?? 0);
+		}
+		const total = countFileLines(path, st.size, st.mtimeMs);
+		const fd = openSync(path, "r");
+		const start = Math.max(0, st.size - TAIL_BYTES);
+		const buf = Buffer.alloc(Math.min(TAIL_BYTES, st.size));
+		readSync(fd, buf, 0, buf.length, start);
+		closeSync(fd);
+		let tailText = buf.toString("utf-8");
+		if (start > 0) {
+			const nl = tailText.indexOf("\n");
+			if (nl >= 0) tailText = tailText.slice(nl + 1);
+		}
+		const tailLines = tailText.split("\n").filter((l) => l.trim());
+		const firstIndex = total - tailLines.length;
+		return flagsFromLines(tailLines, firstIndex, seen[slug] ?? 0);
+	} catch {
+		return { done: false, needs: false };
+	}
+}
+
+function inboxFlags(slug: string, seen: Record<string, number>): { done: boolean; needs: boolean } {
+	return inboxFlagsForFile(join(stateDir(), "inbox", `${slug}.jsonl`), seen, slug);
 }
 
 function loadLedgerNeedYou(cwd: string): number {

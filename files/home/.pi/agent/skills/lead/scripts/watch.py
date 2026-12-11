@@ -459,14 +459,20 @@ def deliver(lead, text, slug):
 
 
 def lead_of(state_file):
-    with open(state_file) as handle:
-        state = json.load(handle)
-    return state, (state.get('lead') or {}).get('terminal') or ''
+    try:
+        with open(state_file) as handle:
+            state = json.load(handle)
+        return state, (state.get('lead') or {}).get('terminal') or ''
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}, ''
 
 
 def wake_enabled(state_file):
-    with open(state_file) as handle:
-        return bool(json.load(handle).get('wake'))
+    try:
+        with open(state_file) as handle:
+            return bool(json.load(handle).get('wake'))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
 
 
 def founder_notify_text(slug, kind, project):

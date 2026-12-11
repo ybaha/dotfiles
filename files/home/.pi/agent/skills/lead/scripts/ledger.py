@@ -113,8 +113,11 @@ def empty_doc(project: str) -> dict[str, Any]:
 def load_doc(path: Path, project: str) -> dict[str, Any]:
     if not path.is_file():
         return empty_doc(project)
-    with path.open("r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError, ValueError):
+        die(f"ledger unreadable: {path}")
     if "next_id" not in data:
         data["next_id"] = max((it.get("id", 0) for it in data.get("items", [])), default=0) + 1
     return data
@@ -402,14 +405,14 @@ def cmd_render(ledger: Path, project: str) -> None:
             print(f"- #{it['id']} [{it['kind']}/{it['status']}] {it['text']}{extra}")
 
 
-def parse_ids(tokens: list[str]) -> list[int]:
+def parse_ids(tokens: list[str]) -> list[int] | None:
     ids: list[int] = []
     for tok in tokens:
         tok = tok.lstrip("#").strip()
         if not tok:
             continue
-        if not tok.isdigit():
-            return []
+        if not (tok.isascii() and tok.isdigit()):
+            return None
         ids.append(int(tok))
     return ids
 
@@ -443,9 +446,9 @@ def process_reply_clause(doc: dict[str, Any], clause: str, touched_needs: set[in
     m = re.match(r"^(ok|yes|agree)\s+(.+)$", raw, re.IGNORECASE | re.DOTALL)
     if m:
         rest = m.group(2).strip()
-        id_tokens = re.split(r"[\s,]+", rest)
+        id_tokens = re.findall(r"#?\d+", rest)
         ids = parse_ids(id_tokens)
-        if not ids and rest:
+        if ids is None or (not ids and rest):
             return [], [raw], True
         lines = []
         for iid in ids:
@@ -460,9 +463,9 @@ def process_reply_clause(doc: dict[str, Any], clause: str, touched_needs: set[in
     m = re.match(r"^park\s+(.+)$", raw, re.IGNORECASE)
     if m:
         rest = m.group(1).strip()
-        id_tokens = re.split(r"[\s,]+", rest)
+        id_tokens = re.findall(r"#?\d+", rest)
         ids = parse_ids(id_tokens)
-        if not ids:
+        if ids is None or not ids:
             return [], [raw], True
         lines = []
         for iid in ids:
@@ -504,19 +507,37 @@ def process_reply_clause(doc: dict[str, Any], clause: str, touched_needs: set[in
     return [], [raw], True
 
 
+_NEXT_CLAUSE = (
+    r"(?:ok|yes|agree|park|no|skip|done|defaults for the rest|all defaults|defaults|rest|all)"
+)
+
+
+def split_reply_clauses(text: str) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+    chunks: list[str] = []
+    sep = re.compile(
+        rf",\s*(?![#]?\d)|\s+and\s+(?={_NEXT_CLAUSE}\b)",
+        re.IGNORECASE,
+    )
+    for seg in re.split(r"[;\n]", text):
+        seg = seg.strip()
+        if not seg:
+            continue
+        chunks.extend(s.strip() for s in sep.split(seg) if s.strip())
+    merged: list[str] = []
+    for part in chunks:
+        if merged and re.match(r"^#?\d", part):
+            merged[-1] = f"{merged[-1]}, {part}"
+        else:
+            merged.append(part)
+    return merged
+
+
 def cmd_reply(ledger: Path, project: str, args: argparse.Namespace) -> None:
     text = args.text
-    clauses = []
-    for part in re.split(r"[,;\n]", text):
-        part = part.strip()
-        if not part:
-            continue
-        # split on ' and ' and '.' but not inside numbers
-        subparts = re.split(r"\s+and\s+|\.(?=\s|$)", part, flags=re.IGNORECASE)
-        for sp in subparts:
-            sp = sp.strip()
-            if sp:
-                clauses.append(sp)
+    clauses = split_reply_clauses(text)
 
     out_lines: list[str] = []
     unknowns: list[str] = []

@@ -124,6 +124,76 @@ class WhereTests(unittest.TestCase):
         out = self.run_where().stdout
         self.assertIn('RUNNING: run', out)
 
+    def test_running_header_ledger_item_only(self):
+        self.write_ledger([{'id': 7, 'kind': 'running', 'text': 'bg task', 'status': 'open', 'updated_at': 1}])
+        out = self.run_where().stdout
+        self.assertTrue(any(ln.startswith('RUNNING: #') for ln in out.splitlines()))
+
+    def test_running_cap_shows_three_ledger_items_without_overflow(self):
+        self.write_ledger([{'id': i, 'kind': 'running', 'text': f'bg{i}', 'status': 'open', 'updated_at': 1}
+                           for i in (1, 2, 3)], next_id=4)
+        out = self.run_where().stdout
+        self.assertEqual(sum('bg' in ln for ln in out.splitlines()), 3)
+        self.assertNotIn('more', out)
+
+    def test_section_budgets_oldest_needs_first(self):
+        needs = [
+            {'id': i, 'kind': 'need', 'text': f'q{i}', 'status': 'open',
+             'asked_at': i * 10, 'updated_at': i}
+            for i in range(1, 11)
+        ]
+        extras = [
+            {'id': 11, 'kind': 'running', 'text': 'r1', 'status': 'open', 'updated_at': 1},
+            {'id': 12, 'kind': 'running', 'text': 'r2', 'status': 'open', 'updated_at': 1},
+            {'id': 21, 'kind': 'parked', 'text': 'p1', 'status': 'open', 'updated_at': 1},
+            {'id': 22, 'kind': 'parked', 'text': 'p2', 'status': 'open', 'updated_at': 1},
+        ]
+        extras += [{'id': 30 + i, 'kind': 'decided', 'text': f'd{i}', 'status': 'open', 'updated_at': i}
+                   for i in range(1, 4)]
+        self.write_ledger(needs + extras, next_id=40)
+        self.worker('e1', 't2', status='error')
+        self.worker('e2', 't3', status='error')
+        proc = self.run_where('--max-lines', '15')
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        self.assertLessEqual(len(lines), 15)
+        for hdr in ('NEEDS YOU:', 'RUNNING:', 'PARKED:', 'DECIDED FOR YOU:'):
+            self.assertTrue(any(ln.startswith(hdr) for ln in lines), hdr)
+        need_lines = [ln for ln in lines if '#1 q1' in ln or '#2 q2' in ln or '#3 q3' in ln]
+        self.assertTrue(need_lines)
+        self.assertIn('#1 q1', proc.stdout)
+        self.assertNotIn('#10 q10', proc.stdout)
+        self.assertTrue(any('more' in ln for ln in lines))
+
+    def test_corrupt_ledger_first_line(self):
+        (self.ledger / 'myproj.json').write_text('{not json')
+        self.worker('w', 't2', status='working')
+        proc = self.run_where()
+        lines = proc.stdout.splitlines()
+        self.assertTrue(lines[0].startswith('ledger unreadable:'))
+        self.assertIn('RUNNING: w', proc.stdout)
+
+    def test_stale_suppressed_by_newer_answered_item(self):
+        self.write_ledger([
+            {'id': 1, 'kind': 'running', 'text': 'old', 'status': 'open', 'updated_at': 10, 'asked_at': 10},
+            {'id': 2, 'kind': 'need', 'text': 'answered', 'status': 'answered', 'updated_at': 5000, 'asked_at': 1},
+        ])
+        self.worker('w', 't2', status='idle')
+        (self.root / 'inbox').mkdir(exist_ok=True)
+        (self.root / 'inbox' / 'w.jsonl').write_text(json.dumps(
+            {'ts': 100, 'slug': 'w', 'kind': 'done', 'msg': 'x'}) + '\n')
+        self.assertNotIn('ledger may be behind', self.run_where().stdout)
+
+    def test_stale_when_inbox_newer_than_open_only(self):
+        self.write_ledger([
+            {'id': 1, 'kind': 'running', 'text': 'old', 'status': 'open', 'updated_at': 10, 'asked_at': 10},
+            {'id': 2, 'kind': 'need', 'text': 'answered', 'status': 'answered', 'updated_at': 5, 'asked_at': 1},
+        ])
+        self.worker('w', 't2', status='idle')
+        (self.root / 'inbox').mkdir(exist_ok=True)
+        (self.root / 'inbox' / 'w.jsonl').write_text(json.dumps(
+            {'ts': 9999, 'slug': 'w', 'kind': 'done', 'msg': 'x'}) + '\n')
+        self.assertIn('ledger may be behind', self.run_where().stdout)
+
     def test_parked_and_decided(self):
         self.write_ledger([
             {'id': 1, 'kind': 'parked', 'text': 'wait on api', 'revive': 'key arrives',

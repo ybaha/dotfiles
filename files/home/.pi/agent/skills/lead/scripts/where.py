@@ -193,18 +193,82 @@ def fetch_hc() -> dict:
     return {"terminals": []}
 
 
-def fetch_ledger(project_filter: str) -> list:
+def ledger_storage_dir() -> Path:
+    raw = os.environ.get("LEDGER_DIR")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".pi/agent/state/ledger"
+
+
+def sanitize_ledger_project(name: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+    return s if s and s not in (".", "..") else "_"
+
+
+def ledger_json_path(project_filter: str, cwd: Path | None = None) -> Path:
+    proj = project_filter if project_filter else git_repo_basename(cwd)
+    return ledger_storage_dir() / f"{sanitize_ledger_project(proj)}.json"
+
+
+def fetch_ledger(project_filter: str, *, open_only: bool = True) -> tuple[list, bool]:
+    """Return (items, unreadable)."""
     args = [str(LEDGER_SH)]
     if project_filter:
         args.extend(["--project", project_filter])
-    args.extend(["ls", "--open", "--json"])
+    args.extend(["ls", "--json"])
+    if open_only:
+        args.append("--open")
     try:
         out = subprocess.run(args, capture_output=True, text=True, timeout=60)
-        if out.returncode == 0 and out.stdout.strip():
-            return json.loads(out.stdout)
+        if out.returncode != 0:
+            err = (out.stderr or "").strip().splitlines()
+            if err and "ledger unreadable:" in err[0]:
+                return [], True
+            return [], False
+        if not out.stdout.strip():
+            return [], False
+        return json.loads(out.stdout), False
     except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError, OSError):
-        pass
-    return []
+        return [], False
+
+
+SECTION_CAPS_DEFAULT = {"needs": 6, "ready": 2, "running": 3, "parked": 2, "decided": 1}
+DROP_SECTION_ORDER = ("decided", "parked", "running", "ready", "needs")
+
+
+def allocate_section_caps(max_lines: int, has_stale: bool) -> dict[str, int]:
+    caps = dict(SECTION_CAPS_DEFAULT)
+    budget = max_lines - (1 if has_stale else 0)
+    while sum(caps.values()) > budget:
+        for key in DROP_SECTION_ORDER:
+            if caps[key] > 0:
+                caps[key] -= 1
+                break
+        else:
+            break
+    return caps
+
+
+def cap_section(header: str, entries: list[str], cap: int) -> tuple[list[str], int]:
+    if not entries or cap <= 0:
+        return [], len(entries)
+    if len(entries) <= cap:
+        lines = [f"{header}: {entries[0]}"]
+        lines.extend(f"  {e}" for e in entries[1:])
+        return lines, 0
+    show = entries[: cap - 1]
+    hidden = len(entries) - len(show)
+    lines = [f"{header}: {show[0]}"]
+    lines.extend(f"  {e}" for e in show[1:])
+    lines.append(f"  +{hidden} more (ledger.sh render)")
+    return lines, hidden
+
+
+def format_decided_line(items: list[tuple[int, str]]) -> str:
+    n = len(items)
+    item_id, text = max(items, key=lambda x: x[0])
+    base = f"DECIDED FOR YOU: {n} (latest #{item_id} {text}; undo with ledger.sh undo ID)"
+    return trim(base, 120)
 
 
 def build_hc_maps(hc_json: dict) -> tuple[dict, dict]:
@@ -393,22 +457,23 @@ def main() -> None:
     proj = project_filter if project_filter else git_repo_basename()
 
     hc_json = fetch_hc()
-    ledger_json = fetch_ledger(project_filter)
+    ledger_json, ledger_unreadable = fetch_ledger(project_filter, open_only=True)
+    ledger_all, _ = fetch_ledger(project_filter, open_only=False)
     by_addr, by_name = build_hc_maps(hc_json)
 
     ledger_newest = 0
-    for row in ledger_json:
+    for row in ledger_all:
         for k in ("updated_at", "asked_at"):
             v = row.get(k)
             if isinstance(v, int) and v > ledger_newest:
                 ledger_newest = v
 
-    needs_lines: list[str] = []
+    needs_ledger: list[tuple[int, int, str]] = []
     ready_parts: list[str] = []
     running_worker_slugs: list[str] = []
     running_idle_slugs: list[str] = []
-    running_ledger: list[str] = []
-    parked_lines: list[str] = []
+    running_ledger: list[tuple[int, str]] = []
+    parked_ledger: list[tuple[int, str]] = []
     decided_items: list[tuple[int, str]] = []
     inbox_newest = 0
     error_slugs: list[str] = []
@@ -422,17 +487,18 @@ def main() -> None:
         rec = row.get("rec") or ""
         revive = row.get("revive") or ""
         item_status = row.get("status") or ""
+        asked = row.get("asked_at") if isinstance(row.get("asked_at"), int) else 0
         if kind == "need":
-            needs_lines.append(format_need_line(item_id, text, rec))
+            needs_ledger.append((asked, item_id, format_need_line(item_id, text, rec)))
         elif kind == "only-you":
-            needs_lines.append(format_need_line(item_id, text))
+            needs_ledger.append((asked, item_id, format_need_line(item_id, text)))
         elif kind == "running":
-            running_ledger.append(f"#{item_id} {trim90(text)}")
+            running_ledger.append((item_id, f"#{item_id} {trim90(text)}"))
         elif kind == "parked":
             if revive:
-                parked_lines.append(f"#{item_id} {trim90(text)} (revive: {trim50(revive)})")
+                parked_ledger.append((item_id, f"#{item_id} {trim90(text)} (revive: {trim50(revive)})"))
             else:
-                parked_lines.append(f"#{item_id} {trim90(text)}")
+                parked_ledger.append((item_id, f"#{item_id} {trim90(text)}"))
         elif kind == "decided" and item_status == "open":
             decided_items.append((item_id, trim90(text)))
 
@@ -554,18 +620,19 @@ def main() -> None:
             if not has_done and not merged and ahead > 0:
                 running_idle_slugs.append(f"{slug} (idle, no report)")
 
+    worker_need_lines: list[str] = []
     if error_slugs:
         line = slug_list_line("worker error:", error_slugs)
         if line:
-            needs_lines.append(line)
+            worker_need_lines.append(line)
     if blocked_slugs:
         line = slug_list_line("worker blocked:", blocked_slugs)
         if line:
-            needs_lines.append(line)
+            worker_need_lines.append(line)
     if exited_slugs:
         line = slug_list_line("exited without a report:", exited_slugs)
         if line:
-            needs_lines.append(line)
+            worker_need_lines.append(line)
 
     preview_lines: list[str] = []
     prev_out = run_cmd_lines(["timeout", "2", "previewctl", "list"], 2)
@@ -587,83 +654,101 @@ def main() -> None:
             continue
         reminder_lines.append(f"reminder: {trim100(line)}")
 
-    needs_block: list[str] = []
-    if needs_lines:
-        needs_block.append(f"NEEDS YOU: {needs_lines[0]}")
-        needs_block.extend(f"  {ln}" for ln in needs_lines[1:])
+    needs_ledger.sort(key=lambda x: (x[0], x[1]))
+    ledger_need_entries = [ln for _, _, ln in needs_ledger]
+    running_ledger.sort(key=lambda x: x[0])
+    parked_ledger.sort(key=lambda x: x[0])
 
-    ready_block = format_ready_line(ready_parts)
+    running_entries: list[str] = []
+    worker_bits = list(running_worker_slugs) + list(running_idle_slugs)
+    if worker_bits:
+        running_entries.append(join_by(", ", worker_bits))
+    running_entries.extend(ln for _, ln in running_ledger)
+    running_entries.extend(reminder_lines)
 
-    running_block: list[str] = []
-    if running_worker_slugs:
-        running_block.append(f"RUNNING: {join_by(', ', running_worker_slugs)}")
-    running_block.extend(f"  {s}" for s in running_idle_slugs)
-    running_block.extend(f"  {r}" for r in running_ledger)
-    running_block.extend(f"  {r}" for r in reminder_lines)
+    ready_entries: list[str] = []
+    if ready_parts:
+        if len(ready_parts) <= 6:
+            ready_entries.append(join_by(", ", ready_parts))
+        else:
+            ready_entries.append(f"{join_by(', ', ready_parts[:6])}, +{len(ready_parts) - 6} more")
+    ready_entries.extend(preview_lines[: max(0, SECTION_CAPS_DEFAULT["ready"] - len(ready_entries))])
 
-    parked_block: list[str] = []
-    if parked_lines:
-        parked_block.append(f"PARKED: {parked_lines[0]}")
-        parked_block.extend(f"  {ln}" for ln in parked_lines[1:])
-
-    decided_block: list[str] = []
-    if decided_items:
-        n = len(decided_items)
-        decided_block.append(
-            f"DECIDED FOR YOU: {n} (last 3, undo with ledger.sh undo ID)"
-        )
-        for item_id, text in sorted(decided_items, key=lambda x: x[0])[-3:]:
-            decided_block.append(f"  #{item_id} {text}")
-
-    if not (needs_block or ready_block or preview_lines or running_block or parked_block or decided_block):
-        print("nothing open")
-        return
+    parked_entries = [ln for _, ln in parked_ledger]
 
     stale_line = ""
     if ledger_newest > 0 and inbox_newest > ledger_newest:
         stale_line = "ledger may be behind the workers, reconcile"
+    stale_kept = stale_line if stale_line and max_lines >= 5 else ""
 
-    stale_kept = ""
-    if stale_line and max_lines >= 5:
-        stale_kept = stale_line
-
-    sec_needs = list(needs_block)
-    sec_ready = list(ready_block)
-    sec_prev = list(preview_lines)
-    sec_run = list(running_block)
-    sec_park = list(parked_block)
-    sec_dec = list(decided_block)
-
-    sections = [sec_needs, sec_ready, sec_prev, sec_run, sec_park, sec_dec]
-    drop_order = [sec_dec, sec_park, sec_run, sec_prev, sec_ready, sec_needs]
-
-    stale_reserve = 1 if stale_kept else 0
-    total = sum(len(s) for s in sections)
-    dropped = 0
-    if total + stale_reserve > max_lines:
-        budget = max(0, max_lines - stale_reserve - 1)
-        while total > budget:
-            for sec in drop_order:
-                if sec:
-                    sec.pop()
-                    dropped += 1
-                    total -= 1
-                    break
-            else:
-                break
-
+    caps = allocate_section_caps(max_lines, bool(stale_kept))
+    dropped_total = 0
     body: list[str] = []
-    for sec in sections:
-        body.extend(sec)
 
-    if dropped > 0:
-        if stale_kept:
-            body.append(stale_kept)
-        body.append(f"+{dropped} more, run ledger.sh render")
-    elif stale_kept and len(body) < max_lines:
+    if ledger_unreadable:
+        body.append(f"ledger unreadable: {ledger_json_path(project_filter)}")
+
+    has_any = bool(
+        ledger_need_entries
+        or worker_need_lines
+        or ready_entries
+        or running_entries
+        or parked_entries
+        or decided_items
+    )
+    if not has_any and not ledger_unreadable:
+        print("nothing open")
+        return
+
+    if caps["needs"] and (ledger_need_entries or worker_need_lines):
+        w_lines = list(worker_need_lines)
+        slots = max(0, caps["needs"] - len(w_lines))
+        led = list(ledger_need_entries)
+        overflow = ""
+        if len(led) > slots:
+            keep = max(0, slots - 1)
+            overflow = f"+{len(led) - keep} more (ledger.sh render)"
+            led = led[:keep]
+        entries = led + w_lines
+        if overflow:
+            entries.append(overflow)
+        needs_block = [f"NEEDS YOU: {entries[0]}"] + [f"  {e}" for e in entries[1:]]
+        body.extend(needs_block[: max(caps["needs"], 1)])
+    elif ledger_need_entries or worker_need_lines:
+        dropped_total += len(ledger_need_entries) + len(worker_need_lines)
+
+    if caps["ready"] and ready_entries:
+        ready_block, hidden = cap_section("READY TO SHIP", ready_entries, caps["ready"])
+        dropped_total += hidden
+        body.extend(ready_block)
+    elif ready_entries:
+        dropped_total += len(ready_entries)
+
+    if caps["running"] and running_entries:
+        run_block, hidden = cap_section("RUNNING", running_entries, caps["running"])
+        dropped_total += hidden
+        body.extend(run_block)
+    elif running_entries:
+        dropped_total += len(running_entries)
+
+    if caps["parked"] and parked_entries:
+        park_block, hidden = cap_section("PARKED", parked_entries, caps["parked"])
+        dropped_total += hidden
+        body.extend(park_block)
+    elif parked_entries:
+        dropped_total += len(parked_entries)
+
+    if caps["decided"] and decided_items:
+        body.append(format_decided_line(decided_items))
+    elif decided_items:
+        dropped_total += 1
+
+    if dropped_total > 0:
+        body.append(f"+{dropped_total} more, run ledger.sh render")
+    if stale_kept and len(body) < max_lines:
         body.append(stale_kept)
 
-    for line in body:
+    for line in body[:max_lines]:
         print(line)
 
 
