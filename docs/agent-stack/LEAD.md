@@ -1,6 +1,6 @@
-# Lead sessions: ledger, /status and the quiet inbox
+# Lead sessions: ledger, /status, typed inbox and auto-wake
 
-A lead (`/skill:lead`) spawns worktree workers, reviews them and merges. Two things keep the founder informed without noise: a per-project **ledger** of decisions and open work, and an inbox that **never types into the lead's chat**.
+A lead (`/skill:lead`) spawns worktree workers, reviews them and merges. Three things keep it moving without noise: a per-project **ledger** of decisions and open work, a **typed inbox** that never types into the lead's chat, and **auto-wake**: one hidden message wakes the lead only when it matters.
 
 ## Ledger
 
@@ -10,7 +10,10 @@ A lead (`/skill:lead`) spawns worktree workers, reviews them and merges. Two thi
 ledger.sh add need "text" --rec "recommended answer" --unblocks "what waits"
 ledger.sh reply "ok 1 3, park 2, defaults for the rest"   # applies the founder's reply
 ledger.sh ls [--kind K] [--open] [--json] | render | answer | park | undo | done | reopen
+ledger.sh add running "..." --ref SLUG ; ledger.sh resolve-ref SLUG [--kind running]
 ```
+
+The ledger keeps itself true for workers (skipped when the project has no ledger file): `spawn.sh` adds a `running` item (ref = slug), `report.sh done|failed` resolves it, `report.sh need` adds a `need` (or `only-you`) item with the worker's `rec`, and `close.sh` resolves leftovers.
 
 Rules for the lead (exact text in the lead skill): record every question before asking; ask only about money/quota beyond plan, publishing, production/deploys, irreversible actions, credentials, personal data, or founder-only tasks; decide and record `decided` for everything else; use `/status`, not memory, after a gap.
 
@@ -18,15 +21,38 @@ Rules for the lead (exact text in the lead skill): record every question before 
 
 | Where | What | Notes |
 | --- | --- | --- |
-| Footer | `N need you · N running · N ready` | need you = unread blocked/error/exited/stall events + open ledger `need`/`only-you` |
+| Footer | `N need you · N running · N ready` (+ `autowake off` / `wake cap hit`) | need you = unread need/failed/stalled/exited events (not double-counting a slug with an open ledger item) + open ledger `need`/`only-you` |
 | `/status` | `where.sh`: needs, ready to ship, running, parked, decided (≤ 15 lines) | merges ledger with registry/hc/git facts; `nothing open` if empty |
 | `/inbox` | unread worker events (`status.sh --inbox`) | marks them seen; `--peek` does not |
 | Feed tab | `feed-<lead>`: live `HH:MM slug kind message` | read-only terminal created once per lead by `spawn.sh`, own tab next to the lead |
-| Telegram/desktop | one line for `blocked`, `error`, unexpected `exited` | `remind notify`, ≤ 1 per worker per 30 min (`LEAD_NOTIFY_GAP_SEC`) |
+| Lead chat | one hidden auto-wake message (below) | never shown in the chat; the lead replies to it |
+| Telegram/desktop | one line for `blocked`, `error`, unexpected `exited`, and `lead wake cap hit` | `remind notify`, ≤ 1 per worker per 30 min (`LEAD_NOTIFY_GAP_SEC`) |
 | Hidden note | e.g. `hidden: 2 worker reports unread, 1 needs the founder; run where.sh` | appended to each founder message by `lead-inbox.ts` (`display: false`, system prompt untouched) |
 
-Worker and watcher text is never delivered into the lead chat. An `exited` event after a done report is silent; repeated identical `idle` events collapse into one.
+Nothing is typed into the lead chat. An `exited` event after a done report is silent; repeated identical `idle` events collapse into one.
 
-## Wake mode
+## Typed events
 
-`spawn.sh --wake` (or `watch.sh <slug> --wake`, `--no-wake` to clear) records `wake: true` in the worker registration. Only then does the watcher type a batched digest line and `[lead-watch] <slug> NEEDS YOU: …` into the lead with `hc send` (Pi treats this as user input). Use it for unattended runs (`/skill:overnight`); the flag is read live per worker.
+One schema, `skills/lead/schemas/inbox-event.v1.json`, shared by `scripts/events.py` (the only inbox writer; `lib.sh inbox_append` and `watch.py` call it) and `extensions/lead-inbox.ts` (`parseEvent`); tests check all three agree. Fields: `v, id, ts, slug, lead, kind, summary (≤200), group, next, question (≤300), options (≤4×60), rec (≤120), only_you, sha, ahead, dirty, source`. Kinds: `done need failed stalled exited idle progress`. Invalid input never reaches `inbox/<slug>.jsonl`; it goes to `inbox/_rejected.jsonl` with the reason. Legacy lines (no `v`) stay readable but never wake.
+
+Workers report with one command (slug, lead, group and git counts are auto-detected from the worktree; `report-done.sh` is a shim for old briefs):
+
+```
+report.sh done "one-line summary"
+report.sh need "question?" --rec "recommended answer" [--opt A --opt B] [--only-you]   # then wait
+report.sh failed "what broke and what you tried"
+report.sh progress "short note"                                                      # never wakes
+```
+
+The watcher writes `source: watcher` events: hc `blocked` → `stalled`, hc `error` → `failed`, `exited`, heuristic `idle`, stall watchdog → `stalled` (after `LEAD_STALL_MIN`, default 25 min; not while the worker's last report is need/failed/done) and the nudge → `progress`.
+
+## Auto-wake
+
+`spawn.sh --group NAME` groups parallel workers of one phase; `--next` means "wake me when this one finishes even if its group is still running"; no group = solo. `lead-inbox.ts` decides each poll (`decideWake`, pure and unit-tested):
+
+- **Wakes:** `need`, `failed`, `stalled`, `exited` without a done/failed, `done` with `next`, the `done` that completes its group, a `done` that leaves no worker running (solo done included).
+- **Never:** `progress`, `idle`, mid-group `done`, legacy lines, events for another lead, events older than the extension start (no storm on `/reload`).
+- **Coalesce:** wait 60 s after the first wake-worthy event (20 s for `need`/`failed`), then one wake; ≥ 3 min between wakes except `need`/`failed`; at most 8 per hour (then the footer shows `wake cap hit` and one `remind notify`).
+- **Never interrupts the founder:** only when Pi is idle with nothing queued and the founder has not sent input or changed the editor text for 90 s; otherwise retried on `agent_settled` and the 3 s poll.
+- **Delivery:** `pi.sendMessage({customType: "lead-wake", content: digest, display: false}, {deliverAs: "followUp", triggerTurn: true})`. Pi renders custom messages only when `display` is true and starts a run for `triggerTurn` while idle (checked in the Pi 1.9.1 source), so the founder sees just the lead's reply. The digest (≤ 1200 chars) lists finished workers, questions with `rec`/only-you, problems, the running count and "Continue your plan…"; delivered events advance the `/inbox` seen cursor.
+- **Off switch:** `/autowake off|on` (persisted per lead in `state/worktree-watchers/lead-wake/<lead>.json`) or `LEAD_AUTOWAKE=0`. `--wake` on `spawn.sh`/`watch.sh` is a no-op.

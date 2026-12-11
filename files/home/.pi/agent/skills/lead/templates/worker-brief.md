@@ -14,7 +14,7 @@ Read and follow:
 
 `<path-to-work-order.md>`
 
-Treat it as the contract. If implementation needs a decision not covered there, stop and report — do not guess.
+Treat it as the contract. If implementation needs a decision not covered there, ask with `report.sh need` — do not guess.
 
 ## Your role
 
@@ -28,7 +28,7 @@ Follow `~/.pi/agent/AGENTS.md` and this repo’s `AGENTS.md`. No secrets in prom
 - Wrap any command that can exceed 2 min in `timeout`; if one blocks >10 min, interrupt it and report.
 - Never `pkill`/`killall` by name; kill only PIDs you started.
 - Use only the ports from your brief.
-- Never end a turn with plain text while work remains: call a tool, run `report-done.sh`, or ask one concrete question and stop.
+- Never end a turn with plain text while work remains: call a tool or run `report.sh` (below).
 - Commit WIP before long/risky steps and before ending.
 - Open every screenshot with the read tool; state what is visible and its dimensions before claiming UI done.
 - e2e/Playwright/browser runs only through `~/.pi/agent/skills/lead/scripts/qa-slot.sh -- CMD`.
@@ -49,4 +49,9 @@ Open risks/questions: …
 Recommended next step: …
 ```
 
-Then run `~/.pi/agent/skills/lead/scripts/report-done.sh --slug <slug>` as your **last** action (authoritative report-ready marker for the lead watcher), instead of only saying you are done. If blocked, stop with a concrete question and do not run `report-done.sh`.
+## Tell the lead (last action)
+
+- `~/.pi/agent/skills/lead/scripts/report.sh done "one-line summary"`
+- `~/.pi/agent/skills/lead/scripts/report.sh need "question?" --rec "your answer" [--opt A --opt B] [--only-you]`, then end your turn and wait
+- `~/.pi/agent/skills/lead/scripts/report.sh failed "what broke and what you tried"`
+- Run exactly one of these as your last action.
