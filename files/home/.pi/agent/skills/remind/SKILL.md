@@ -10,6 +10,7 @@ Use the `remind` CLI (systemd user timers; survives reboots, fires late if the m
 - Reminder for Baha: `remind in 2h "text"` or `remind at 17:30 "text"` (also `tomorrow 09:00`, `2026-12-01 08:00`). Durations need units: `45m`, `2h`, `1h30m`, `1d`.
 - Wake an existing agent terminal later (so *you* can follow up): `remind in 2h --to "$HC_TERMINAL_ID" "Check the deploy and report"`. The text is typed into that terminal as a new prompt; Baha is notified too.
 - Run an agent later: `remind in 2h --job --cwd /path/to/repo "exact task"`. It starts an interactive `pi` in a new durable hc terminal (`job-<id>`, `--no-parent`) at that time, unattended. The task must be self-contained and scoped (what to do, which files, what not to touch); the job agent is told to call `remind notify "<outcome>"` when done or stuck. Override the agent with `--agent "claude"`. Only schedule jobs Baha asked for, and say plainly in the task if it must not push, deploy or spend money.
+- Quota-based times: `bash ~/.pi/agent/skills/remind/scripts/quota-reset.sh minimax|claude-5h|opencode-5h|...` prints the local time just after that window resets, for `remind at`. Run an agent on a specific model with `--agent "pi --model <provider/id>"`. In chat, `/schedule <anything, any time>` does all of this for you.
 - `remind ls`, `remind cancel <id|all>`, `remind notify "text"` (send now), `remind status`.
 - Confirm back in one line: the id and the local time it fires.
 
