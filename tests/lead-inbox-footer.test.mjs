@@ -28,8 +28,16 @@ function mockPi() {
 	const handlers = {};
 	return {
 		handlers,
+		commands: {},
+		sent: [],
 		on(event, handler) {
 			handlers[event] = handler;
+		},
+		registerCommand(name, options) {
+			this.commands[name] = options;
+		},
+		sendMessage(message, options) {
+			this.sent.push({ message, options });
 		},
 	};
 }
