@@ -28,7 +28,9 @@ done
 
 command -v hc jq tail >/dev/null || usage_die "missing dependency: hc, jq, or tail"
 
-JQFMT='fromjson? | select(type == "object" and .slug?) | "\((.ts | localtime | strftime("%H:%M"))) \(.slug) \(.kind) \(.msg)"'
+# v1 events carry .summary (and .rec for need); legacy lines carry .msg.
+JQLINE='(.ts | floor | localtime | strftime("%H:%M")) + " " + .slug + " " + .kind + " " + (.summary // .msg // "") + (if .rec then " (rec: " + .rec + ")" else "" end)'
+JQFMT="fromjson? | select(type == \"object\" and .slug?) | ${JQLINE}"
 
 declare -A FOLLOWED=()
 declare -a PIPE_PIDS=()
@@ -100,7 +102,7 @@ print_recent_history() {
     cat "$inbox" >>"$tmp" 2>/dev/null || true
   done < <(collect_slugs)
   if [[ -s "$tmp" ]]; then
-    jq -r -R -s '[split("\n")[] | select(length > 0) | fromjson? | select(type == "object")] | sort_by(.ts) | .[-10:][] | (.ts | localtime | strftime("%H:%M")) + " " + .slug + " " + .kind + " " + .msg' "$tmp"
+    jq -r -R -s '[split("\n")[] | select(length > 0) | fromjson? | select(type == "object")] | sort_by(.ts) | .[-10:][] | '"$JQLINE" "$tmp"
   fi
   rm -f "$tmp"
 }

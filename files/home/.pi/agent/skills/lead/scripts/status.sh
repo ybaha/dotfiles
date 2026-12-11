@@ -52,7 +52,7 @@ show_inbox() {
     [[ "$seen" =~ ^[0-9]+$ ]] || seen=0
     total="$(wc -l <"$inbox")"
     (( total > seen )) || continue
-    lines+="$(tail -n +"$((seen + 1))" "$inbox" | head -n "$((total - seen))" | jq -r '[(.ts | localtime | strftime("%H:%M")), .slug, .kind, .msg, (.sha // "" | .[0:7])] | @tsv' 2>/dev/null | awk -F'\t' '{printf "%s %-14s %-8s %s%s\n", $1, $2, $3, $4, ($5 == "" ? "" : " (" $5 ")")}')"$'\n'
+    lines+="$(tail -n +"$((seen + 1))" "$inbox" | head -n "$((total - seen))" | jq -r '[(.ts | floor | localtime | strftime("%H:%M")), .slug, .kind, ((.summary // .msg // "") + (if .rec then " (rec: " + .rec + ")" else "" end)), (.sha // "" | .[0:7])] | @tsv' 2>/dev/null | awk -F'\t' '{printf "%s %-14s %-8s %s%s\n", $1, $2, $3, $4, ($5 == "" ? "" : " (" $5 ")")}')"$'\n'
     updates="$(jq -c --arg s "$slug" --argjson n "$total" '. + {($s): $n}' <<<"$updates")"
     printed=1
   done

@@ -40,7 +40,7 @@ class QuietTests(Base):
         ], quiet='30', ttl='30')
         self.assertIn(proc.returncode, (0, 1), proc.stderr)
         self.assertEqual(self.sends(), [])
-        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['blocked'])
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled'])
         notes = self.notifies()
         self.assertEqual(len(notes), 1)
         text = ' '.join(notes[0][1:]) if len(notes[0]) > 1 else notes[0][0]
@@ -65,7 +65,7 @@ class QuietTests(Base):
              str(self.root / 'w1.json'), '--quiet', '30', '--ttl', '30'],
             capture_output=True, text=True, env=self.env, timeout=60)
         self.assertEqual(len(self.notifies()), 1)
-        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['blocked', 'error'])
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled', 'failed'])
 
     def test_notify_after_zero_gap(self):
         self.env['LEAD_NOTIFY_GAP_SEC'] = '0'
@@ -115,24 +115,18 @@ class QuietTests(Base):
         self.assertTrue(self.watch.skip_duplicate_idle(self.root, 'w1', msg))
         self.assertFalse(self.watch.skip_duplicate_idle(self.root, 'w1', msg + ' different'))
 
-    def test_wake_mode_hc_send_no_notify(self):
-        self.worker('w1', 't2', status='working', wake=True)
+    def test_old_wake_flag_is_ignored(self):
+        self.worker('w1', 't2', status='working')
+        state = json.loads((self.root / 'w1.json').read_text())
+        state['wake'] = True
+        (self.root / 'w1.json').write_text(json.dumps(state))
         proc = self.run_watch('w1', [
             {'terminals': [{'address': 't2', 'state': 'live', 'status': {'state': 'working'}}]},
             {'params': {'terminal': 't2', 'type': 'status', 'data': {'status': {'state': 'blocked'}}}},
         ], quiet='30', ttl='30')
         self.assertIn(proc.returncode, (0, 1), proc.stderr)
-        self.assertEqual(self.sends(), [{'to': LEAD, 'text': '[lead-watch] w1 NEEDS YOU: blocked'}])
-        self.assertEqual(self.notifies(), [])
-
-    def test_wake_digest_still_sends(self):
-        self.worker('a', 't2', wake=True)
-        self.watch.inbox_append(self.root, 'a', 'done', 'report ready')
-        now = time.time()
-        self.watch.digest_tick(self.root, LEAD, now=now)
-        self.assertTrue(self.watch.digest_tick(self.root, LEAD, now=now + 31))
-        self.assertEqual(len(self.sends()), 1)
-        self.assertEqual(self.notifies(), [])
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(len(self.notifies()), 1)
 
 
 if __name__ == '__main__':

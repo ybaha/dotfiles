@@ -1,0 +1,288 @@
+"""Typed inbox events (events.py), the v1 JSON Schema, and report.sh end to end.
+
+Run: cd tests && timeout 120 python3 -m unittest test_lead_events -v
+Temp state dir (WORKTREE_WATCHERS_DIR) and ledger dir (LEDGER_DIR); never touches real terminals.
+"""
+import dataclasses
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent / 'scripts'
+SCHEMA = HERE.parent / 'schemas' / 'inbox-event.v1.json'
+sys.path.insert(0, str(SCRIPTS))
+import events  # noqa: E402
+
+
+def good(**over):
+    raw = events.draft('api', 'done', 'shipped the api', lead='t1', group='g1', sha='a' * 40, ahead=2, dirty=0)
+    raw.update(over)
+    return raw
+
+
+class ValidateTests(unittest.TestCase):
+    def test_good_done(self):
+        event = events.validate(good())
+        self.assertIs(event.kind, events.Kind.DONE)
+        self.assertEqual(events.to_dict(event), {**good(), 'id': event.id, 'ts': event.ts})
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            event.summary = 'x'  # type: ignore[misc]
+
+    def test_good_need(self):
+        event = events.validate(good(kind='need', question='Which db?', rec='sqlite',
+                                     options=['sqlite', 'pg'], only_you=True))
+        self.assertEqual(event.options, ('sqlite', 'pg'))
+        self.assertTrue(event.only_you)
+
+    def assertRejected(self, raw, fragment):
+        with self.assertRaises(events.EventError) as ctx:
+            events.validate(raw)
+        self.assertIn(fragment, str(ctx.exception))
+
+    def test_rejects(self):
+        cases = [
+            (good(extra=1), 'unknown field(s): extra'),
+            ({k: v for k, v in good().items() if k != 'group'}, 'missing field(s): group'),
+            (good(v=2), 'v must be 1'),
+            (good(v=True), 'v must be 1'),
+            (good(kind='blocked'), 'kind must be one of'),
+            (good(source='lead'), 'source must be one of'),
+            (good(summary='x' * 201), 'summary is 201 chars, max 200; shorten it'),
+            (good(summary='two\nlines'), 'one line'),
+            (good(summary='  '), 'summary is empty'),
+            (good(summary=None), 'summary is required'),
+            (good(ahead=-1), 'ahead must be an integer'),
+            (good(dirty=True), 'dirty must be an integer'),
+            (good(ts='now'), 'ts must be unix seconds'),
+            (good(next='yes'), 'next must be true or false'),
+            (good(sha='XYZ'), 'sha must be'),
+            (good(slug='Bad_Slug'), 'slug must be kebab-case'),
+            (good(group='Has Space'), 'group must be'),
+            (good(id='not-a-uuid'), 'id must be'),
+            (good(rec='x'), 'only for need'),
+            (good(kind='need', question='q?', rec=None), 'need requires --rec'),
+            (good(kind='need', question=None, rec='r'), 'need requires a question'),
+            (good(kind='need', question='q' * 301, rec='r'), 'question is 301 chars, max 300'),
+            (good(kind='need', question='q?', rec='r' * 121), 'rec is 121 chars, max 120'),
+            (good(kind='need', question='q?', rec='r', options=['a'] * 5), '5 options, max 4'),
+            (good(kind='need', question='q?', rec='r', options=['o' * 61]), 'option is 61 chars, max 60'),
+            ('not an object', 'JSON object'),
+        ]
+        for raw, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self.assertRejected(raw, fragment)
+
+    def test_legacy_lines_readable_but_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'inbox').mkdir()
+            lines = [
+                {'ts': 10, 'slug': 'api', 'kind': 'blocked', 'msg': 'worker t2 blocked'},
+                {'ts': 11, 'slug': 'api', 'kind': 'nudged', 'msg': 'n'},
+                {'ts': 12, 'slug': 'api', 'kind': 'weird'},
+                events.to_dict(events.validate(good())),
+            ]
+            (root / 'inbox' / 'api.jsonl').write_text(
+                '\n'.join(json.dumps(x) for x in lines) + '\nnot json\n')
+            read = events.read_inbox(root, 'api')
+        self.assertEqual([(e['kind'], e['legacy']) for e in read],
+                         [('stalled', True), ('progress', True), ('done', False)])
+        self.assertEqual(read[0]['summary'], 'worker t2 blocked')
+
+    def test_submit_rejects_to_side_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(events.EventError):
+                events.submit(root, good(summary='x' * 300))
+            self.assertFalse((root / 'inbox' / 'api.jsonl').exists())
+            rejected = [json.loads(x) for x in (root / 'inbox' / '_rejected.jsonl').read_text().splitlines()]
+            self.assertEqual(len(rejected), 1)
+            self.assertIn('max 200', rejected[0]['reason'])
+            events.submit(root, good())
+            self.assertEqual(len((root / 'inbox' / 'api.jsonl').read_text().splitlines()), 1)
+
+
+class SchemaAgreementTests(unittest.TestCase):
+    """events.py and schemas/inbox-event.v1.json must describe the same event."""
+
+    def setUp(self):
+        self.schema = json.loads(SCHEMA.read_text())
+        self.props = self.schema['properties']
+
+    def test_fields(self):
+        self.assertEqual(list(self.props), list(events.FIELDS))
+        self.assertEqual(self.schema['required'], list(events.FIELDS))
+        self.assertFalse(self.schema['additionalProperties'])
+
+    def test_enums(self):
+        self.assertEqual(self.props['kind']['enum'], [k.value for k in events.Kind])
+        self.assertEqual(self.props['source']['enum'], [s.value for s in events.Source])
+        self.assertEqual(self.props['v']['const'], events.VERSION)
+
+    def test_limits(self):
+        p = self.props
+        self.assertEqual(p['summary']['maxLength'], events.LIMITS['summary'])
+        self.assertEqual(p['question']['maxLength'], events.LIMITS['question'])
+        self.assertEqual(p['rec']['maxLength'], events.LIMITS['rec'])
+        self.assertEqual(p['options']['maxItems'], events.LIMITS['options'])
+        self.assertEqual(p['options']['items']['maxLength'], events.LIMITS['option'])
+        self.assertEqual(p['slug']['maxLength'], events.LIMITS['slug'])
+        self.assertEqual(p['group']['maxLength'], events.LIMITS['group'])
+        self.assertEqual(p['lead']['maxLength'], events.LIMITS['lead'])
+        self.assertEqual(p['slug']['pattern'], events.SLUG_RE.pattern)
+        self.assertEqual(p['group']['pattern'], events.GROUP_RE.pattern)
+        self.assertEqual(p['sha']['pattern'], events.SHA_RE.pattern)
+        self.assertEqual(p['id']['pattern'], events.UUID_RE.pattern)
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.root = base / 'state'
+        self.root.mkdir()
+        self.ledger_dir = base / 'ledger'
+        self.ledger_dir.mkdir()
+        self.wt = base / 'wt'
+        git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t']
+        subprocess.run([*git, 'init', '-q', '-b', 'master', str(self.wt)], check=True)
+        subprocess.run([*git, '-C', str(self.wt), 'commit', '-q', '--allow-empty', '-m', 'c'], check=True)
+        (self.wt / 'sub').mkdir()
+        self.env = dict(os.environ, WORKTREE_WATCHERS_DIR=str(self.root), LEDGER_DIR=str(self.ledger_dir))
+        self.env.pop('LEDGER_PROJECT', None)
+        self.write_state('api', group='g1')
+        (self.ledger_dir / 'proj.json').write_text(json.dumps({'project': 'proj', 'next_id': 1, 'items': []}))
+
+    def write_state(self, slug, group=None, wt=None, lead='t1'):
+        (self.root / f'{slug}.json').write_text(json.dumps({
+            'slug': slug, 'terminal': 't9', 'worktreePath': str(wt or self.wt), 'base': 'master',
+            'repoRoot': '/x/proj', 'lead': {'terminal': lead, 'cwd': '/x'}, 'group': group, 'next': False,
+            'ledgerProject': 'proj'}))
+
+    def report(self, *args, cwd=None, script='report.sh'):
+        return subprocess.run([str(SCRIPTS / script), *args], cwd=cwd or self.wt / 'sub', env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def inbox(self):
+        return events.read_inbox(self.root, 'api')
+
+    def ledger(self, *args):
+        out = subprocess.run([sys.executable, str(SCRIPTS / 'ledger.py'), '--project', 'proj', *args],
+                             env=self.env, capture_output=True, text=True, check=True, timeout=30)
+        return out.stdout
+
+    def ledger_items(self):
+        return json.loads(self.ledger('ls', '--json'))
+
+    def test_help_is_short(self):
+        out = self.report('--help')
+        self.assertEqual(out.returncode, 0)
+        self.assertLessEqual(len(out.stdout.strip().splitlines()), 8)
+
+    def test_done_auto_detects_slug_and_resolves_running(self):
+        self.ledger('add', 'running', 'worker api running', '--ref', 'api')
+        out = self.report('done', 'shipped the api')
+        self.assertEqual((out.returncode, out.stdout, out.stderr), (0, 'ok: lead notified (done)\n', ''))
+        [event] = self.inbox()
+        self.assertEqual((event['kind'], event['slug'], event['lead'], event['group'], event['source']),
+                         ('done', 'api', 't1', 'g1', 'worker'))
+        self.assertEqual((event['ahead'], event['dirty']), (0, 0))
+        self.assertEqual(len(event['sha']), 40)
+        self.assertTrue((self.root / 'done' / 'api.json').is_file())
+        self.assertEqual([(i['kind'], i['status']) for i in self.ledger_items()], [('running', 'done')])
+
+    def test_need_adds_ledger_item_without_marker(self):
+        out = self.report('need', 'Use sqlite or postgres?', '--rec', 'sqlite', '--opt', 'sqlite',
+                          '--opt', 'postgres', '--only-you')
+        self.assertEqual(out.stdout, 'ok: lead notified (need)\n', out.stderr)
+        [event] = self.inbox()
+        self.assertEqual((event['question'], event['rec'], event['options'], event['only_you']),
+                         ('Use sqlite or postgres?', 'sqlite', ['sqlite', 'postgres'], True))
+        self.assertFalse((self.root / 'done' / 'api.json').exists())
+        [item] = self.ledger_items()
+        self.assertEqual((item['kind'], item['status'], item['ref'], item['rec']),
+                         ('only-you', 'open', 'api', 'sqlite'))
+
+    def test_failed_and_progress(self):
+        self.ledger('add', 'running', 'worker api running', '--ref', 'api')
+        self.assertEqual(self.report('progress', 'halfway').stdout, 'ok: lead notified (progress)\n')
+        self.assertEqual(self.ledger_items()[0]['status'], 'open')
+        self.assertEqual(self.report('failed', 'tests hang; tried x').stdout, 'ok: lead notified (failed)\n')
+        self.assertEqual([e['kind'] for e in self.inbox()], ['progress', 'failed'])
+        self.assertEqual(self.ledger_items()[0]['status'], 'done')
+
+    def test_no_ledger_is_skipped_silently(self):
+        (self.ledger_dir / 'proj.json').unlink()
+        out = self.report('need', 'q?', '--rec', 'r')
+        self.assertEqual((out.returncode, out.stderr), (0, ''))
+        self.assertFalse((self.ledger_dir / 'proj.json').exists())
+
+    def test_errors_are_one_line_and_never_reach_inbox(self):
+        cases = [
+            (('done', 'x' * 240), 'error: summary is 240 chars, max 200; shorten it'),
+            (('done',), 'error: missing summary; usage: report.sh done "one line"'),
+            (('need', 'q?'), 'error: need requires --rec "your recommended answer"'),
+            (('done', 'x', '--rec', 'y'), 'error: --rec, --opt and --only-you are only for need'),
+            (('shipped', 'x'), "error: unknown kind 'shipped'; use one of: done, need, failed, progress"),
+            (('done', 'a', 'b'), 'error: too many arguments; quote the text: report.sh done "one line"'),
+            (('done', 'x', '--bogus'), 'error: unknown option --bogus; see report.sh --help'),
+            (('need', 'q?', '--rec', 'r', '--opt', 'o' * 61), 'error: option is 61 chars, max 60; shorten it'),
+            (('done', 'x', '--slug', 'nope'), "error: no worker state for 'nope'; check the slug (status.sh --all)"),
+        ]
+        for args, expected in cases:
+            with self.subTest(args=args[:2]):
+                out = self.report(*args)
+                self.assertNotEqual(out.returncode, 0)
+                self.assertEqual(out.stdout, '')
+                self.assertEqual(out.stderr, expected + '\n')
+        self.assertEqual(self.inbox(), [])
+        rejected = (self.root / 'inbox' / '_rejected.jsonl').read_text().splitlines()
+        self.assertEqual(len(rejected), 2)  # only inputs that reached validation
+
+    def test_outside_worktree_names_the_fix(self):
+        out = self.report('done', 'x', cwd=self.tmp.name)
+        self.assertEqual(out.stderr, 'error: this directory is not a lead worker worktree; pass --slug S\n')
+        self.assertEqual(self.report('done', 'x', '--slug', 'api', cwd=self.tmp.name).returncode, 0)
+
+    def test_report_done_shim(self):
+        out = self.report('--slug', 'api', '--note', 'all good', script='report-done.sh', cwd=self.tmp.name)
+        self.assertEqual(out.stdout, 'ok: lead notified (done)\n', out.stderr)
+        self.assertEqual(self.inbox()[0]['summary'], 'all good')
+        self.assertTrue((self.root / 'done' / 'api.json').is_file())
+
+    def test_emit_from_lib_sh(self):
+        script = f'source {SCRIPTS}/lib.sh; inbox_append api idle "quiet for a while"'
+        subprocess.run(['bash', '-c', script], env=self.env, check=True, timeout=30)
+        bad = subprocess.run(['bash', '-c', f'source {SCRIPTS}/lib.sh; inbox_append api blocked x'],
+                             env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('kind must be one of', bad.stderr)
+        self.assertEqual([e['kind'] for e in self.inbox()], ['idle'])
+
+
+class StallWaitTests(unittest.TestCase):
+    def test_need_suppresses_stall_candidate(self):
+        spec = importlib.util.spec_from_file_location('lead_watch_ev', SCRIPTS / 'watch.py')
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertFalse(watch.waiting_on_lead(root, 'api'))
+            events.submit(root, events.draft('api', 'need', 'q?', question='q?', rec='r'))
+            self.assertTrue(watch.waiting_on_lead(root, 'api'))
+            watch.inbox_append(root, 'api', 'nudged', 'n')  # watcher events do not count
+            self.assertTrue(watch.waiting_on_lead(root, 'api'))
+            events.submit(root, events.draft('api', 'progress', 'resumed'))
+            self.assertTrue(watch.waiting_on_lead(root, 'api'))
+
+
+if __name__ == '__main__':
+    unittest.main()

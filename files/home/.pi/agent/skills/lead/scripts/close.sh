@@ -63,6 +63,12 @@ if [[ "$(jq -r '.state' <<<"$INFO")" == live ]]; then
   hc kill "$TERMINAL" >/dev/null
 fi
 hc rm "$TERMINAL" >/dev/null
+# Resolve this worker's leftover ledger items (running/need) so the ledger stays true.
+LEDGER_PROJECT_NAME="$(jq -r '.ledgerProject // empty' "$STATE_FILE")"
+[[ -n "$LEDGER_PROJECT_NAME" || -z "$REPO" ]] || LEDGER_PROJECT_NAME="$(basename "$REPO")"
+if [[ -n "$LEDGER_PROJECT_NAME" && -f "${LEDGER_DIR:-$HOME/.pi/agent/state/ledger}/${LEDGER_PROJECT_NAME}.json" ]]; then
+  "$SCRIPT_DIR/ledger.sh" --project "$LEDGER_PROJECT_NAME" resolve-ref "$SLUG" >/dev/null 2>&1 || true
+fi
 rm -f "$STATE_FILE"
 clean_slug_state "$SLUG"
 echo "close: ${SLUG} terminal and state removed"

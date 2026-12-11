@@ -110,22 +110,37 @@ class LeadTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root / 'calls.jsonl').read_text().splitlines()]
 
-    def test_spawn_wake_flag(self):
-        self.script('spawn.sh', '--slug', 'wk', '--brief', str(self.brief),
-                    '--base', 'chosen-base', '--model', 'test/model:high', '--allow-model-override', '--wake')
-        state = json.loads((self.root / 'state/wk.json').read_text())
-        self.assertTrue(state.get('wake'))
-        plain = self.script('spawn.sh', '--slug', 'quiet', '--brief', str(self.brief),
-                            '--base', 'chosen-base', '--model', 'test/model:high', '--allow-model-override')
-        quiet_state = json.loads((self.root / 'state/quiet.json').read_text())
-        self.assertNotIn('wake', quiet_state)
+    def test_spawn_group_next_ledger_and_deprecated_wake(self):
+        ledger = self.root / 'home/.pi/agent/state/ledger'
+        ledger.mkdir(parents=True)
+        (ledger / 'repo.json').write_text(json.dumps({'project': 'repo', 'next_id': 1, 'items': []}))
+        out = self.script('spawn.sh', '--slug', 'fix', '--brief', str(self.brief), '--group', 'phase1', '--next',
+                          '--base', 'chosen-base', '--model', 'test/model:high', '--allow-model-override', '--wake')
+        self.assertIn('--wake is deprecated and ignored', out.stderr)
+        state = json.loads((self.root / 'state/fix.json').read_text())
+        self.assertEqual((state['group'], state['next'], state['ledgerProject']), ('phase1', True, 'repo'))
+        self.assertNotIn('wake', state)
+        items = json.loads((ledger / 'repo.json').read_text())['items']
+        self.assertEqual([(i['kind'], i['status'], i['ref']) for i in items], [('running', 'open', 'fix')])
+        self.assertIn('group phase1', items[0]['text'])
+        self.script('close.sh', 'fix', '--force')
+        items = json.loads((ledger / 'repo.json').read_text())['items']
+        self.assertEqual([i['status'] for i in items], ['done'])
 
-    def test_watch_sh_wake_toggle(self):
+    def test_spawn_solo_without_ledger(self):
         self.spawn()
-        self.script('watch.sh', 'fix', '--no-wake')
+        state = json.loads((self.root / 'state/fix.json').read_text())
+        self.assertEqual((state['group'], state['next']), (None, False))
+        self.assertFalse((self.root / 'home/.pi/agent/state/ledger/repo.json').exists())
+        bad = self.script('spawn.sh', '--slug', 'two', '--brief', str(self.brief), '--group', 'Bad Group', check=False)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn('invalid group', bad.stderr)
+
+    def test_watch_sh_wake_flags_are_ignored(self):
+        self.spawn()
+        out = self.script('watch.sh', 'fix', '--wake')
+        self.assertIn('deprecated and ignored', out.stderr)
         self.assertNotIn('wake', json.loads((self.root / 'state/fix.json').read_text()))
-        self.script('watch.sh', 'fix', '--wake')
-        self.assertTrue(json.loads((self.root / 'state/fix.json').read_text()).get('wake'))
 
     def test_spawn_labels_path_base_prompt_and_status(self):
         self.spawn()
