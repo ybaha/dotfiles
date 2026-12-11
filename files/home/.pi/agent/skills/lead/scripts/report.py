@@ -189,9 +189,9 @@ def run(argv: Sequence[str]) -> str:
     except events.EventError as err:
         events.reject(root, raw, str(err))
         raise UsageError(str(err)) from None
+    events.append(root, event)
     if kind == "done":
         write_marker(root, slug, raw)
-    events.append(root, event)
 
     if kind in ("done", "failed"):
         ledger(state, "resolve-ref", slug, "--kind", "running")
@@ -212,7 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except UsageError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
-    except OSError as err:
+    except (OSError, ValueError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
     return 0

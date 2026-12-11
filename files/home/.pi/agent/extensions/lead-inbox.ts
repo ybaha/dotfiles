@@ -138,8 +138,12 @@ function isKind(x: unknown): x is EventKind {
 function isSource(x: unknown): x is EventSource {
 	return typeof x === "string" && (EVENT_SOURCES as readonly string[]).includes(x);
 }
+/** Length in code points, like Python's len() in events.py (emoji count once). */
+export function textLength(x: string): number {
+	return [...x].length;
+}
 function oneLine(x: unknown, max: number): x is string {
-	return typeof x === "string" && x.trim().length > 0 && x.length <= max && !RE.control.test(x);
+	return typeof x === "string" && x.trim().length > 0 && textLength(x) <= max && !RE.control.test(x);
 }
 function optLine(x: unknown, max: number): x is string | null {
 	return x === null || oneLine(x, max);
@@ -236,7 +240,14 @@ export const WAKE = {
 	digestMax: 1200,
 } as const;
 
-export type WakeWorker = { slug: string; group: string | null; next: boolean; finished: boolean };
+export type WakeWorker = {
+	slug: string;
+	group: string | null;
+	next: boolean;
+	finished: boolean;
+	/** The worker itself last reported done/failed (a later exit is not news). */
+	reported?: boolean;
+};
 export type WakeState = {
 	lead: string;
 	startedAt: number;
@@ -266,8 +277,14 @@ export type WakeDecision = {
 	capHit: boolean;
 };
 
-const URGENT: ReadonlySet<EventKind> = new Set<EventKind>(["need", "failed"]);
-const FINAL: ReadonlySet<EventKind> = new Set<EventKind>(["done", "failed", "exited"]);
+/** need, and failed reported by the worker itself; a watcher "failed" (hc error) is treated like stalled. */
+function isUrgent(e: AnyEvent): boolean {
+	return e.kind === "need" || (e.kind === "failed" && !isLegacy(e) && e.source === "worker");
+}
+/** done and exited end a worker; failed only when the worker reported it (hc error can be transient). */
+function isFinal(e: AnyEvent): boolean {
+	return e.kind === "done" || e.kind === "exited" || (e.kind === "failed" && !isLegacy(e) && e.source === "worker");
+}
 const CLOSING_INSTRUCTION =
 	"Continue your plan. Decide reversible things yourself and log them in the ledger. Ask the founder only for only-you items.";
 
@@ -290,7 +307,8 @@ export function isWakeWorthy(e: InboxEvent, workers: WakeWorker[], batch: InboxE
 		case "stalled":
 			return true;
 		case "exited":
-			return !batch.some((o) => o.slug === e.slug && (o.kind === "done" || o.kind === "failed"));
+			if (workers.some((w) => w.slug === e.slug && w.reported)) return false;
+			return !batch.some((o) => o.slug === e.slug && (o.kind === "done" || (o.kind === "failed" && o.source === "worker")));
 		case "done": {
 			if (e.next) return true;
 			if (!workers.some((w) => !w.finished)) return true;
@@ -307,20 +325,23 @@ function clip(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
-export function buildDigest(events: InboxEvent[], workers: WakeWorker[]): string {
+/** Plain digest of every unseen event except progress (older and legacy lines included, marked "earlier"). */
+export function buildDigest(events: AnyEvent[], workers: WakeWorker[]): string {
 	const finished: string[] = [];
 	const needs: string[] = [];
 	const problems: string[] = [];
 	for (const e of events) {
+		const old = isLegacy(e) ? " (earlier)" : "";
 		if (e.kind === "done") {
-			const git = e.ahead === null ? "" : ` (${e.ahead} ahead, ${e.dirty ?? "?"} dirty)`;
-			finished.push(`- ${e.slug}: ${e.summary}${git}`);
-		} else if (e.kind === "need") {
+			const git = isLegacy(e) || e.ahead === null ? "" : ` (${e.ahead} ahead, ${e.dirty ?? "?"} dirty)`;
+			finished.push(`- ${e.slug}: ${e.summary}${git}${old}`);
+		} else if (e.kind === "need" && !isLegacy(e)) {
 			const opts = e.options.length ? `; options: ${e.options.join(" | ")}` : "";
 			const who = e.only_you ? " [only the founder can answer]" : "";
 			needs.push(`- ${e.slug}: ${e.question ?? e.summary} rec: ${e.rec ?? "-"}${opts}${who}`);
-		} else if (e.kind === "failed" || e.kind === "stalled" || e.kind === "exited") {
-			problems.push(`- ${e.slug} ${e.kind}: ${e.summary}`);
+		} else if (e.kind !== "progress") {
+			const by = !isLegacy(e) && e.source === "watcher" ? " (watcher)" : "";
+			problems.push(`- ${e.slug} ${e.kind}${by}: ${e.summary}${old}`);
 		}
 	}
 	const running = workers.filter((w) => !w.finished).map((w) => w.slug);
@@ -329,7 +350,7 @@ export function buildDigest(events: InboxEvent[], workers: WakeWorker[]): string
 	const sections: string[] = [];
 	if (finished.length) sections.push(["Finished:", ...finished].join("\n"));
 	if (needs.length) sections.push(["Questions (status.sh --inbox for detail):", ...needs].join("\n"));
-	if (problems.length) sections.push(["Problems:", ...problems].join("\n"));
+	if (problems.length) sections.push(["Problems / quiet:", ...problems].join("\n"));
 	const budget = WAKE.digestMax - head.length - tail.length - 2;
 	const body = clip(sections.join("\n"), Math.max(0, budget - 1));
 	return `${head}\n${body}\n${tail}`.slice(0, WAKE.digestMax);
@@ -355,7 +376,7 @@ export function decideWake(
 	const worthy = batch.filter((e) => isWakeWorthy(e, workers, batch));
 	if (!worthy.length) return none("nothing", null);
 	const first = state.firstPendingAt ?? now;
-	const urgent = worthy.some((e) => URGENT.has(e.kind));
+	const urgent = worthy.some(isUrgent);
 	const windowSec = urgent ? WAKE.urgentCoalesceSec : WAKE.coalesceSec;
 	if (now - first < windowSec) return none("coalescing", first, worthy);
 	const recent = state.wakeTimes.filter((t) => now - t < 3600);
@@ -367,15 +388,26 @@ export function decideWake(
 	if (state.founderActiveAt !== null && now - state.founderActiveAt < WAKE.founderQuietSec) {
 		return none("founder-active", first, worthy);
 	}
-	const shown = batch.filter((e) => e.kind !== "progress" && e.kind !== "idle");
+	// Every unseen line is shown (the seen cursor then moves past all of them), progress excepted.
+	const shown = events.filter((e) => e.kind !== "progress");
 	return { wake: true, reason: "wake", digest: buildDigest(shown, workers), worthy, firstPendingAt: null, capHit: false };
+}
+
+/** The worker's own latest decisive report (done/failed/need/progress) is done or failed. */
+export function reportedFinal(history: AnyEvent[]): boolean {
+	for (let i = history.length - 1; i >= 0; i--) {
+		const e = history[i];
+		if (isLegacy(e) || e.source !== "worker") continue;
+		return e.kind === "done" || e.kind === "failed";
+	}
+	return false;
 }
 
 /** A worker is finished when its latest decisive report is done/failed/exited (need or worker progress reopen it). */
 export function isFinished(history: AnyEvent[]): boolean {
 	for (let i = history.length - 1; i >= 0; i--) {
 		const e = history[i];
-		if (FINAL.has(e.kind)) return true;
+		if (isFinal(e)) return true;
 		if (e.kind === "need") return false;
 		if (e.kind === "progress" && !isLegacy(e) && e.source === "worker") return false;
 	}
@@ -559,7 +591,7 @@ function workerState(slug: string): string | undefined {
 }
 
 function loadSeen(): Record<string, number> {
-	const key = leadTerminal ?? "default";
+	const key = leadKey(leadTerminal);
 	return readJson<Record<string, number>>(join(stateDir(), "inbox-seen", `${key}.json`)) ?? {};
 }
 
@@ -738,6 +770,7 @@ export function readWakeWorld(root: string, regs: WorkerReg[], seen: Record<stri
 			group: typeof reg.group === "string" && reg.group ? reg.group : null,
 			next: reg.next === true,
 			finished: isFinished(history),
+			reported: reportedFinal(history),
 		});
 	}
 	events.sort((a, b) => a.ts - b.ts);
@@ -769,6 +802,7 @@ function writeJsonAtomic(path: string, data: unknown): void {
 	renameSync(tmp, path);
 }
 
+/** Max-merge into the /inbox cursor, re-read right before the atomic rename (status.sh uses flock; Node has none). */
 function advanceSeen(key: string, updates: Record<string, number>): void {
 	const path = join(stateDir(), "inbox-seen", `${key}.json`);
 	const current = readJson<Record<string, number>>(path) ?? {};
@@ -893,8 +927,9 @@ export function createWakeEngine(deps: WakeDeps) {
 					wakeTimes: [...persist.wakeTimes.filter((t) => now - t < 3600), now],
 				};
 				save();
+				// Every unseen line was in the digest (progress aside), so move each worker's cursor to its end.
 				const delivered: Record<string, number> = {};
-				for (const e of relevantEvents(world.events, { lead, startedAt })) delivered[e.slug] = world.totals[e.slug] ?? 0;
+				for (const e of world.events) delivered[e.slug] = world.totals[e.slug] ?? 0;
 				try {
 					advanceSeen(key, delivered);
 				} catch {

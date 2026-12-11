@@ -109,6 +109,14 @@ def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _utf8(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _text(raw: Mapping[str, object], name: str, limit: int, *, nullable: bool) -> str | None:
     value = raw[name]
     if value is None:
@@ -121,6 +129,8 @@ def _text(raw: Mapping[str, object], name: str, limit: int, *, nullable: bool) -
         raise EventError(f"{name} is empty; write one line")
     if CONTROL_RE.search(value):
         raise EventError(f"{name} must be one line (no newlines or control characters)")
+    if not _utf8(value):
+        raise EventError(f"{name} is not valid UTF-8 text")
     if len(value) > limit:
         raise EventError(f"{name} is {len(value)} chars, max {limit}; shorten it")
     return value
@@ -156,16 +166,16 @@ def validate(raw: object) -> Event:
     if raw["v"] != VERSION or not _is_int(raw["v"]):
         raise EventError(f"v must be {VERSION}")
     event_id = raw["id"]
-    if not isinstance(event_id, str) or not UUID_RE.match(event_id):
+    if not isinstance(event_id, str) or not UUID_RE.fullmatch(event_id):
         raise EventError("id must be a lowercase uuid4")
     ts = raw["ts"]
     if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts < 0:
         raise EventError("ts must be unix seconds (number >= 0)")
     slug = raw["slug"]
-    if not isinstance(slug, str) or not SLUG_RE.match(slug) or len(slug) > LIMITS["slug"]:
+    if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug) or len(slug) > LIMITS["slug"]:
         raise EventError(f"slug must be kebab-case, max {LIMITS['slug']} chars")
     lead = raw["lead"]
-    if not isinstance(lead, str) or not LEAD_RE.match(lead) or len(lead) > LIMITS["lead"]:
+    if not isinstance(lead, str) or not LEAD_RE.fullmatch(lead) or len(lead) > LIMITS["lead"]:
         raise EventError("lead must be an hc terminal id or empty")
     try:
         kind = Kind(raw["kind"])
@@ -180,7 +190,7 @@ def validate(raw: object) -> Event:
     assert summary is not None
     group = raw["group"]
     if group is not None and (
-        not isinstance(group, str) or not GROUP_RE.match(group) or len(group) > LIMITS["group"]
+        not isinstance(group, str) or not GROUP_RE.fullmatch(group) or len(group) > LIMITS["group"]
     ):
         raise EventError(f"group must be lowercase [a-z0-9_-], max {LIMITS['group']} chars, or null")
     nxt = _bool(raw, "next")
@@ -195,7 +205,7 @@ def validate(raw: object) -> Event:
         raise EventError(f"{len(options_raw)} options, max {LIMITS['options']}; drop some")
     options: list[str] = []
     for item in options_raw:
-        if not isinstance(item, str) or not item.strip() or CONTROL_RE.search(item):
+        if not isinstance(item, str) or not item.strip() or CONTROL_RE.search(item) or not _utf8(item):
             raise EventError("each option must be a non-empty one-line string")
         if len(item) > LIMITS["option"]:
             raise EventError(f"option is {len(item)} chars, max {LIMITS['option']}; shorten it")
@@ -211,7 +221,7 @@ def validate(raw: object) -> Event:
             raise EventError("question, rec, options and only_you are only for need")
 
     sha = raw["sha"]
-    if sha is not None and (not isinstance(sha, str) or not SHA_RE.match(sha)):
+    if sha is not None and (not isinstance(sha, str) or not SHA_RE.fullmatch(sha)):
         raise EventError("sha must be a lowercase hex commit id or null")
 
     return Event(
@@ -416,7 +426,7 @@ def git_stats(wt: str | None, base: str | None) -> tuple[str | None, int | None,
     if status is not None:
         dirty = sum(1 for line in status.splitlines() if line.strip() and not line[3:].startswith(".herdr-"))
     ahead = int(ahead_text) if ahead_text and ahead_text.isdigit() else None
-    return (sha if sha and SHA_RE.match(sha) else None), ahead, dirty
+    return (sha if sha and SHA_RE.fullmatch(sha) else None), ahead, dirty
 
 
 def from_state(

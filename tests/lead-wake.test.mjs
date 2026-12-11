@@ -530,3 +530,32 @@ test("integration dry run: report.sh → engine (first done of a group: no wake;
 	const out = execFileSync("node", [join(here, "lead-wake-dryrun.mjs")], { encoding: "utf-8", timeout: 60_000 });
 	assert.match(out, /dry run OK/);
 });
+
+test("review fixes: code-point lengths, watcher failed, exit after a reported failed, full digest, seen key", () => {
+	assert.ok(parseEvent(ev({ summary: "🚀".repeat(200) })));
+	assert.equal(parseEvent(ev({ summary: "🚀".repeat(201) })), null);
+	assert.equal(mod.textLength("🚀a"), 2);
+
+	const watcherFailed = ev({ kind: "failed", summary: "worker terminal reports an error", source: "watcher" });
+	assert.equal(isFinished([watcherFailed]), false, "hc error is not a final report");
+	assert.equal(isFinished([ev({ kind: "failed", summary: "gave up" })]), true);
+	const slow = decideWake([watcherFailed], [w("api", false)], st({ firstPendingAt: after(0) }), after(21));
+	assert.equal(slow.reason, "coalescing", "watcher failed waits the normal 60 s");
+	assert.equal(decideWake([watcherFailed], [w("api", false)], st({ firstPendingAt: after(0) }), after(61)).reason, "wake");
+
+	const exited = ev({ kind: "exited", summary: "gone", source: "watcher" });
+	const reported = { ...w("api", true), reported: true };
+	assert.equal(decideWake([exited], [reported, w("web", false)], st({ firstPendingAt: after(0) }), after(61)).reason, "nothing");
+	assert.equal(mod.reportedFinal([ev({ kind: "failed", summary: "x" }), exited]), true);
+	assert.equal(mod.reportedFinal([ev({ kind: "failed", summary: "x" }), need()]), false);
+
+	const legacy = { legacy: true, slug: "old", kind: "done", ts: 1, summary: "legacy report" };
+	const preStart = need({ slug: "db", ts: T0 - 100, question: "Before reload?" });
+	const d = decideWake([legacy, preStart, ev({ slug: "api" })], [w("api", true), w("old", true), w("db", false)], st({ firstPendingAt: after(0) }), after(61));
+	assert.equal(d.wake, true);
+	assert.match(d.digest, /old: legacy report \(earlier\)/);
+	assert.match(d.digest, /db: Before reload\? rec: sqlite/);
+
+	assert.equal(mod.leadKey("m1/t1:x"), "m1_t1_x");
+	assert.equal(mod.leadKey(undefined), "default");
+});

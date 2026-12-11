@@ -149,6 +149,21 @@ class StallTests(Base):
         self.assertFalse(self.watch.stall_tick(self.root, state, 't2', self.watch.StallTracker()))
         self.assertEqual(self.inbox('w1'), [])
 
+    def test_clean_idle_without_any_report_is_a_stall(self):
+        repo = Path(self.tmp.name) / 'clean'
+        env = dict(self.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
+                   GIT_COMMITTER_EMAIL='t@t', GIT_AUTHOR_DATE='1000000000 +0000', GIT_COMMITTER_DATE='1000000000 +0000')
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=env)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-q', '--allow-empty', '-m', 'c'], check=True, env=env)
+        self.worker('w1', 't2', status='idle', wt=repo)
+        state = json.loads((self.root / 'w1.json').read_text())
+        tracker = self.watch.StallTracker()
+        self.assertTrue(self.watch.stall_tick(self.root, state, 't2', tracker))
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled', 'progress'])
+        # a worker waiting on its own need is not stalled
+        self.watch.events.submit(self.root, self.watch.events.draft('w1', 'need', 'q?', question='q?', rec='r'))
+        self.assertFalse(self.watch.stall_tick(self.root, state, 't2', self.watch.StallTracker()))
+
     def test_clean_idle_with_marker_is_not_a_stall(self):
         state = self.setup_worker('idle')
         (self.root / 'done').mkdir()

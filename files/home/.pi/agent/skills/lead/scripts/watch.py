@@ -209,6 +209,15 @@ def waiting_on_lead(root, slug):
     return False
 
 
+def reported_final(root, slug):
+    """True when the worker itself last reported done or failed (its exit is not news)."""
+    for event in reversed(read_inbox(root, slug)):
+        if event.get('legacy') or event.get('source') != 'worker' or event.get('kind') == 'progress':
+            continue
+        return event.get('kind') in ('done', 'failed')
+    return False
+
+
 def last_idle_msg(root, slug):
     for event in reversed(read_inbox(root, slug)):
         if event.get('kind') == 'idle':
@@ -285,7 +294,7 @@ def stall_tick(root, state, address, tracker, now=None, stall_min=None):
     if st not in ('working', 'idle', 'done'):
         return False
     try:
-        dirty, newest = _dirty_info(wt)
+        _, newest = _dirty_info(wt)
         commit = subprocess.run(['git', '-C', wt, 'log', '-1', '--format=%ct'],
                                 capture_output=True, text=True, timeout=30)
         commit_ts = float(commit.stdout.strip() or 0) if commit.returncode == 0 else 0.0
@@ -294,7 +303,9 @@ def stall_tick(root, state, address, tracker, now=None, stall_min=None):
     status_ts = float(info.get('status_ms') or 0) / 1000
     activity = max(commit_ts, newest, status_ts)
     marker = (Path(root) / 'done' / f'{slug}.json').is_file()
-    candidate = st == 'working' or (dirty > 0 and not marker)
+    # Idle without any report is a stall too, even with a clean tree: that worker never told the lead,
+    # so its group would never complete. A worker waiting on its own need/failed/done report is not.
+    candidate = st == 'working' or not marker
     if candidate and st != 'working' and waiting_on_lead(root, slug):
         candidate = False
     if not candidate or now - activity < stall_sec:
@@ -550,7 +561,7 @@ def main():
 
             if kind == 'finished':
                 write_status(root, args.slug, 'exited')
-                if marker_path.is_file():
+                if marker_path.is_file() or reported_final(root, args.slug):
                     return 0
                 notify_lead('exited', worker)
                 return 0

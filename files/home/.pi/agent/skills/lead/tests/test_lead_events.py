@@ -74,10 +74,17 @@ class ValidateTests(unittest.TestCase):
             (good(kind='need', question='q?', rec='r', options=['a'] * 5), '5 options, max 4'),
             (good(kind='need', question='q?', rec='r', options=['o' * 61]), 'option is 61 chars, max 60'),
             ('not an object', 'JSON object'),
+            (good(sha='a' * 40 + '\n'), 'sha must be'),
+            (good(lead='t1\n'), 'lead must be'),
+            (good(summary='bad \udcff byte'), 'not valid UTF-8'),
         ]
         for raw, fragment in cases:
             with self.subTest(fragment=fragment):
                 self.assertRejected(raw, fragment)
+
+    def test_length_counts_code_points_like_the_extension(self):
+        events.validate(good(summary='🚀' * 200))
+        self.assertRejected(good(summary='🚀' * 201), 'summary is 201 chars, max 200')
 
     def test_legacy_lines_readable_but_flagged(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -266,6 +273,25 @@ class ReportTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn('kind must be one of', bad.stderr)
         self.assertEqual([e['kind'] for e in self.inbox()], ['idle'])
+
+
+class WatcherReportTests(unittest.TestCase):
+    def load(self):
+        spec = importlib.util.spec_from_file_location('lead_watch_rf', SCRIPTS / 'watch.py')
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        return watch
+
+    def test_reported_final(self):
+        watch = self.load()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertFalse(watch.reported_final(root, 'api'))
+            events.submit(root, events.draft('api', 'failed', 'tests hang'))
+            watch.inbox_append(root, 'api', 'idle', 'quiet')
+            self.assertTrue(watch.reported_final(root, 'api'))
+            events.submit(root, events.draft('api', 'need', 'q?', question='q?', rec='r'))
+            self.assertFalse(watch.reported_final(root, 'api'))
 
 
 class StallWaitTests(unittest.TestCase):

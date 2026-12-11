@@ -44,7 +44,7 @@ report.sh failed "what broke and what you tried"
 report.sh progress "short note"                                                      # never wakes
 ```
 
-The watcher writes `source: watcher` events: hc `blocked` → `stalled`, hc `error` → `failed`, `exited`, heuristic `idle`, stall watchdog → `stalled` (after `LEAD_STALL_MIN`, default 25 min; not while the worker's last report is need/failed/done) and the nudge → `progress`.
+The watcher writes `source: watcher` events: hc `blocked` → `stalled`, hc `error` → `failed`, `exited`, heuristic `idle`, stall watchdog → `stalled` (no change for `LEAD_STALL_MIN`, default 25 min, while working, or idle without any report even with a clean tree; never while the worker's last report is need/failed/done) and the nudge → `progress`. A watcher `failed` is not final and not urgent (hc errors can be transient); an exit after the worker's own done/failed is silent.
 
 ## Auto-wake
 

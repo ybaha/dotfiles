@@ -16,8 +16,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$SLUG" ]] || { echo "$USAGE" >&2; exit 2; }
-NOTE="$(printf '%s' "${NOTE:-report ready}" | tr '\000-\037' ' ')"
-NOTE="${NOTE:0:200}"
+# One line, at most 200 characters (not bytes), so old long notes still report.
+NOTE="$(printf '%s' "${NOTE:-report ready}" | python3 -c 'import sys; print(" ".join(sys.stdin.read().split())[:200])')"
 args=(done "$NOTE" --slug "$SLUG")
 [[ -z "$SHA" ]] || args+=(--sha "$SHA")
 exec "$SCRIPT_DIR/report.sh" "${args[@]}"

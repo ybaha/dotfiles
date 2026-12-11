@@ -105,6 +105,17 @@ class QuietTests(Base):
         self.assertIn('exited without a report', note[-1] if len(note) > 1 else note[0])
         self.assertEqual(self.sends(), [])
 
+    def test_exited_after_reported_failed_is_silent(self):
+        self.worker('w1', 't2', status='working')
+        self.watch.events.submit(self.root, self.watch.events.draft('w1', 'failed', 'gave up', lead=LEAD))
+        proc = self.run_watch('w1', [
+            {'terminals': [{'address': 't2', 'state': 'live', 'status': {'state': 'working'}}]},
+            {'params': {'terminal': 't2', 'type': 'finished', 'data': {}}},
+        ], quiet='30', ttl='30')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['failed'])
+        self.assertEqual(self.notifies(), [])
+
     def test_duplicate_idle_collapses(self):
         repo = Path(self.tmp.name) / 'repo'
         repo.mkdir()
