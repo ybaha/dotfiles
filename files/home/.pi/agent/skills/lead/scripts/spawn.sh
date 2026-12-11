@@ -14,7 +14,7 @@ ROLE="impl"
 MODEL=""
 ALLOW_OVERRIDE=0
 DRY_RUN=0
-USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|complex|review|mech|oc] [--model ID --allow-model-override] [--setup CMD] [--no-watch] [--wake] [--dry-run]'
+USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|impl-sonnet|complex|review|mech|oc] [--model ID --allow-model-override] [--setup CMD] [--no-watch] [--wake] [--dry-run]'
 SETUP=""
 WATCH=1
 WAKE=""
@@ -44,8 +44,7 @@ done
 validate_slug "$SLUG"
 
 ROLES_FILE="$SCRIPT_DIR/../roles.conf"
-ROLE_MODEL="$(awk -v r="$ROLE" '$1 == r && $1 !~ /^#/ {print $2; exit}' "$ROLES_FILE" 2>/dev/null)"
-[[ -n "$ROLE_MODEL" ]] || { echo "unknown role: $ROLE (see $ROLES_FILE)" >&2; exit 2; }
+ROLE_MODEL="$("$SCRIPT_DIR/pick-model.sh" "$ROLE")" || exit 2  # quota-aware: OpenCode Go roles fall back to Sonnet when nearly used up
 if [[ -n "$MODEL" ]]; then
   [[ "$ALLOW_OVERRIDE" == 1 ]] || { echo "--model requires --allow-model-override; use --role (roles.conf)" >&2; exit 2; }
   echo "WARN: model override ${MODEL} replaces role ${ROLE} (${ROLE_MODEL})" >&2
