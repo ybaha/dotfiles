@@ -23,8 +23,7 @@
   "packages": [
     "npm:pi-claude-bridge",
     "npm:@tintinweb/pi-subagents@0.21.0",
-    "npm:@machine-made/pi-effort@0.1.2",
-    "npm:pi-idle-compact"
+    "npm:@machine-made/pi-effort@0.1.2"
   ],
   "steeringMode": "one-at-a-time",
   "followUpMode": "one-at-a-time",
@@ -34,8 +33,7 @@
   "lastChangelogVersion": "1.9.1",
   "extensionChangelogVersions": {
     "{\"source\":\"npm:@tintinweb/pi-subagents@0.21.0\",\"scope\":\"user\"}": "0.21.0",
-    "{\"source\":\"npm:@machine-made/pi-effort@0.1.2\",\"scope\":\"user\"}": "0.1.2",
-    "{\"source\":\"npm:pi-idle-compact\",\"scope\":\"user\"}": "0.2.0"
+    "{\"source\":\"npm:@machine-made/pi-effort@0.1.2\",\"scope\":\"user\"}": "0.1.2"
   },
   "extensions": [
     "-extensions/herdr-agent-state.ts",

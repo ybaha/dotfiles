@@ -1,7 +1,7 @@
 /**
  * Summarize compactions with MiniMax instead of the session model.
  *
- * Pairs with npm:pi-idle-compact, which calls ctx.compact() and so would otherwise
+ * Pairs with extensions/idle-compact-guarded.ts (local, guarded replacement for npm:pi-idle-compact), which calls ctx.compact() and so would otherwise
  * spend the main model on summaries. Applies to every compaction (idle, /compact, auto).
  * Falls back to pi's default compaction if MiniMax is missing, errors, or returns nothing.
  * Based on examples/extensions/custom-compaction.ts, but keeps pi's normal kept-tail boundary.
