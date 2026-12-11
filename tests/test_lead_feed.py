@@ -102,10 +102,58 @@ def descendant_pids(root_pid):
     return out
 
 
+def proc_cmdline(pid):
+    try:
+        return Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode('latin-1')
+    except OSError:
+        return ''
+
+
+def pids_referencing_path(path_fragment):
+    frag = str(path_fragment)
+    out = []
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        cmd = proc_cmdline(pid)
+        if frag in cmd:
+            out.append(pid)
+    return out
+
+
+def leftover_tail_jq_for_path(path_fragment):
+    return [
+        pid for pid in pids_referencing_path(path_fragment)
+        if re.search(r'\b(tail|jq)\b', proc_cmdline(pid))
+    ]
+
+
+def kill_pids(pids):
+    for pid in sorted(set(pids), reverse=True):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def wait_until_no_tail_jq(path_fragment, timeout_sec):
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if not leftover_tail_jq_for_path(path_fragment):
+            return []
+        time.sleep(0.2)
+    return leftover_tail_jq_for_path(path_fragment)
+
+
 class FeedTestBase(unittest.TestCase):
+    def tearDown(self):
+        kill_pids(pids_referencing_path(self.root))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='lead-feed-')
         self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(lambda: kill_pids(pids_referencing_path(self.root)))
         self.root = Path(self.tmp.name)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
@@ -197,15 +245,27 @@ class FeedScriptTests(FeedTestBase):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
-                desc = descendant_pids(proc.pid)
-                time.sleep(0.5)
-                for pid in desc:
-                    self.assertFalse(Path(f'/proc/{pid}').exists(), f'stray pid {pid}')
+                stray = wait_until_no_tail_jq(self.root, 5)
+                self.assertEqual(stray, [], f'stray tail/jq after SIGTERM: {stray}')
         text = outfile.read_text()
         self.assertIn('feed for lead t1', text)
         self.assertRegex(text, r'\d{2}:\d{2} a idle start a')
         self.assertRegex(text, r'\d{2}:\d{2} a done finished a')
         self.assertRegex(text, r'\d{2}:\d{2} c idle hello c')
+
+    def test_feed_cleanup_after_sigkill(self):
+        self.register_worker('a', 1_700_000_010)
+        self.register_worker('b', 1_700_000_020)
+        env = dict(self.env, FEED_POLL_SEC='1', FEED_LEAD_CHECK_SEC='60')
+        proc = subprocess.Popen(
+            ['bash', str(SCRIPTS / 'feed.sh'), '--lead', 't1'],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(2)
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+        stray = wait_until_no_tail_jq(self.root, 10)
+        self.assertEqual(stray, [], f'stray tail/jq after SIGKILL: {stray}')
 
     def test_feed_exits_when_lead_gone(self):
         self.register_worker('a')
@@ -218,6 +278,28 @@ class FeedScriptTests(FeedTestBase):
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
         )
         self.assertEqual(result.returncode, 0)
+
+
+class EnsureFeedEnvTests(FeedTestBase):
+    def _ensure_feed_launch(self, env):
+        subprocess.run(
+            ['bash', '-c', f'source "{SCRIPTS}/lib.sh"; ensure_feed t1 "{self.repo}"'],
+            env=env, cwd=str(self.repo), capture_output=True, text=True, timeout=30, check=True,
+        )
+        runs = [c for c in self.calls() if c and c[0] == 'run']
+        feeds = [c for c in runs if any(str(x).startswith('dotfiles.feed=') for x in c)]
+        self.assertEqual(len(feeds), 1)
+        return feeds[0][-1]
+
+    def test_ensure_feed_forwards_worktree_watchers_dir_when_set(self):
+        launch = self._ensure_feed_launch(self.env)
+        self.assertIn('WORKTREE_WATCHERS_DIR=', launch)
+        self.assertIn(str(self.state), launch)
+
+    def test_ensure_feed_omits_worktree_watchers_dir_when_unset(self):
+        env = {k: v for k, v in self.env.items() if k != 'WORKTREE_WATCHERS_DIR'}
+        launch = self._ensure_feed_launch(env)
+        self.assertNotIn('WORKTREE_WATCHERS_DIR=', launch)
 
 
 class SpawnFeedTests(FeedTestBase):
@@ -287,6 +369,22 @@ class IgnoreFeedTests(FeedTestBase):
         self.assertNotIn('feed-t1', out)
 
 
+def _assert_no_global_lead_feed_temp_procs():
+    result = subprocess.run(
+        ['ps', '-eo', 'pid,args'],
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    lines = [
+        line for line in result.stdout.splitlines()
+        if '/tmp/lead-feed-' in line and 'grep' not in line
+    ]
+    if lines:
+        raise AssertionError('leftover /tmp/lead-feed- processes:\n' + '\n'.join(lines))
+
+
 if __name__ == '__main__':
-    unittest.main()
+    try:
+        unittest.main()
+    finally:
+        _assert_no_global_lead_feed_temp_procs()
 

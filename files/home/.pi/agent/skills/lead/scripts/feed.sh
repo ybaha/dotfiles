@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Read-only live view of inbox events for one lead's workers.
 set -euo pipefail
-set -m
+
+FEED_PID=$$
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
@@ -27,27 +28,25 @@ done
 
 command -v hc jq tail >/dev/null || usage_die "missing dependency: hc, jq, or tail"
 
-JQFMT='fromjson? | select(type == "object" and .slug?) | "\((.ts | strftime("%H:%M"))) \(.slug) \(.kind) \(.msg)"'
+JQFMT='fromjson? | select(type == "object" and .slug?) | "\((.ts | localtime | strftime("%H:%M"))) \(.slug) \(.kind) \(.msg)"'
 
 declare -A FOLLOWED=()
 declare -a PIPE_PIDS=()
 LAST_LEAD_CHECK=0
 
-kill_pipeline() {
-  local pid="$1" pgid
+kill_tree() {
+  local pid="$1" child
   [[ "$pid" =~ ^[0-9]+$ ]] || return 0
-  pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"
-  if [[ -n "$pgid" && "$pgid" =~ ^[0-9]+$ ]]; then
-    kill -- -"$pgid" 2>/dev/null || true
-  else
-    kill "$pid" 2>/dev/null || true
-  fi
+  while IFS= read -r child; do
+    [[ -n "$child" ]] && kill_tree "$child"
+  done < <(pgrep -P "$pid" 2>/dev/null || true)
+  kill "$pid" 2>/dev/null || true
 }
 
 cleanup() {
   local pid
   for pid in "${PIPE_PIDS[@]:-}"; do
-    kill_pipeline "$pid"
+    kill_tree "$pid"
   done
 }
 trap cleanup EXIT INT TERM
@@ -79,14 +78,9 @@ collect_slugs() {
 start_follow() {
   local inbox="$1" tail_n="$2"
   (
-    set -m
-    trap '' HUP
-    tail -q -F -n "$tail_n" "$inbox" 2>/dev/null | jq --unbuffered -R -r "$JQFMT" &
-    wait
+    tail -q -F --pid="$FEED_PID" -n "$tail_n" "$inbox" 2>/dev/null | jq --unbuffered -R -r "$JQFMT"
   ) &
-  local spid=$!
-  PIPE_PIDS+=("$spid")
-  disown "$spid" 2>/dev/null || true
+  PIPE_PIDS+=("$!")
 }
 
 lead_still_live() {
@@ -106,7 +100,7 @@ print_recent_history() {
     cat "$inbox" >>"$tmp" 2>/dev/null || true
   done < <(collect_slugs)
   if [[ -s "$tmp" ]]; then
-    jq -r -R -s '[split("\n")[] | select(length > 0) | fromjson? | select(type == "object")] | sort_by(.ts) | .[-10:][] | (.ts | strftime("%H:%M")) + " " + .slug + " " + .kind + " " + .msg' "$tmp"
+    jq -r -R -s '[split("\n")[] | select(length > 0) | fromjson? | select(type == "object")] | sort_by(.ts) | .[-10:][] | (.ts | localtime | strftime("%H:%M")) + " " + .slug + " " + .kind + " " + .msg' "$tmp"
   fi
   rm -f "$tmp"
 }

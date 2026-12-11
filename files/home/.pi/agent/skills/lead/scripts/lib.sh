@@ -264,7 +264,7 @@ feed_terminal_live() {
 ensure_feed() {
   local lead="${1:-}" lead_cwd="${2:-}"
   [[ "$lead" =~ $LOCAL_TERMINAL_RE ]] || return 0
-  local name leadkey feed_sh hc_dir bash_bin launch out cwd space ovis_ws herdr_tab
+  local name leadkey feed_sh hc_dir bash_bin launch launch_prefix out cwd space ovis_ws herdr_tab
   local -a label_args
   name="$(feed_terminal_name "$lead")"
   if feed_terminal_live "$name"; then
@@ -274,7 +274,11 @@ ensure_feed() {
   feed_sh="$_LEAD_SCRIPT_DIR/feed.sh"
   hc_dir="$(dirname "$(command -v hc)")"
   bash_bin="$(command -v bash)"
-  printf -v launch 'PATH=%q:$PATH exec %q %q --lead %q' "$hc_dir" "$bash_bin" "$feed_sh" "$lead"
+  launch_prefix=""
+  if [[ -n "${WORKTREE_WATCHERS_DIR:-}" ]]; then
+    printf -v launch_prefix 'WORKTREE_WATCHERS_DIR=%q ' "$WORKTREE_WATCHERS_DIR"
+  fi
+  printf -v launch '%sPATH=%q:$PATH exec %q %q --lead %q' "$launch_prefix" "$hc_dir" "$bash_bin" "$feed_sh" "$lead"
   label_args=(--label "dotfiles.feed=$leadkey")
   if lead_info="$(hc get "$lead" 2>/dev/null)"; then
     space="$(jq -r '.labels["herdr.space"] // empty' <<<"$lead_info")"
