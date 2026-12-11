@@ -38,7 +38,7 @@ Stale hint: if the newest ledger item is older than the newest worker event, add
 ### 1c. Prompts
 - `prompts/where.md`: run `~/.pi/agent/skills/lead/scripts/where.sh` and relay the result in at most 12 short plain lines; do not reconstruct from memory, do not read worker terminals; if the lead KNOWS of an open question or task that is missing from the ledger, add it with `ledger.sh add` first, then relay.
 - `prompts/inbox.md`: the current content of `status.md` (`status.sh --inbox`).
-- `prompts/status.md`: becomes an alias of `where.md` (same text). Update `docs`/AGENTS references accordingly.
+- `prompts/status.md`: DELETE it (the founder will not use /status). Remove or update every reference to /status in docs, AGENTS.md, skills and tests; mention the removal in the report.
 
 ### 1d. Footer (`extensions/lead-inbox.ts`)
 Show `N need you · N running · N ready` (omit zeros; keep existing behaviour of counting worker states; add open ledger needs/only-you into "need you"). Read the ledger file read-only with the same bounded-read safety already used. Keep the existing tests green and add one.

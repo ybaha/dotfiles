@@ -1,17 +1,18 @@
-/** Lead session footer: N working · N done · N needs you */
+/** Lead session footer: N need you · N running · N ready */
 
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 const STATUS_KEY = "lead-inbox";
 const POLL_MS = 3000;
-const MAX_INBOX_BYTES = 1024 * 1024;
+export const MAX_INBOX_BYTES = 1024 * 1024;
 const TAIL_BYTES = 256 * 1024;
 const DONE_KINDS = new Set(["done", "idle"]);
 const NEEDS_KINDS = new Set(["blocked", "error", "exited", "stall"]);
 
-type WorkerReg = { slug: string; lead?: { terminal?: string; cwd?: string } };
-type InboxEvent = { kind?: string };
+export type WorkerReg = { slug: string; lead?: { terminal?: string; cwd?: string } };
+export type InboxEvent = { kind?: string };
+export type LedgerDoc = { items?: Array<{ kind?: string; status?: string }> };
 
 const STATE =
 	process.env.WORKTREE_WATCHERS_DIR ?? join(process.env.HOME ?? "~", ".pi/agent/state/worktree-watchers");
@@ -36,6 +37,88 @@ function readJson<T>(path: string): T | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+function readJsonBounded(path: string, maxBytes: number): LedgerDoc | undefined {
+	try {
+		if (!existsSync(path)) return undefined;
+		const size = statSync(path).size;
+		if (size > maxBytes) return undefined;
+		return JSON.parse(readFileSync(path, "utf-8")) as LedgerDoc;
+	} catch {
+		return undefined;
+	}
+}
+
+export function countOpenLedger(doc: LedgerDoc | undefined): number {
+	if (!doc?.items) return 0;
+	return doc.items.filter((it) => it.status === "open" && (it.kind === "need" || it.kind === "only-you")).length;
+}
+
+export function sanitizeLedgerProject(name: string): string {
+	const s = name.replace(/[^A-Za-z0-9_.-]/g, "_");
+	return s && s !== "." && s !== ".." ? s : "_";
+}
+
+/** Basename of the main git repo root for cwd (linked worktrees resolve to common dir). */
+export function resolveMainRepoProject(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
+	const override = env.LEDGER_PROJECT?.trim();
+	if (override) return sanitizeLedgerProject(override);
+	let dir = resolve(cwd);
+	for (;;) {
+		const dotGit = join(dir, ".git");
+		if (existsSync(dotGit)) {
+			let common = dotGit;
+			try {
+				if (statSync(dotGit).isFile()) {
+					const line = readFileSync(dotGit, "utf-8").split("\n").find((l) => l.startsWith("gitdir:"));
+					const gitdir = line?.slice(7).trim();
+					if (gitdir) {
+						const commondirFile = join(gitdir, "commondir");
+						if (existsSync(commondirFile)) {
+							const rel = readFileSync(commondirFile, "utf-8").trim();
+							common = resolve(gitdir, rel);
+						} else {
+							common = gitdir;
+						}
+					}
+				}
+			} catch {
+				return sanitizeLedgerProject(basename(dir));
+			}
+			return sanitizeLedgerProject(basename(dirname(common)));
+		}
+		const parent = dirname(dir);
+		if (parent === dir) return sanitizeLedgerProject(basename(cwd));
+		dir = parent;
+	}
+}
+
+export function formatFooterCounts(counts: { needYou: number; running: number; ready: number }): string | undefined {
+	const parts: string[] = [];
+	if (counts.needYou) parts.push(`${counts.needYou} need you`);
+	if (counts.running) parts.push(`${counts.running} running`);
+	if (counts.ready) parts.push(`${counts.ready} ready`);
+	return parts.length ? parts.join(" · ") : undefined;
+}
+
+export function summarizeCounts(input: {
+	slugs: string[];
+	workerState: (slug: string) => string | undefined;
+	inboxFlags: (slug: string, seen: Record<string, number>) => { done: boolean; needs: boolean };
+	seen: Record<string, number>;
+	ledgerNeedYou: number;
+}): string | undefined {
+	let running = 0;
+	let ready = 0;
+	let needs = 0;
+	for (const slug of input.slugs) {
+		if (input.workerState(slug) === "working") running++;
+		const flags = input.inboxFlags(slug, input.seen);
+		if (flags.done) ready++;
+		if (flags.needs) needs++;
+	}
+	return formatFooterCounts({ needYou: needs + input.ledgerNeedYou, running, ready });
 }
 
 function loadOwnedSlugs(): string[] {
@@ -110,23 +193,24 @@ function inboxFlags(slug: string, seen: Record<string, number>): { done: boolean
 	return { done, needs };
 }
 
+function loadLedgerNeedYou(cwd: string): number {
+	const ledgerDir = process.env.LEDGER_DIR ?? join(process.env.HOME ?? "~", ".pi/agent/state/ledger");
+	const project = resolveMainRepoProject(cwd, process.env);
+	const path = join(ledgerDir, `${sanitizeLedgerProject(project)}.json`);
+	return countOpenLedger(readJsonBounded(path, MAX_INBOX_BYTES));
+}
+
 function summarize(): string | undefined {
 	const slugs = loadOwnedSlugs();
 	const seen = loadSeen();
-	let working = 0;
-	let done = 0;
-	let needs = 0;
-	for (const slug of slugs) {
-		if (workerState(slug) === "working") working++;
-		const flags = inboxFlags(slug, seen);
-		if (flags.done) done++;
-		if (flags.needs) needs++;
-	}
-	const parts: string[] = [];
-	if (working) parts.push(`${working} working`);
-	if (done) parts.push(`${done} done`);
-	if (needs) parts.push(`${needs} needs you`);
-	return parts.length ? parts.join(" · ") : undefined;
+	const ledgerNeedYou = leadCwd ? loadLedgerNeedYou(leadCwd) : 0;
+	return summarizeCounts({
+		slugs,
+		workerState,
+		inboxFlags,
+		seen,
+		ledgerNeedYou,
+	});
 }
 
 function refresh(): void {

@@ -34,18 +34,6 @@ FILES=("$DIR"/*.json)
 LEAD_TERMINAL="${HC_TERMINAL_ID:-}"
 LEAD_CWD="$PWD"
 
-matches_lead() {
-  local f="$1"
-  if [[ "$SHOW_ALL" == true ]]; then
-    return 0
-  fi
-  if [[ -n "$LEAD_TERMINAL" ]]; then
-    jq -e --arg p "$LEAD_TERMINAL" --arg c "$LEAD_CWD" '.lead.terminal == $p or .lead.cwd == $c' "$f" >/dev/null 2>&1
-  else
-    jq -e --arg c "$LEAD_CWD" '.lead.cwd == $c' "$f" >/dev/null 2>&1
-  fi
-}
-
 # Print unseen inbox events of this lead's workers (oldest first); advance the cursor unless --peek.
 show_inbox() {
   local seen_dir seen_file seen_json f slug inbox seen total printed=0 updates="{}" lines

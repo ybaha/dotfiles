@@ -5,7 +5,7 @@ description: Run one lead session that spawns and reviews labeled hc worktree wo
 
 # Lead (worktree workers)
 
-One Pi session plans work, spawns isolated worktree workers, reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts: `~/.pi/agent/skills/lead/scripts/{spawn.sh,prompt.sh,status.sh,stop.sh,watch.sh,close.sh,report-done.sh,watch-gc.sh}` (`watch.py` is the watcher; `tests/` holds its unittests). Inbox: `status.sh --inbox [--peek]`, `/status`.
+One Pi session plans work, spawns isolated worktree workers, reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts: `~/.pi/agent/skills/lead/scripts/{spawn.sh,prompt.sh,status.sh,where.sh,ledger.sh,stop.sh,watch.sh,close.sh,report-done.sh,watch-gc.sh}` (`watch.py` is the watcher; `tests/` holds its unittests). `/where` = full open picture; `/inbox` = unread worker events only (`status.sh --inbox [--peek]`).
 
 ## 1. Role
 
@@ -22,6 +22,21 @@ You manage; you do not write product code in the base repo worktree. One writer 
 - Keep a `STATUS.md` (from `templates/STATUS.md`) updated at every merge.
 - Compact around 150k tokens.
 - Start a fresh lead for a new phase and read `STATUS.md` first.
+
+## Ledger and /where
+
+- No decision question goes to the founder without `ledger.sh add need "..." --rec "..." --unblocks "..."` first. In chat show only NEW items, numbered with their ledger ids, each with the recommended answer in brackets, then the line: `Reply like: ok 1 3, park 2, defaults for the rest`. On the founder's reply run `ledger.sh reply "<their words>"`.
+- Ask ONLY for: spending money or quota beyond the plan, public statements/publishing, production changes or deploys, irreversible or destructive actions, credentials/access, personal-data decisions, tasks only the founder can do (`only-you`). Everything else: the lead decides, records `ledger.sh add decided "..."` with a one-line undo note, and moves on.
+- At the start of each lead reply after a long gap, or when asked "where are we", use `where.sh` output (`/where`), not memory.
+- Mark `running` items when an advisor/worker is started and `done` when finished; park with a revive condition (`ledger.sh park ID --revive "..."`) instead of dropping.
+
+```bash
+ledger.sh [--project P] ls|add|answer|park|undo|done|reopen|reply|render
+where.sh [--project P]   # /where — all open work
+status.sh --inbox        # /inbox — unread worker events only
+```
+
+Footer (lead TUI): `N need you · N running · N ready` (zeros omitted; ledger open `need`/`only-you` count toward need you).
 
 ## 3. Spawn
 
@@ -53,7 +68,7 @@ Otherwise: do not poll or sleep-loop. Workers no longer type into your chat for 
 - **Digest** — one line `[lead-inbox] 3 reports ready (a, b, c); 1 stalled (d). Run: status.sh --inbox`, sent only when your terminal is idle/done (never `working`) and either all your workers have settled for ≥30s (`LEAD_DIGEST_DEBOUNCE_SEC`) or ≥ `LEAD_DIGEST_MIN_GAP_SEC` (900) have passed since the later of the last digest and the oldest unreported event. A flock makes exactly one watcher send. Events you already read with `--inbox` are not repeated.
 - **Stall watchdog** — status `working` (or idle/done with a dirty tree and no marker) and no commit/dirty-file change/status change for `LEAD_STALL_MIN` (45) min → `stall` event; if the turn ended (idle/done) ONE nudge is sent per episode (`nudged` event). Never nudges working/blocked terminals.
 
-Read events with `~/.pi/agent/skills/lead/scripts/status.sh --inbox` (marks them seen; `--peek` does not) or the `/status` prompt; the footer (`extensions/lead-inbox.ts`) shows `N working · N done · N needs you` for your session. Digest delivery is `hc send`: an extension `sendMessage` custom message cannot be raised from the watcher process, and an extension poll that injected one would cost a turn too; the footer is the quiet channel. Then `hc read --lines 80 <terminal>` for the report.
+Read events with `~/.pi/agent/skills/lead/scripts/status.sh --inbox` (marks them seen; `--peek` does not) or `/inbox`; catch up on everything open with `/where` (runs `where.sh`). The footer (`extensions/lead-inbox.ts`) shows `N need you · N running · N ready` for your session. Digest delivery is `hc send`: an extension `sendMessage` custom message cannot be raised from the watcher process, and an extension poll that injected one would cost a turn too; the footer is the quiet channel. Then `hc read --lines 80 <terminal>` for the report.
 
 A done while the footer still shows `N running agents` is held until they finish. `watch-gc.sh [--kill]` lists stale watchers (and inbox files without a worker) by PID file; `status.sh` shows watcher liveness. Watchers exit when the worker is gone, after `close.sh` (stops by PID, removes that worker's inbox and status), or TTL `LEAD_WATCH_TTL_SEC` (default 12h).
 

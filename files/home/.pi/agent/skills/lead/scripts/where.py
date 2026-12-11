@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""Lead catch-up view: workers + ledger. Keep in_scope / lead match in sync with lib.sh LEAD_MATCH_JQ."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+try:
+    from typing import Any
+except ImportError:
+    pass  # py3.8
+
+GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+SCRIPT_DIR = Path(__file__).resolve().parent
+LEDGER_SH = SCRIPT_DIR / "ledger.sh"
+SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+REG_FILE_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*\.json$")
+FS = "\x1f"
+USAGE = "Usage: where.sh [--project P] [--max-lines N]"
+
+
+def die(msg: str) -> None:
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def trim(s: str, n: int) -> str:
+    if len(s) <= n:
+        return s
+    return s[: n - 1] + "…"
+
+
+def trim90(s: str) -> str:
+    return trim(s, 90)
+
+
+def trim50(s: str) -> str:
+    return trim(s, 50)
+
+
+def trim100(s: str) -> str:
+    return trim(s, 100)
+
+
+def join_by(sep: str, parts: list[str]) -> str:
+    return sep.join(parts)
+
+
+def slug_list_line(prefix: str, slugs: list[str]) -> str:
+    if not slugs:
+        return ""
+    if len(slugs) <= 5:
+        return f"{prefix} {join_by(', ', slugs)}"
+    return f"{prefix} {join_by(', ', slugs[:5])}, +{len(slugs) - 5}"
+
+
+def state_dir() -> Path:
+    raw = os.environ.get("WORKTREE_WATCHERS_DIR")
+    return Path(raw) if raw else Path.home() / ".pi/agent/state/worktree-watchers"
+
+
+def git_repo_basename(cwd: Path | None = None) -> str:
+    cwd = cwd or Path.cwd()
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=cwd,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=GIT_ENV,
+        ).strip()
+        if common.endswith("/.git") or Path(common).is_dir():
+            main_root = Path(common).parent
+        else:
+            main_root = Path(
+                subprocess.check_output(
+                    ["git", "rev-parse", "--show-toplevel"],
+                    cwd=cwd,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=GIT_ENV,
+                ).strip()
+            )
+        return main_root.name
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        return cwd.name
+
+
+def valid_slug(slug: str) -> bool:
+    return bool(slug and SLUG_RE.match(slug) and len(slug) <= 16)
+
+
+def resolve_fields(data: dict) -> tuple[str, str, str]:
+    """Return (worktreePath, repoRoot, base)."""
+    wt = data.get("worktreePath") or ""
+    if not wt:
+        log_file = data.get("logFile") or ""
+        if log_file:
+            wt = str(Path(log_file).parent)
+    repo = data.get("repoRoot") or ""
+    if not repo and wt:
+        try:
+            common = subprocess.check_output(
+                ["git", "-C", wt, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=GIT_ENV,
+            ).strip()
+            if common:
+                repo = str(Path(common).parent)
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+            pass
+    base = data.get("base") or ""
+    if not base and repo:
+        try:
+            base = subprocess.check_output(
+                ["git", "-C", repo, "symbolic-ref", "--short", "HEAD"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=GIT_ENV,
+            ).strip()
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+            pass
+    base = base or "master"
+    return wt, repo, base
+
+
+def in_scope(data: dict, project_filter: str, lead_terminal: str, lead_cwd: str) -> bool:
+    # Mirrors lib.sh matches_lead / REG_SCOPE_JQ in where.sh
+    if project_filter:
+        _wt, repo, _base = resolve_fields(data)
+        basename = Path(repo).name if repo else ""
+        return basename == project_filter
+    if lead_terminal:
+        lead = data.get("lead") or {}
+        return lead.get("terminal") == lead_terminal or lead.get("cwd") == lead_cwd
+    lead = data.get("lead") or {}
+    return lead.get("cwd") == lead_cwd
+
+
+def inbox_file(slug: str, root: Path) -> Path:
+    return root / "inbox" / f"{slug}.jsonl"
+
+
+def done_marker_file(slug: str, root: Path) -> Path:
+    return root / "done" / f"{slug}.json"
+
+
+def newest_inbox_ts(path: Path) -> int:
+    if not path.is_file() or path.is_symlink():
+        return 0
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size > 65536:
+                f.seek(size - 65536)
+            chunk = f.read()
+    except OSError:
+        return 0
+    newest = 0
+    for line in chunk.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            ts = obj.get("ts")
+            if isinstance(ts, int) and ts > newest:
+                newest = ts
+        except json.JSONDecodeError:
+            continue
+    return newest
+
+
+def fetch_hc() -> dict:
+    try:
+        out = subprocess.run(
+            ["timeout", "5", "hc", "ls"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return json.loads(out.stdout)
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError, OSError):
+        pass
+    return {"terminals": []}
+
+
+def fetch_ledger(project_filter: str) -> list:
+    args = [str(LEDGER_SH)]
+    if project_filter:
+        args.extend(["--project", project_filter])
+    args.extend(["ls", "--open", "--json"])
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        if out.returncode == 0 and out.stdout.strip():
+            return json.loads(out.stdout)
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError, OSError):
+        pass
+    return []
+
+
+def build_hc_maps(hc_json: dict) -> tuple[dict, dict]:
+    by_addr: dict[str, tuple[str, str]] = {}
+    by_name: dict[str, tuple[str, str, str]] = {}
+    for t in hc_json.get("terminals") or []:
+        if t.get("state") != "live":
+            continue
+        addr = t.get("address") or ""
+        if not addr:
+            continue
+        name = t.get("name") or ""
+        status = t.get("status") or "unknown"
+        state = t.get("state") or "live"
+        by_addr[addr] = (status, state)
+        by_name[name] = (status, state, addr)
+    return by_addr, by_name
+
+
+def hc_worker_status(
+    slug: str, term_addr: str, by_addr: dict, by_name: dict
+) -> tuple[str, str, bool]:
+    if term_addr and term_addr in by_addr:
+        status, state = by_addr[term_addr]
+        return status, state, True
+    if slug in by_name:
+        status, state, _addr = by_name[slug]
+        return status, state, True
+    return "", "", False
+
+
+class RepoBranchCache:
+    def __init__(self) -> None:
+        self._loaded: set[str] = set()
+        self.has_branch: set[str] = set()
+        self.merged_branch: set[str] = set()
+
+    def key(self, repo: str, base: str) -> str:
+        return f"{repo}{FS}{base}"
+
+    def branch_key(self, repo: str, base: str, br: str) -> str:
+        return f"{self.key(repo, base)}{FS}{br}"
+
+    def load(self, repo: str, base: str) -> None:
+        k = self.key(repo, base)
+        if k in self._loaded:
+            return
+        self._loaded.add(k)
+        if not repo or not Path(repo).is_dir():
+            return
+        try:
+            out = subprocess.check_output(
+                ["git", "-C", repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/worktree/"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=GIT_ENV,
+            )
+            for br in out.splitlines():
+                br = br.strip()
+                if br:
+                    self.has_branch.add(self.branch_key(repo, base, br))
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+            pass
+        try:
+            out = subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    repo,
+                    "for-each-ref",
+                    f"--merged={base}",
+                    "--format=%(refname:short)",
+                    "refs/heads/worktree/",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=GIT_ENV,
+            )
+            for br in out.splitlines():
+                br = br.strip()
+                if br:
+                    self.merged_branch.add(self.branch_key(repo, base, br))
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+            pass
+
+    def has_worktree_branch(self, repo: str, base: str, slug: str) -> bool:
+        self.load(repo, base)
+        return self.branch_key(repo, base, f"worktree/{slug}") in self.has_branch
+
+    def branch_merged(self, repo: str, base: str, slug: str) -> bool:
+        self.load(repo, base)
+        return self.branch_key(repo, base, f"worktree/{slug}") in self.merged_branch
+
+
+def git_ahead_count(wt: str, repo: str, base: str, slug: str, cache: RepoBranchCache) -> int:
+    br = f"worktree/{slug}"
+    try:
+        if repo and Path(repo).is_dir() and cache.has_worktree_branch(repo, base, slug):
+            out = subprocess.check_output(
+                ["git", "-C", repo, "rev-list", "--count", f"{base}..{br}"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=GIT_ENV,
+            ).strip()
+            return int(out) if out.isdigit() else 0
+        if wt and Path(wt).is_dir():
+            subprocess.check_output(
+                ["git", "-C", wt, "rev-parse", "--verify", base],
+                stderr=subprocess.DEVNULL,
+                env=GIT_ENV,
+            )
+            out = subprocess.check_output(
+                ["git", "-C", wt, "rev-list", "--count", f"{base}..HEAD"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=GIT_ENV,
+            ).strip()
+            return int(out) if out.isdigit() else 0
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError, ValueError):
+        pass
+    return 0
+
+
+def worktree_dirty(wt: str) -> bool:
+    if not wt or not Path(wt).is_dir():
+        return False
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", wt, "status", "--porcelain"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=GIT_ENV,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        return False
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:].strip()
+        if path.startswith(".herdr-"):
+            continue
+        return True
+    return False
+
+
+def format_need_line(item_id: int, text: str, rec: str = "") -> str:
+    text = trim90(text)
+    if rec:
+        return f"#{item_id} {text} (rec: {trim50(rec)})"
+    return f"#{item_id} {text}"
+
+
+def format_ready_line(parts: list[str]) -> list[str]:
+    if not parts:
+        return []
+    if len(parts) <= 6:
+        return [f"READY TO SHIP: {join_by(', ', parts)}"]
+    return [f"READY TO SHIP: {join_by(', ', parts[:6])}, +{len(parts) - 6} more"]
+
+
+def run_cmd_lines(cmd: list[str], timeout_s: int) -> list[str]:
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 2)
+        if out.returncode == 0:
+            return out.stdout.splitlines()
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+    return []
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--project", dest="project_filter", default="")
+    parser.add_argument("--max-lines", dest="max_lines", type=int, default=15)
+    parser.add_argument("-h", "--help", action="store_true")
+    args, rest = parser.parse_known_args()
+    if args.help or rest:
+        die(USAGE)
+    if args.max_lines <= 0:
+        die(USAGE)
+
+    project_filter = args.project_filter or ""
+    max_lines = args.max_lines
+    lead_terminal = os.environ.get("HC_TERMINAL_ID", "") or ""
+    lead_cwd = os.getcwd()
+    proj = project_filter if project_filter else git_repo_basename()
+
+    hc_json = fetch_hc()
+    ledger_json = fetch_ledger(project_filter)
+    by_addr, by_name = build_hc_maps(hc_json)
+
+    ledger_newest = 0
+    for row in ledger_json:
+        for k in ("updated_at", "asked_at"):
+            v = row.get(k)
+            if isinstance(v, int) and v > ledger_newest:
+                ledger_newest = v
+
+    needs_lines: list[str] = []
+    ready_parts: list[str] = []
+    running_worker_slugs: list[str] = []
+    running_idle_slugs: list[str] = []
+    running_ledger: list[str] = []
+    parked_lines: list[str] = []
+    decided_items: list[tuple[int, str]] = []
+    inbox_newest = 0
+    error_slugs: list[str] = []
+    blocked_slugs: list[str] = []
+    exited_slugs: list[str] = []
+
+    for row in ledger_json:
+        kind = row.get("kind") or ""
+        item_id = row.get("id")
+        text = row.get("text") or ""
+        rec = row.get("rec") or ""
+        revive = row.get("revive") or ""
+        item_status = row.get("status") or ""
+        if kind == "need":
+            needs_lines.append(format_need_line(item_id, text, rec))
+        elif kind == "only-you":
+            needs_lines.append(format_need_line(item_id, text))
+        elif kind == "running":
+            running_ledger.append(f"#{item_id} {trim90(text)}")
+        elif kind == "parked":
+            if revive:
+                parked_lines.append(f"#{item_id} {trim90(text)} (revive: {trim50(revive)})")
+            else:
+                parked_lines.append(f"#{item_id} {trim90(text)}")
+        elif kind == "decided" and item_status == "open":
+            decided_items.append((item_id, trim90(text)))
+
+    root = state_dir()
+    cache = RepoBranchCache()
+    worker_rows: list[dict] = []
+    git_jobs: list[dict] = []
+
+    if root.is_dir():
+        for path in sorted(root.glob("*.json")):
+            if path.name.startswith(".") or not REG_FILE_RE.match(path.name):
+                continue
+            try:
+                data = json.loads(path.read_text())
+            except (json.JSONDecodeError, OSError):
+                continue
+            slug = data.get("slug") or ""
+            if not valid_slug(slug):
+                continue
+            if not in_scope(data, project_filter, lead_terminal, lead_cwd):
+                continue
+
+            wt, repo, base = resolve_fields(data)
+            term_addr = data.get("terminal") or ""
+            hc_status, hc_state, live = hc_worker_status(slug, term_addr, by_addr, by_name)
+
+            has_branch = cache.has_worktree_branch(repo, base, slug) if repo else False
+            merged = cache.branch_merged(repo, base, slug) if repo else False
+
+            if not live and not has_branch:
+                continue
+            if not live and merged:
+                continue
+
+            ibox = inbox_file(slug, root)
+            ts = newest_inbox_ts(ibox)
+            if ts > inbox_newest:
+                inbox_newest = ts
+
+            done_path = done_marker_file(slug, root)
+            has_done = done_path.is_file() and not done_path.is_symlink()
+
+            need_ahead = need_dirty = False
+            if has_branch and not merged:
+                if has_done:
+                    need_ahead = need_dirty = True
+                if not live or hc_state == "finished":
+                    if not has_done:
+                        need_ahead = True
+                if hc_status in ("idle", "done") and not has_done:
+                    need_ahead = True
+
+            row = {
+                "slug": slug,
+                "hc_status": hc_status,
+                "hc_state": hc_state,
+                "live": live,
+                "has_branch": has_branch,
+                "merged": merged,
+                "has_done": has_done,
+                "wt": wt,
+                "repo": repo,
+                "base": base,
+                "ahead": 0,
+                "dirty": 0,
+            }
+            worker_rows.append(row)
+            if need_ahead or need_dirty:
+                git_jobs.append({"row": row, "need_ahead": need_ahead, "need_dirty": need_dirty})
+
+    ahead_dirty: dict[str, tuple[int, int]] = {}
+
+    def _git_task(job: dict) -> tuple[str, int, int]:
+        row = job["row"]
+        slug = row["slug"]
+        a = git_ahead_count(row["wt"], row["repo"], row["base"], slug, cache) if job["need_ahead"] else 0
+        d = 1 if job["need_dirty"] and worktree_dirty(row["wt"]) else 0
+        return slug, a, d
+
+    if git_jobs:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(_git_task, j) for j in git_jobs]
+            for fut in as_completed(futs):
+                slug, a, d = fut.result()
+                ahead_dirty[slug] = (a, d)
+
+    for row in worker_rows:
+        slug = row["slug"]
+        if slug in ahead_dirty:
+            row["ahead"], row["dirty"] = ahead_dirty[slug]
+        hc_status = row["hc_status"]
+        hc_state = row["hc_state"]
+        live = row["live"]
+        has_branch = row["has_branch"]
+        merged = row["merged"]
+        has_done = row["has_done"]
+        ahead = row["ahead"]
+        dirty = row["dirty"]
+
+        if hc_status == "error":
+            error_slugs.append(slug)
+        if hc_status == "blocked":
+            blocked_slugs.append(slug)
+
+        terminal_dead = (not live) or hc_state == "finished"
+        if terminal_dead and not has_done and not merged and has_branch and ahead > 0:
+            exited_slugs.append(slug)
+
+        if has_done and not merged and has_branch and ahead > 0:
+            part = f"{slug} ({ahead} ahead"
+            if dirty:
+                part += ", dirty"
+            part += ")"
+            ready_parts.append(part)
+
+        if hc_status == "working":
+            running_worker_slugs.append(slug)
+        elif hc_status in ("idle", "done"):
+            if not has_done and not merged and ahead > 0:
+                running_idle_slugs.append(f"{slug} (idle, no report)")
+
+    if error_slugs:
+        line = slug_list_line("worker error:", error_slugs)
+        if line:
+            needs_lines.append(line)
+    if blocked_slugs:
+        line = slug_list_line("worker blocked:", blocked_slugs)
+        if line:
+            needs_lines.append(line)
+    if exited_slugs:
+        line = slug_list_line("exited without a report:", exited_slugs)
+        if line:
+            needs_lines.append(line)
+
+    preview_lines: list[str] = []
+    prev_out = run_cmd_lines(["timeout", "2", "previewctl", "list"], 2)
+    for line in prev_out:
+        if not line:
+            continue
+        if proj.lower() not in line.lower():
+            continue
+        preview_lines.append(f"preview: {trim100(line)}")
+        if len(preview_lines) >= 2:
+            break
+
+    reminder_lines: list[str] = []
+    rem_out = run_cmd_lines(["timeout", "2", "remind", "ls"], 2)
+    for line in rem_out:
+        if not line:
+            continue
+        if proj.lower() not in line.lower():
+            continue
+        reminder_lines.append(f"reminder: {trim100(line)}")
+
+    needs_block: list[str] = []
+    if needs_lines:
+        needs_block.append(f"NEEDS YOU: {needs_lines[0]}")
+        needs_block.extend(f"  {ln}" for ln in needs_lines[1:])
+
+    ready_block = format_ready_line(ready_parts)
+
+    running_block: list[str] = []
+    if running_worker_slugs:
+        running_block.append(f"RUNNING: {join_by(', ', running_worker_slugs)}")
+    running_block.extend(f"  {s}" for s in running_idle_slugs)
+    running_block.extend(f"  {r}" for r in running_ledger)
+    running_block.extend(f"  {r}" for r in reminder_lines)
+
+    parked_block: list[str] = []
+    if parked_lines:
+        parked_block.append(f"PARKED: {parked_lines[0]}")
+        parked_block.extend(f"  {ln}" for ln in parked_lines[1:])
+
+    decided_block: list[str] = []
+    if decided_items:
+        n = len(decided_items)
+        decided_block.append(
+            f"DECIDED FOR YOU: {n} (last 3, undo with ledger.sh undo ID)"
+        )
+        for item_id, text in sorted(decided_items, key=lambda x: x[0])[-3:]:
+            decided_block.append(f"  #{item_id} {text}")
+
+    if not (needs_block or ready_block or preview_lines or running_block or parked_block or decided_block):
+        print("nothing open")
+        return
+
+    stale_line = ""
+    if ledger_newest > 0 and inbox_newest > ledger_newest:
+        stale_line = "ledger may be behind the workers, reconcile"
+
+    stale_kept = ""
+    if stale_line and max_lines >= 5:
+        stale_kept = stale_line
+
+    sec_needs = list(needs_block)
+    sec_ready = list(ready_block)
+    sec_prev = list(preview_lines)
+    sec_run = list(running_block)
+    sec_park = list(parked_block)
+    sec_dec = list(decided_block)
+
+    sections = [sec_needs, sec_ready, sec_prev, sec_run, sec_park, sec_dec]
+    drop_order = [sec_dec, sec_park, sec_run, sec_prev, sec_ready, sec_needs]
+
+    stale_reserve = 1 if stale_kept else 0
+    total = sum(len(s) for s in sections)
+    dropped = 0
+    if total + stale_reserve > max_lines:
+        budget = max(0, max_lines - stale_reserve - 1)
+        while total > budget:
+            for sec in drop_order:
+                if sec:
+                    sec.pop()
+                    dropped += 1
+                    total -= 1
+                    break
+            else:
+                break
+
+    body: list[str] = []
+    for sec in sections:
+        body.extend(sec)
+
+    if dropped > 0:
+        if stale_kept:
+            body.append(stale_kept)
+        body.append(f"+{dropped} more, run ledger.sh render")
+    elif stale_kept and len(body) < max_lines:
+        body.append(stale_kept)
+
+    for line in body:
+        print(line)
+
+
+if __name__ == "__main__":
+    main()

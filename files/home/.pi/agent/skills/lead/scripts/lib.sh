@@ -1,6 +1,10 @@
 # Shared helpers for lead worktree scripts.
 # shellcheck shell=bash
 
+: "${SHOW_ALL:=false}"
+: "${LEAD_TERMINAL:=}"
+: "${LEAD_CWD:=}"
+
 _LEAD_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LEAD_WATCH_PY="$_LEAD_SCRIPT_DIR/watch.py"
 
@@ -34,6 +38,20 @@ resolve_state_fields() {
 
 state_file_for() { printf '%s/%s.json' "$(state_dir)" "$1"; }
 usage_die() { echo "$1" >&2; exit 2; }
+
+LEAD_MATCH_JQ='.lead.terminal == $p or .lead.cwd == $c'
+
+matches_lead() {
+  local f="$1"
+  if [[ "$SHOW_ALL" == true ]]; then
+    return 0
+  fi
+  if [[ -n "$LEAD_TERMINAL" ]]; then
+    jq -e --arg p "$LEAD_TERMINAL" --arg c "$LEAD_CWD" "$LEAD_MATCH_JQ" "$f" >/dev/null 2>&1
+  else
+    jq -e --arg c "$LEAD_CWD" '.lead.cwd == $c' "$f" >/dev/null 2>&1
+  fi
+}
 
 validate_slug() {
   local slug="$1"
