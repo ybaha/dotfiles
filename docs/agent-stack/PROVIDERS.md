@@ -2,8 +2,9 @@
 
 - `claude-bridge` uses the local Claude CLI/subscription, never direct Anthropic model API. The quota fetcher calls only Claude Code's read-only OAuth usage endpoint; it never sends a model prompt or prints/stores the token.
 - `minimax`: M3.1 Flash (`minimax/MiniMax-M3.1-Flash`) mechanical only.
+- `opencode-go`: OpenCode Go plan (built-in Pi provider, key via `/login opencode-go`). Use `opencode-go/deepseek-v4.1-flash` for long, cache-heavy agent runs. Model label is `OpenCode Go / deepseek-v4.1-flash` ("1017" is part of its display name). `quota-fetch.py opencode` reads `https://opencode.ai/zen/go/v1/usage` with the same key (read-only; needs a non-default User-Agent or the CDN returns 403) and the footer shows `OpenCode Go 5h/7d/30d` percent left. The API reports percent *used*; the fetcher inverts it.
 - `cursor-ide/composer-2.5` uses a **separate local** IDE-auth proxy (`cursor2api-ide`, `127.0.0.1:8787`); never the Cursor `agent` CLI. The proxy's slow-pool behavior is not guaranteed. On Linux or a host without the proxy, do not assume it works. Keep proxy credentials local. Cursor quota is not measured by the footer.
-- `quota-cache.ts` calls `quota-fetch.py` in the global Pi extensions directory and stores best-effort readings (Claude, MiniMax, Cursor; Codex only while `codex-quota.enabled` exists) under `~/.cache/pi-orchestra/quota/`; `quota-status.sh` reads that cache without fetching. Stale/empty cache is not a provider availability check.
+- `quota-cache.ts` calls `quota-fetch.py` in the global Pi extensions directory and stores best-effort readings (Claude, MiniMax, OpenCode Go, Cursor; Codex only while `codex-quota.enabled` exists) under `~/.cache/pi-orchestra/quota/`; `quota-status.sh` reads that cache without fetching. Stale/empty cache is not a provider availability check.
 - `~/.pi/agent/models.json` contains a local Cursor proxy entry and context overrides (Opus 5.5: 1M). Overrides describe advertised maximums, not a guarantee; check `pi --list-models` and provider metadata before changing them.
 
 ## Restoring Codex

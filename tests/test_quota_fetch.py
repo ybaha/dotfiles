@@ -118,5 +118,34 @@ class CodexDisabledTests(unittest.TestCase):
         self.assertEqual(json.loads(stdout.getvalue()), {"ok": True})
 
 
+class OpenCodeTests(unittest.TestCase):
+    PAYLOAD = {"usage": {
+        "rolling": {"status": "ok", "percent": 9, "resetsAt": "2026-12-11T23:13:03.919Z"},
+        "weekly": {"status": "ok", "percent": 34.4, "resetsAt": "2026-12-14T00:00:00.000Z"},
+        "monthly": {"status": "rate-limited", "percent": 100, "resetsAt": "2027-01-11T18:01:47.000Z"},
+    }}
+
+    def run_fetch(self, payload):
+        response = io.BytesIO(json.dumps(payload).encode())
+        response.__enter__ = lambda self_: self_
+        response.__exit__ = lambda *args: False
+        with patch.object(Path, "read_text", return_value=json.dumps({"opencode-go": {"key": "k"}})), \
+             patch.object(quota.urllib.request, "urlopen", return_value=response) as urlopen:
+            return quota.fetch_opencode(), urlopen
+
+    def test_percent_used_becomes_percent_left_with_reset_times(self):
+        snap, urlopen = self.run_fetch(self.PAYLOAD)
+        self.assertEqual((snap["rollingLeft"], snap["weeklyLeft"], snap["monthlyLeft"]), (91, 66, 0))
+        self.assertEqual(snap["monthlyStatus"], "rate-limited")
+        self.assertEqual(snap["rollingResetsAt"], 1797030783919)
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "https://opencode.ai/zen/go/v1/usage")
+        self.assertNotEqual(request.get_header("User-agent"), "Python-urllib/3")
+
+    def test_malformed_payload_fails(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.run_fetch({"usage": {"rolling": {}}})
+
+
 if __name__ == "__main__":
     unittest.main()

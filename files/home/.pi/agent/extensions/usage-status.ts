@@ -2,7 +2,7 @@
  * Compact pi footer.
  *
  * Line 1: active provider/model, reasoning level, current context use.
- * Line 2: 5h/7d quota for Claude (and Codex, when enabled), MiniMax quota, Cursor IDE proxy state.
+ * Line 2: 5h/7d quota for Claude (and Codex, when enabled), MiniMax quota, OpenCode Go 5h/7d/30d quota, Cursor IDE proxy state.
  *
  * Codex is HIDDEN (subscription expired). To restore it everywhere (footer,
  * quota fetch, quota-status.sh): `touch ~/.pi/agent/extensions/codex-quota.enabled`
@@ -26,12 +26,14 @@ const codexEnabled = (): boolean => existsSync(CODEX_FLAG);
 type Codex = { primaryLeft: number; weeklyLeft: number; live: boolean; fetchedAt: number };
 type Claude = { primaryLeft: number; weeklyLeft: number; live: boolean; fetchedAt: number };
 type MiniMax = { currentLeft: number; weeklyLeft: number; live: boolean; fetchedAt: number };
+type OpenCode = { rollingLeft: number; weeklyLeft: number; monthlyLeft: number; rollingStatus?: string; weeklyStatus?: string; monthlyStatus?: string; live: boolean; fetchedAt: number };
 type Cursor = { state: "running" | "stopped" | "unknown"; live: boolean; fetchedAt: number };
 
 type Quota = {
 	codex?: Codex;
 	claude?: Claude;
 	minimax?: MiniMax;
+	opencode?: OpenCode;
 	cursor?: Cursor;
 };
 
@@ -58,6 +60,7 @@ function shortModel(provider?: string, id?: string): string {
 	if (provider === "openai-codex") return `Codex / ${name.replace(/^gpt-[\d.]+-/, "")}`;
 	if (provider === "claude-bridge") return `Claude / ${name.replace(/^claude-/, "")}`;
 	if (provider === "minimax") return `MiniMax / ${name.replace(/^MiniMax-/, "")}`;
+	if (provider === "opencode-go") return `OpenCode Go / ${name}`;
 	return provider ? `${provider} / ${name}` : name;
 }
 
@@ -99,8 +102,9 @@ export default function (pi: ExtensionAPI) {
 		const codex = codexEnabled() ? readJson<Codex>("codex") : undefined;
 		const claude = readJson<Claude>("claude");
 		const minimax = readJson<MiniMax>("minimax");
+		const opencode = readJson<OpenCode>("opencode");
 		const cursor = readJson<Cursor>("cursor");
-		return { codex, claude, minimax, cursor };
+		return { codex, claude, minimax, opencode, cursor };
 	}
 
 	pi.on("session_start", (_event, sessionCtx) => {
@@ -160,13 +164,25 @@ export default function (pi: ExtensionAPI) {
 								? theme.fg("dim", "MiniMax ") + (isStale(quota.minimax) ? staleColour : quotaColour)(theme, quota.minimax.currentLeft, `${quota.minimax.currentLeft}%`) + theme.fg("dim", "/") + (isStale(quota.minimax) ? staleColour : quotaColour)(theme, quota.minimax.weeklyLeft, `${quota.minimax.weeklyLeft}%`)
 								: theme.fg("dim", "MiniMax ") + (isStale(quota.minimax) ? staleColour : quotaColour)(theme, quota.minimax.currentLeft, `${quota.minimax.currentLeft}%`) + theme.fg("dim", " now · ") + (isStale(quota.minimax) ? staleColour : quotaColour)(theme, quota.minimax.weeklyLeft, `${quota.minimax.weeklyLeft}%`) + theme.fg("dim", " week")
 						: theme.fg("warning", "MiniMax ?");
+					const opencode = quota.opencode
+						? (() => {
+								const oc = quota.opencode;
+								const colour = isStale(oc) ? staleColour : quotaColour;
+								const blocked = [oc.rollingStatus, oc.weeklyStatus, oc.monthlyStatus].some((status) => status && status !== "ok");
+								const pct = (left: number) => colour(theme, left, `${left}%`);
+								const label = ultraCompact ? "OC " : compact ? "OpenCode " : "OpenCode Go ";
+								const tail = blocked ? theme.fg("error", " limited") : "";
+								if (ultraCompact) return theme.fg("dim", label) + pct(oc.rollingLeft) + theme.fg("dim", "/") + pct(oc.weeklyLeft) + theme.fg("dim", "/") + pct(oc.monthlyLeft) + tail;
+								return theme.fg("dim", label + "5h ") + pct(oc.rollingLeft) + theme.fg("dim", "/7d ") + pct(oc.weeklyLeft) + theme.fg("dim", "/30d ") + pct(oc.monthlyLeft) + tail;
+							})()
+						: theme.fg("warning", "OpenCode ?");
 					const cursor = quota.cursor
 						? quota.cursor.state === "running"
 							? theme.fg("success", "Cursor IDE running")
 							: theme.fg("warning", `Cursor IDE ${quota.cursor.state === "stopped" ? "stopped" : "?"}`)
 						: theme.fg("warning", "Cursor ?");
 					const sep = theme.fg("dim", ultraCompact ? " | " : "   |   ");
-					const segments = [...(codexEnabled() ? [codex] : []), claude, minimax, cursor];
+					const segments = [...(codexEnabled() ? [codex] : []), claude, minimax, opencode, cursor];
 					const body = segments.flatMap((segment, index) => (index === 0 ? [segment] : [sep, segment]));
 					const lineTwo = fit([theme.bold(theme.fg("muted", "Usage  ")), ...body, ultraCompact ? "" : theme.fg("dim", "   ↻ /usage-cache")], width);
 

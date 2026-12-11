@@ -10,8 +10,9 @@ const source = stripTypeScriptTypes(readFileSync(path, "utf8"))
   .replace("export default function", "function setup");
 
 for (const [stale, codexOn] of [[false, false], [true, false], [false, true], [true, true]]) {
-  const snapshots = Object.fromEntries(["codex", "claude", "minimax", "cursor"].map(name => [
+  const snapshots = Object.fromEntries(["codex", "claude", "minimax", "opencode", "cursor"].map(name => [
     `${name}.json`, { primaryLeft: 97, weeklyLeft: 66, currentLeft: 80,
+      rollingLeft: 91, monthlyLeft: 55, rollingStatus: "ok", weeklyStatus: "ok", monthlyStatus: "ok",
       state: "running", live: true, fetchedAt: Date.now() - (stale ? 300_000 : 0) },
   ]));
   const handlers = new Map();
@@ -43,9 +44,11 @@ for (const [stale, codexOn] of [[false, false], [true, false], [false, true], [t
     if (codexOn) assert.match(lines[1], /Codex .*97%.*66%/);
     else assert.doesNotMatch(lines[1], /Codex/);
     assert.match(lines[1], /Claude/);
+    if (width >= 150) assert.match(lines[1], /OpenCode Go 5h 91%\/7d 66%\/30d 55%/);
+    else if (width >= 120) assert.match(lines[1], /OpenCode 5h 91%\/7d 66%\/30d 55%/);
     for (const line of lines) assert.ok(line.length <= width);
   }
   footer.dispose();
   handlers.get("session_shutdown")();
 }
-console.log("usage-status: fresh/stale quota rendering passed at six widths, Codex hidden by default and shown when enabled");
+console.log("usage-status: fresh/stale quota rendering (incl. OpenCode Go) passed at six widths, Codex hidden by default and shown when enabled");

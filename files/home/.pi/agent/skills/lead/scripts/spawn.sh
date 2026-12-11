@@ -14,7 +14,7 @@ ROLE="impl"
 MODEL=""
 ALLOW_OVERRIDE=0
 DRY_RUN=0
-USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|complex|review|mech] [--model ID --allow-model-override] [--setup CMD] [--no-watch] [--dry-run]'
+USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|complex|review|mech|oc] [--model ID --allow-model-override] [--setup CMD] [--no-watch] [--dry-run]'
 SETUP=""
 WATCH=1
 

@@ -36,7 +36,7 @@ def bail(message: str) -> "None":
 
 
 def bail_if_unknown(provider: str) -> None:
-    if provider not in {"claude", "codex", "minimax", "cursor"}:
+    if provider not in {"claude", "codex", "minimax", "opencode", "cursor"}:
         bail(f"unknown provider: {provider}")
     if provider == "codex" and not CODEX_FLAG.exists():
         bail("codex: disabled (subscription expired; touch ~/.pi/agent/extensions/codex-quota.enabled to restore)")
@@ -240,6 +240,46 @@ def fetch_minimax() -> dict:
     }
 
 
+def iso_to_ms(value) -> "int | None":
+    """`2026-12-11T23:13:03.919Z` -> epoch milliseconds (what quota-status.sh expects)."""
+    try:
+        from datetime import datetime
+        return int(datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_opencode() -> dict:
+    """OpenCode Go plan usage (rolling 5h / weekly / monthly). Read-only; never sends a model prompt."""
+    auth_path = HOME / ".pi" / "agent" / "auth.json"
+    try:
+        key = json.loads(auth_path.read_text())["opencode-go"]["key"]
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        bail(f"opencode: auth missing ({exc})")
+    request = urllib.request.Request(
+        "https://opencode.ai/zen/go/v1/usage",
+        # The endpoint's CDN rejects Python's default User-Agent with 403.
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": "pi-quota/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.load(response)
+        usage = payload["usage"]
+        windows = {name: usage[name] for name in ("rolling", "weekly", "monthly")}
+    except (OSError, KeyError, TypeError, ValueError, urllib.error.URLError) as exc:
+        bail(f"opencode: transport {exc}")
+
+    def left(window: dict) -> int:
+        return max(0, min(100, 100 - int(round(float(window.get("percent", 0))))))
+
+    snap = {"fetchedAt": NOW_MS, "live": True}
+    for name, window in windows.items():
+        snap[f"{name}Left"] = left(window)
+        snap[f"{name}ResetsAt"] = iso_to_ms(window.get("resetsAt"))
+        snap[f"{name}Status"] = window.get("status", "ok")
+    return snap
+
+
 def fetch_cursor() -> dict:
     """Just the service state — `running`/`stopped` for the IDE proxy (launchd or systemd --user)."""
     if not shutil.which("launchctl"):
@@ -269,13 +309,14 @@ HANDLERS = {
     "claude": fetch_claude,
     "codex": fetch_codex,
     "minimax": fetch_minimax,
+    "opencode": fetch_opencode,
     "cursor": fetch_cursor,
 }
 
 
 def main() -> None:
     if len(sys.argv) != 2:
-        bail("usage: quota-fetch.py <claude|codex|minimax|cursor>")
+        bail("usage: quota-fetch.py <claude|codex|minimax|opencode|cursor>")
     bail_if_unknown(sys.argv[1])
     snap = HANDLERS[sys.argv[1]]()
     json.dump(snap, sys.stdout)

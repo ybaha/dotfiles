@@ -109,9 +109,22 @@ def minimax_block() -> str:
     )
 
 
+def opencode_block() -> str:
+    snap = load("opencode")
+    if not snap:
+        return "OpenCode Go  unavailable (cache empty)"
+    lines = [f"OpenCode Go  {('live' if snap.get('live') else 'cached')} ({age(snap.get('fetchedAt'))}; refreshed {stamp(snap.get('fetchedAt'))})"]
+    for key, label in (("rolling", "5h"), ("weekly", "7d"), ("monthly", "30d")):
+        left = snap.get(f"{key}Left", 100)
+        status = snap.get(f"{key}Status", "ok")
+        flag = "" if status == "ok" else f" [{status}]"
+        lines.append(f"  {label}: {100 - left}% used / {left}% left{flag} — resets {stamp(snap.get(f'{key}ResetsAt'))}")
+    return "\n".join(lines)
+
+
 print(f"Quota status — {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M %Z')}")
 print("=" * 64)
-blocks = [claude_block, cursor_block, minimax_block]
+blocks = [claude_block, cursor_block, minimax_block, opencode_block]
 if CODEX_FLAG.exists():
     blocks.insert(2, codex_block)
 for block in blocks:

@@ -9,7 +9,7 @@ One Pi session plans work, spawns isolated worktree workers, reviews their diffs
 
 ## 1. Role
 
-You manage; you do not write product code in the base repo worktree. One writer per worktree. Each worker may delegate edits to `worker` (Composer) subagents inside its own tree.
+You manage; you do not write product code in the base repo worktree. One writer per worktree. Each worker may delegate edits to `worker` (Composer) or `worker-oc` (OpenCode Go) subagents inside its own tree.
 
 ## 2. Plan
 
@@ -34,7 +34,7 @@ You manage; you do not write product code in the base repo worktree. One writer 
   [--setup "cmd"] [--no-watch] [--dry-run]
 ```
 
-Roles (`roles.conf`): `impl` Sonnet high (default), `complex` Opus high, `review` Sonnet high, `mech` MiniMax M3.1 Flash medium. `--dry-run` prints the resolved role/model/path/branch and creates nothing.
+Roles (`roles.conf`): `impl` Sonnet high (default), `complex` Opus high, `review` Sonnet high, `mech` MiniMax M3.1 Flash medium, `oc` DeepSeek V4.1 Flash high (OpenCode Go). `--dry-run` prints the resolved role/model/path/branch and creates nothing.
 
 `--repo-name` defaults to the repo basename; generic names like `src` use the parent directory. Setup output goes to `~/.pi/agent/state/worktree-setup/<slug>.log` and is never printed.
 

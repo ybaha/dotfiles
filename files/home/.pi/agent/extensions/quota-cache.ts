@@ -1,7 +1,7 @@
 /**
  * quota-cache — single-writer quota cache with per-provider TTLs.
  *
- * Owns all rate-limit budgets for Claude, Codex (HIDDEN: see below), MiniMax,
+ * Owns all rate-limit budgets for Claude, Codex (HIDDEN: see below), MiniMax, OpenCode Go,
  * and the Cursor IDE launchd service.
  *
  * Codex is not fetched while its subscription is expired. To restore it:
@@ -24,7 +24,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 const CACHE_DIR = join(homedir(), ".cache", "pi-orchestra", "quota");
 const SCRIPT = join(homedir(), ".pi", "agent", "extensions", "quota-fetch.py");
 
-type Provider = "claude" | "codex" | "minimax" | "cursor";
+type Provider = "claude" | "codex" | "minimax" | "opencode" | "cursor";
 
 type Snapshot = {
 	fetchedAt: number;
@@ -38,6 +38,7 @@ const ALL_TTL_MS: Record<Provider, number> = {
 	claude: 60_000,
 	codex: 90_000,
 	minimax: 60_000,
+	opencode: 60_000,
 	cursor: 15_000,
 };
 
@@ -161,7 +162,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("usage-cache", {
-		description: "Force-refresh Claude/MiniMax quota (and Codex when enabled) and Cursor IDE proxy cache",
+		description: "Force-refresh Claude/MiniMax/OpenCode Go quota (and Codex when enabled) and Cursor IDE proxy cache",
 		handler: async (_args, ctx) => {
 			const tasks: Promise<void>[] = [];
 			for (const provider of activeProviders()) {

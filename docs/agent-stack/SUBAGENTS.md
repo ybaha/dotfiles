@@ -6,20 +6,22 @@ Audited 2026-10-13 against installed Pi 1.1.0 and `@tintinweb/pi-subagents@0.21.
 
 ## Roles
 
-`worker` (Composer) is the only implementation agent. Codex is disabled; restore steps are in [PROVIDERS.md](PROVIDERS.md).
+`worker` (Composer) is the default implementation agent; `worker-oc` (OpenCode Go, DeepSeek V4.1 Flash) is the cheaper alternative for well-specified tasks and must be followed by review. Codex is disabled; restore steps are in [PROVIDERS.md](PROVIDERS.md).
 
 | Type | Pinned model / thinking | Scope |
 |---|---|---|
 | `scout` | Haiku / medium | Fast recon; no edits. |
+| `scout-oc` | DeepSeek V4.1 Flash (OpenCode Go) / medium | Local-only recon like `scout`; no web access, no network commands. Saves Claude quota. |
 | `delegate` | Haiku / medium | Bounded tasks; not Composer implementation. |
 | `worker` | Composer 2.5 / high | Single-writer implementation; stop on unapproved product/architecture shifts. |
+| `worker-oc` | DeepSeek V4.1 Flash (OpenCode Go) / high | Single-writer implementation for well-specified tasks; verify the diff and review before merge. |
 | `reviewer-sonnet` | Sonnet / high | Default review; read-only, supervisor runs proof. |
 | `reviewer` | Opus / high | Alternate reviewer with a different model from `reviewer-sonnet`. |
 | `oracle` | Opus / high | Inherited-context advisor; inspection shell, no writes. |
 | `artist` | Sonnet / high | Procedural SVG/scene art; single writer. |
 | `artist-opus` | Opus / high | Heavier art pass when Sonnet is not enough. |
 
-Lead worktree workers (`spawn.sh --role`, table in [ROUTING.md](ROUTING.md)): `impl` Sonnet high (default), `complex` Opus high, `review` Sonnet high, `mech` MiniMax M3.1 Flash medium. They delegate edits to `worker`.
+Lead worktree workers (`spawn.sh --role`, table in [ROUTING.md](ROUTING.md)): `impl` Sonnet high (default), `complex` Opus high, `review` Sonnet high, `mech` MiniMax M3.1 Flash medium, `oc` DeepSeek V4.1 Flash high. They delegate edits to `worker` (or `worker-oc` for `oc`).
 
 Every definition disables skills and extensions. Supply the relevant workflow requirements in the handoff; do not assume a child will discover or execute the parent's skill. Scout replaces the default system prompt; the others append. Oracle explicitly inherits context; the other definitions do not require inheritance.
 
