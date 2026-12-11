@@ -133,6 +133,15 @@ class SchemaAgreementTests(unittest.TestCase):
         self.assertEqual(self.props['source']['enum'], [s.value for s in events.Source])
         self.assertEqual(self.props['v']['const'], events.VERSION)
 
+    def test_text_patterns_reject_blank_and_control(self):
+        import re
+        for name in ('summary', 'question', 'rec'):
+            pattern = self.props[name]['pattern']
+            self.assertTrue(re.fullmatch(pattern, 'a b'), name)
+            for bad in ('', '   ', 'x\ny', 'del\x7f'):
+                self.assertIsNone(re.fullmatch(pattern, bad), (name, bad))
+        self.assertIsNone(re.fullmatch(self.props['options']['items']['pattern'], ' '))
+
     def test_limits(self):
         p = self.props
         self.assertEqual(p['summary']['maxLength'], events.LIMITS['summary'])
@@ -240,7 +249,7 @@ class ReportTests(unittest.TestCase):
             (('done', 'x', '--rec', 'y'), 'error: --rec, --opt and --only-you are only for need'),
             (('shipped', 'x'), "error: unknown kind 'shipped'; use one of: done, need, failed, progress"),
             (('done', 'a', 'b'), 'error: too many arguments; quote the text: report.sh done "one line"'),
-            (('done', 'x', '--bogus'), 'error: unknown option --bogus; see report.sh --help'),
+            (('done', 'x', '--bogus'), 'error: unknown option --bogus; see report.sh --help (put text starting with - after --)'),
             (('need', 'q?', '--rec', 'r', '--opt', 'o' * 61), 'error: option is 61 chars, max 60; shorten it'),
             (('done', 'x', '--slug', 'nope'), "error: no worker state for 'nope'; check the slug (status.sh --all)"),
         ]
@@ -253,6 +262,12 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(self.inbox(), [])
         rejected = (self.root / 'inbox' / '_rejected.jsonl').read_text().splitlines()
         self.assertEqual(len(rejected), 2)  # only inputs that reached validation
+
+    def test_double_dash_allows_text_starting_with_dash(self):
+        self.assertEqual(self.report('done', '--', '-5% latency, cache warmed').stdout, 'ok: lead notified (done)\n')
+        self.assertEqual(self.report('need', '--rec', 'yes', '--', '--force ok?').stdout, 'ok: lead notified (need)\n')
+        self.assertEqual([(e['summary'], e['question']) for e in self.inbox()],
+                         [('-5% latency, cache warmed', None), ('--force ok?', '--force ok?')])
 
     def test_outside_worktree_names_the_fix(self):
         out = self.report('done', 'x', cwd=self.tmp.name)
@@ -292,6 +307,80 @@ class WatcherReportTests(unittest.TestCase):
             self.assertTrue(watch.reported_final(root, 'api'))
             events.submit(root, events.draft('api', 'need', 'q?', question='q?', rec='r'))
             self.assertFalse(watch.reported_final(root, 'api'))
+
+
+class WatcherSummaryTests(unittest.TestCase):
+    def test_control_chars_and_del_are_stripped(self):
+        spec = importlib.util.spec_from_file_location('lead_watch_cc', SCRIPTS / 'watch.py')
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertTrue(watch.inbox_append(root, 'api', 'idle', 'line\x7fone\ttwo\nthree\x00'))
+            [event] = events.read_inbox(root, 'api')
+            self.assertEqual(event['summary'], 'line one two three')
+
+
+class AdoptTests(unittest.TestCase):
+    """status.sh --adopt after a lead restart (fake hc: unknown terminal → exit 3 like hc)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.root, self.fake, self.cwd = base / 'state', base / 'fake', base / 'repo'
+        for d in (self.root, self.fake, self.cwd):
+            d.mkdir()
+        self.env = dict(os.environ, WORKTREE_WATCHERS_DIR=str(self.root), FAKE_HC_DIR=str(self.fake),
+                        HC_TERMINAL_ID='t1', PATH=f'{HERE / "bin"}:{os.environ["PATH"]}')
+        self.terms({'t1': {'name': 'lead', 'status': 'idle', 'app': 'pi'},
+                    't8': {'name': 'live-lead', 'status': 'working', 'app': 'pi'},
+                    't6': {'name': 'gone', 'state': 'finished', 'status': 'idle', 'app': 'pi'}})
+
+    def terms(self, terms):
+        (self.fake / 'state.json').write_text(json.dumps({'terminals': terms}))
+
+    def reg(self, slug, lead, cwd=None):
+        (self.root / f'{slug}.json').write_text(json.dumps(
+            {'slug': slug, 'lead': {'terminal': lead, 'cwd': str(cwd or self.cwd)}}))
+
+    def lead(self, slug):
+        return json.loads((self.root / f'{slug}.json').read_text())['lead']['terminal']
+
+    def adopt(self, env=None):
+        return subprocess.run([str(SCRIPTS / 'status.sh'), '--adopt'], cwd=self.cwd, env=env or self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_adopts_only_dead_leads_in_this_cwd(self):
+        other = Path(self.tmp.name) / 'other'
+        other.mkdir()
+        self.reg('gone', 't7')        # hc: not_found
+        self.reg('finished', 't6')    # terminal finished
+        self.reg('live', 't8')        # live Pi lead: never steal
+        self.reg('elsewhere', 't7', cwd=other)
+        self.reg('mine', 't1')
+        self.reg('remote', 'm2/t3')   # another machine: never
+        (self.root / 'inbox-seen').mkdir()
+        (self.root / 'inbox-seen' / 't7.json').write_text(json.dumps({'gone': 4}))
+        out = self.adopt()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(sorted(out.stdout.splitlines()),
+                         ['adopted: finished (from t6)', 'adopted: gone (from t7)'])
+        self.assertEqual([self.lead(s) for s in ('gone', 'finished', 'live', 'elsewhere', 'mine', 'remote')],
+                         ['t1', 't1', 't8', 't7', 't1', 'm2/t3'])
+        self.assertEqual(json.loads((self.root / 'gone.json').read_text())['adoptedFrom'], ['t7'])
+        self.assertEqual(json.loads((self.root / 'inbox-seen' / 't1.json').read_text()), {'gone': 4})
+        self.assertEqual(self.adopt().stdout, '', 'idempotent')
+
+    def test_hc_failure_never_adopts(self):
+        self.reg('gone', 't7')
+        broken = Path(self.tmp.name) / 'broken'
+        broken.mkdir()
+        (broken / 'hc').write_text('#!/bin/sh\nexit 1\n')
+        (broken / 'hc').chmod(0o755)
+        out = self.adopt(dict(self.env, PATH=f'{broken}:{os.environ["PATH"]}'))
+        self.assertEqual((out.returncode, out.stdout), (0, ''))
+        self.assertEqual(self.lead('gone'), 't7')
 
 
 class StallWaitTests(unittest.TestCase):

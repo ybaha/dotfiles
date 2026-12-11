@@ -8,16 +8,24 @@ source "$SCRIPT_DIR/lib.sh"
 SHOW_ALL=false
 INBOX=false
 PEEK=false
-USAGE="Usage: status.sh [--all] [--inbox [--peek]]"
+USAGE="Usage: status.sh [--all] [--inbox [--peek]] | --adopt"
+ADOPT=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --all) SHOW_ALL=true; shift ;;
     --inbox) INBOX=true; shift ;;
     --peek) INBOX=true; PEEK=true; shift ;;
+    --adopt) ADOPT=true; shift ;;
     -h|--help) usage_die "$USAGE" ;;
     *) usage_die "$USAGE" ;;
   esac
 done
+
+if [[ "$ADOPT" == true ]]; then
+  # Lead restarted: take over this cwd's workers whose old lead chat is gone (never from a live lead).
+  adopt_workers "${HC_TERMINAL_ID:-}" "$PWD"
+  exit 0
+fi
 
 DIR="$(state_dir)"
 if [[ "$INBOX" == true ]]; then

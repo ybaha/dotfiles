@@ -19,6 +19,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const STATUS_KEY = "lead-inbox";
@@ -36,6 +37,8 @@ export type WorkerReg = {
 	lead?: { terminal?: string; cwd?: string };
 	group?: string | null;
 	next?: boolean;
+	/** Earlier lead terminals this worker was adopted from (status.sh --adopt); their events still count. */
+	adoptedFrom?: string[];
 };
 type RawInboxLine = { kind?: string };
 export type LedgerDoc = { items?: Array<{ kind?: string; status?: string; ref?: string }> };
@@ -238,6 +241,14 @@ export const WAKE = {
 	maxPerHour: 8,
 	founderQuietSec: 90,
 	digestMax: 1200,
+	/** Each digest line is clipped to this many characters (a need line: question ≤ 100 + rec ≤ 120 + extras). */
+	lineMax: 320,
+	/** A fresh (non-reload) start catches up on unread events this far back. */
+	catchUpSec: 1800,
+	/** A compaction that never reports back stops blocking wakes after this long. */
+	compactingMaxSec: 600,
+	backoffBaseSec: 5,
+	backoffMaxSec: 300,
 } as const;
 
 export type WakeWorker = {
@@ -247,6 +258,8 @@ export type WakeWorker = {
 	finished: boolean;
 	/** The worker itself last reported done/failed (a later exit is not news). */
 	reported?: boolean;
+	/** Its terminal is working right now (status file); used for "Still running". */
+	running?: boolean;
 };
 export type WakeState = {
 	lead: string;
@@ -258,6 +271,10 @@ export type WakeState = {
 	idle: boolean;
 	pendingMessages: boolean;
 	founderActiveAt: number | null;
+	/** Pi is compacting this session (session_before_compact … session_compact[_failed]). */
+	compacting?: boolean;
+	/** Earlier lead terminals of adopted workers; events addressed to them count as ours. */
+	aliases?: readonly string[];
 };
 export type WakeReason =
 	| "disabled"
@@ -267,12 +284,15 @@ export type WakeReason =
 	| "min-gap"
 	| "busy"
 	| "founder-active"
+	| "backoff"
 	| "wake";
 export type WakeDecision = {
 	wake: boolean;
 	reason: WakeReason;
 	digest: string;
 	worthy: InboxEvent[];
+	/** Events written into the digest; only these (and progress/unreadable lines) are marked seen. */
+	shown: AnyEvent[];
 	firstPendingAt: number | null;
 	capHit: boolean;
 };
@@ -288,12 +308,15 @@ function isFinal(e: AnyEvent): boolean {
 const CLOSING_INSTRUCTION =
 	"Continue your plan. Decide reversible things yourself and log them in the ledger. Ask the founder only for only-you items.";
 
-/** Events of this lead's chat that may wake it: v1, addressed to this lead, newer than extension start. */
-export function relevantEvents(events: AnyEvent[], state: Pick<WakeState, "lead" | "startedAt">): InboxEvent[] {
+/** Events that may wake this chat: v1, addressed to this lead (or a lead it adopted from), not older than startedAt. */
+export function relevantEvents(
+	events: AnyEvent[],
+	state: Pick<WakeState, "lead" | "startedAt" | "aliases">,
+): InboxEvent[] {
 	const out: InboxEvent[] = [];
 	for (const e of events) {
 		if (isLegacy(e)) continue;
-		if (!state.lead || e.lead !== state.lead) continue;
+		if (!state.lead || (e.lead !== state.lead && !(e.lead && state.aliases?.includes(e.lead)))) continue;
 		if (e.ts < state.startedAt) continue;
 		out.push(e);
 	}
@@ -325,35 +348,67 @@ function clip(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
-/** Plain digest of every unseen event except progress (older and legacy lines included, marked "earlier"). */
-export function buildDigest(events: AnyEvent[], workers: WakeWorker[]): string {
-	const finished: string[] = [];
-	const needs: string[] = [];
-	const problems: string[] = [];
-	for (const e of events) {
-		const old = isLegacy(e) ? " (earlier)" : "";
-		if (e.kind === "done") {
-			const git = isLegacy(e) || e.ahead === null ? "" : ` (${e.ahead} ahead, ${e.dirty ?? "?"} dirty)`;
-			finished.push(`- ${e.slug}: ${e.summary}${git}${old}`);
-		} else if (e.kind === "need" && !isLegacy(e)) {
-			const opts = e.options.length ? `; options: ${e.options.join(" | ")}` : "";
-			const who = e.only_you ? " [only the founder can answer]" : "";
-			needs.push(`- ${e.slug}: ${e.question ?? e.summary} rec: ${e.rec ?? "-"}${opts}${who}`);
-		} else if (e.kind !== "progress") {
-			const by = !isLegacy(e) && e.source === "watcher" ? " (watcher)" : "";
-			problems.push(`- ${e.slug} ${e.kind}${by}: ${e.summary}${old}`);
-		}
+export type Digest = { text: string; included: AnyEvent[]; omitted: number };
+
+function digestLine(e: AnyEvent): { section: 0 | 1 | 2; line: string } | null {
+	const old = isLegacy(e) ? " (earlier)" : "";
+	if (e.kind === "progress") return null;
+	if (e.kind === "need" && !isLegacy(e)) {
+		// Clip the question, never the recommendation: the lead acts on rec.
+		const opts = e.options.length ? `; options: ${clip(e.options.join(" | "), 60)}` : "";
+		const who = e.only_you ? " [only the founder can answer]" : "";
+		const q = clip(e.question ?? e.summary, 100);
+		return { section: 0, line: `- ${e.slug}: ${q} rec: ${e.rec ?? "-"}${opts}${who}` };
 	}
-	const running = workers.filter((w) => !w.finished).map((w) => w.slug);
-	const tail = `Still running: ${running.length}${running.length ? ` (${running.slice(0, 6).join(", ")})` : ""}.\n${CLOSING_INSTRUCTION}`;
+	if (e.kind === "done") {
+		const git = isLegacy(e) || e.ahead === null ? "" : ` (${e.ahead} ahead, ${e.dirty ?? "?"} dirty)`;
+		return { section: 2, line: `- ${e.slug}: ${e.summary}${git}${old}` };
+	}
+	const by = !isLegacy(e) && e.source === "watcher" ? " (watcher)" : "";
+	return { section: 1, line: `- ${e.slug} ${e.kind}${by}: ${e.summary}${old}` };
+}
+
+const SECTION_TITLES = ["Questions:", "Problems / quiet:", "Finished:"] as const;
+
+/**
+ * Plain digest (≤ WAKE.digestMax): questions, then problems, then finished workers, each line clipped
+ * to WAKE.lineMax. Lines that do not fit are counted as "+N more" and reported as not included, so
+ * the caller leaves them unseen for the next wake. Progress is never shown.
+ */
+export function buildDigest(events: AnyEvent[], workers: WakeWorker[]): Digest {
+	const items: Array<{ e: AnyEvent; section: 0 | 1 | 2; line: string }> = [];
+	for (const e of events) {
+		const d = digestLine(e);
+		if (d) items.push({ e, section: d.section, line: clip(d.line, WAKE.lineMax) });
+	}
+	items.sort((a, b) => a.section - b.section);
+	const running = workers.filter((w) => w.running ?? !w.finished).map((w) => w.slug);
 	const head = "[lead auto-wake] Worker events since you last looked:";
-	const sections: string[] = [];
-	if (finished.length) sections.push(["Finished:", ...finished].join("\n"));
-	if (needs.length) sections.push(["Questions (status.sh --inbox for detail):", ...needs].join("\n"));
-	if (problems.length) sections.push(["Problems / quiet:", ...problems].join("\n"));
-	const budget = WAKE.digestMax - head.length - tail.length - 2;
-	const body = clip(sections.join("\n"), Math.max(0, budget - 1));
-	return `${head}\n${body}\n${tail}`.slice(0, WAKE.digestMax);
+	const tail = `Still running: ${running.length}${running.length ? ` (${running.slice(0, 6).join(", ")})` : ""}.\n${CLOSING_INSTRUCTION}`;
+	const moreReserve = 40;
+	let budget = WAKE.digestMax - head.length - tail.length - 2 - moreReserve;
+	const kept: typeof items = [];
+	let lastSection = -1;
+	for (const it of items) {
+		const cost = it.line.length + 1 + (it.section !== lastSection ? SECTION_TITLES[it.section].length + 1 : 0);
+		if (cost > budget) continue;
+		budget -= cost;
+		kept.push(it);
+		lastSection = it.section;
+	}
+	const omitted = items.length - kept.length;
+	const lines: string[] = [];
+	let current = -1;
+	for (const it of kept.sort((a, b) => a.section - b.section)) {
+		if (it.section !== current) {
+			lines.push(SECTION_TITLES[it.section]);
+			current = it.section;
+		}
+		lines.push(it.line);
+	}
+	if (omitted) lines.push(`+${omitted} more (status.sh --inbox)`);
+	const text = `${head}\n${lines.join("\n")}\n${tail}`.slice(0, WAKE.digestMax);
+	return { text, included: kept.map((it) => it.e), omitted };
 }
 
 /** Pure wake decision for one tick; `now` in unix seconds. */
@@ -368,6 +423,7 @@ export function decideWake(
 		reason,
 		digest: "",
 		worthy,
+		shown: [],
 		firstPendingAt,
 		capHit,
 	});
@@ -384,13 +440,20 @@ export function decideWake(
 	if (!urgent && state.lastWakeAt !== null && now - state.lastWakeAt < WAKE.minGapSec) {
 		return none("min-gap", first, worthy);
 	}
-	if (!state.idle || state.pendingMessages) return none("busy", first, worthy);
+	if (!state.idle || state.pendingMessages || state.compacting) return none("busy", first, worthy);
 	if (state.founderActiveAt !== null && now - state.founderActiveAt < WAKE.founderQuietSec) {
 		return none("founder-active", first, worthy);
 	}
-	// Every unseen line is shown (the seen cursor then moves past all of them), progress excepted.
-	const shown = events.filter((e) => e.kind !== "progress");
-	return { wake: true, reason: "wake", digest: buildDigest(shown, workers), worthy, firstPendingAt: null, capHit: false };
+	const digest = buildDigest(events, workers);
+	return {
+		wake: true,
+		reason: "wake",
+		digest: digest.text,
+		worthy,
+		shown: digest.included,
+		firstPendingAt: null,
+		capHit: false,
+	};
 }
 
 /** The worker's own latest decisive report (done/failed/need/progress) is done or failed. */
@@ -590,9 +653,19 @@ function workerState(slug: string): string | undefined {
 	return readJson<{ state?: string }>(join(stateDir(), "status", `${slug}.json`))?.state;
 }
 
+/** The /inbox cursor: line counts per slug; anything that is not a non-negative integer is dropped. */
+export function validSeen(raw: unknown): Record<string, number> {
+	const out: Record<string, number> = {};
+	if (!isRecord(raw)) return out;
+	for (const [slug, n] of Object.entries(raw)) {
+		if (typeof n === "number" && Number.isInteger(n) && n >= 0) out[slug] = n;
+	}
+	return out;
+}
+
 function loadSeen(): Record<string, number> {
 	const key = leadKey(leadTerminal);
-	return readJson<Record<string, number>>(join(stateDir(), "inbox-seen", `${key}.json`)) ?? {};
+	return validSeen(readJson<unknown>(join(stateDir(), "inbox-seen", `${key}.json`)));
 }
 
 export function flagsFromLines(
@@ -717,13 +790,18 @@ export function leadKey(id: string | undefined): string {
 	return (id || "default").replace(/[^A-Za-z0-9_.-]/g, "_");
 }
 
-/** Non-empty inbox lines with the absolute index of the first one (large files: tail only). */
+/**
+ * Complete (newline-terminated) inbox lines with the absolute index of the first one; a partial last
+ * line being written is left for the next poll. Blank lines count, like `wc -l` in status.sh.
+ * Large files: tail only.
+ */
 export function readInboxLines(path: string): { lines: string[]; firstIndex: number; total: number } {
 	try {
 		if (!existsSync(path)) return { lines: [], firstIndex: 0, total: 0 };
 		const st = statSync(path);
 		if (st.size <= MAX_INBOX_BYTES) {
-			const lines = readFileSync(path, "utf-8").split("\n").filter((l) => l.trim());
+			const lines = readFileSync(path, "utf-8").split("\n");
+			lines.pop(); // text after the last newline: partial or ""
 			return { lines, firstIndex: 0, total: lines.length };
 		}
 		const total = countFileLines(path, st.size, st.mtimeMs);
@@ -735,49 +813,115 @@ export function readInboxLines(path: string): { lines: string[]; firstIndex: num
 		} finally {
 			closeSync(fd);
 		}
-		let text = buf.toString("utf-8");
-		if (start > 0) {
-			const nl = text.indexOf("\n");
-			if (nl >= 0) text = text.slice(nl + 1);
-		}
-		const lines = text.split("\n").filter((l) => l.trim());
-		return { lines, firstIndex: total - lines.length, total };
+		const parts = buf.toString("utf-8").split("\n");
+		parts.pop();
+		if (start > 0) parts.shift(); // first line is cut
+		return { lines: parts, firstIndex: total - parts.length, total };
 	} catch {
 		return { lines: [], firstIndex: 0, total: 0 };
 	}
 }
 
-export type WakeWorld = { events: AnyEvent[]; workers: WakeWorker[]; totals: Record<string, number> };
+type ParsedInbox = { size: number; mtimeMs: number; parsed: Array<AnyEvent | null>; firstIndex: number; total: number };
+const parsedInboxCache = new Map<string, ParsedInbox>();
+
+/** Parsed inbox lines, re-read only when the file's size or mtime changed. */
+function parsedInbox(path: string): ParsedInbox {
+	let size = -1;
+	let mtimeMs = -1;
+	try {
+		const st = statSync(path);
+		size = st.size;
+		mtimeMs = st.mtimeMs;
+	} catch {
+		parsedInboxCache.delete(path);
+		return { size, mtimeMs, parsed: [], firstIndex: 0, total: 0 };
+	}
+	const hit = parsedInboxCache.get(path);
+	if (hit && hit.size === size && hit.mtimeMs === mtimeMs) return hit;
+	const { lines, firstIndex, total } = readInboxLines(path);
+	const entry = { size, mtimeMs, parsed: lines.map((l) => (l.trim() ? parseLine(l) : null)), firstIndex, total };
+	parsedInboxCache.set(path, entry);
+	return entry;
+}
+
+export type WakeWorld = {
+	/** Unseen readable events of all given workers, oldest first. */
+	events: AnyEvent[];
+	workers: WakeWorker[];
+	totals: Record<string, number>;
+	/** Unseen line positions per slug (event null = unreadable line). */
+	unseen: Record<string, Array<{ index: number; event: AnyEvent | null }>>;
+	/** Earlier lead terminals of the given workers (adoption). */
+	aliases: string[];
+};
 
 /** Unseen events of the given workers plus each worker's finished state from its whole history. */
-export function readWakeWorld(root: string, regs: WorkerReg[], seen: Record<string, number>): WakeWorld {
+export function readWakeWorld(
+	root: string,
+	regs: WorkerReg[],
+	seen: Record<string, number>,
+	isRunning: (slug: string) => boolean | undefined = () => undefined,
+): WakeWorld {
 	const events: AnyEvent[] = [];
 	const workers: WakeWorker[] = [];
 	const totals: Record<string, number> = {};
+	const unseen: WakeWorld["unseen"] = {};
+	const aliases = new Set<string>();
 	for (const reg of regs) {
-		const { lines, firstIndex, total } = readInboxLines(join(root, "inbox", `${reg.slug}.jsonl`));
+		for (const a of reg.adoptedFrom ?? []) if (typeof a === "string" && a) aliases.add(a);
+		const { parsed, firstIndex, total } = parsedInbox(join(root, "inbox", `${reg.slug}.jsonl`));
 		totals[reg.slug] = total;
 		const cursor = seen[reg.slug] ?? 0;
 		const history: AnyEvent[] = [];
-		lines.forEach((line, i) => {
-			const e = parseLine(line);
-			if (!e) return;
-			history.push(e);
-			if (firstIndex + i >= cursor) events.push(e);
+		const mine: Array<{ index: number; event: AnyEvent | null }> = [];
+		parsed.forEach((e, i) => {
+			if (e) history.push(e);
+			if (firstIndex + i >= cursor) {
+				mine.push({ index: firstIndex + i, event: e });
+				if (e) events.push(e);
+			}
 		});
+		unseen[reg.slug] = mine;
 		workers.push({
 			slug: reg.slug,
 			group: typeof reg.group === "string" && reg.group ? reg.group : null,
 			next: reg.next === true,
 			finished: isFinished(history),
 			reported: reportedFinal(history),
+			running: isRunning(reg.slug),
 		});
 	}
 	events.sort((a, b) => a.ts - b.ts);
-	return { events, workers, totals };
+	return { events, workers, totals, unseen, aliases: [...aliases] };
 }
 
-type WakePersist = { enabled: boolean; wakeTimes: number[]; lastWakeAt: number | null; capNotifiedAt: number | null };
+/**
+ * New /inbox cursors after a wake: per slug, move past consecutive unseen lines that were shown,
+ * are progress, or are unreadable; stop at the first line left out of the digest.
+ */
+export function cursorsAfterWake(world: WakeWorld, shown: readonly AnyEvent[]): Record<string, number> {
+	const shownSet = new Set(shown);
+	const out: Record<string, number> = {};
+	for (const [slug, lines] of Object.entries(world.unseen)) {
+		let cursor: number | null = null;
+		for (const { index, event } of [...lines].sort((a, b) => a.index - b.index)) {
+			if (event && event.kind !== "progress" && !shownSet.has(event)) break;
+			cursor = index + 1;
+		}
+		if (cursor !== null) out[slug] = cursor;
+	}
+	return out;
+}
+
+type WakePersist = {
+	enabled: boolean;
+	wakeTimes: number[];
+	lastWakeAt: number | null;
+	capNotifiedAt: number | null;
+	/** Events at or after this time may wake; kept across /reload so nothing landing meanwhile is lost. */
+	startedAt: number | null;
+};
 
 function wakePersistPath(key: string): string {
 	return join(stateDir(), "lead-wake", `${key}.json`);
@@ -792,7 +936,14 @@ function loadPersist(key: string): WakePersist {
 		wakeTimes: Array.isArray(rec.wakeTimes) ? rec.wakeTimes.filter((t): t is number => typeof t === "number") : [],
 		lastWakeAt: num(rec.lastWakeAt),
 		capNotifiedAt: num(rec.capNotifiedAt),
+		startedAt: num(rec.startedAt),
 	};
+}
+
+/** Where wake-eligibility starts: /reload keeps the earlier start; a fresh start catches up 30 min (or since the last wake). */
+export function wakeStartedAt(reason: string | undefined, persisted: number | null, lastWakeAt: number | null, now: number): number {
+	if (reason === "reload" && persisted !== null) return persisted;
+	return Math.max(lastWakeAt ?? 0, now - WAKE.catchUpSec);
 }
 
 function writeJsonAtomic(path: string, data: unknown): void {
@@ -805,7 +956,7 @@ function writeJsonAtomic(path: string, data: unknown): void {
 /** Max-merge into the /inbox cursor, re-read right before the atomic rename (status.sh uses flock; Node has none). */
 function advanceSeen(key: string, updates: Record<string, number>): void {
 	const path = join(stateDir(), "inbox-seen", `${key}.json`);
-	const current = readJson<Record<string, number>>(path) ?? {};
+	const current = validSeen(readJson<unknown>(path));
 	const merged: Record<string, number> = { ...current };
 	for (const [slug, n] of Object.entries(updates)) merged[slug] = Math.max(n, current[slug] ?? 0);
 	writeJsonAtomic(path, merged);
@@ -814,8 +965,8 @@ function advanceSeen(key: string, updates: Record<string, number>): void {
 export type WakeDeps = {
 	/** Unix seconds. */
 	now: () => number;
-	/** Deliver the hidden wake message (pi.sendMessage). */
-	send: (digest: string) => void;
+	/** Deliver the hidden wake message (pi.sendMessage); may throw or return a promise. */
+	send: (digest: string) => unknown;
 	/** One founder alert line (remind notify). */
 	notify: (text: string) => void;
 };
@@ -824,17 +975,24 @@ type WakeCtx = Pick<ExtensionContext, "isIdle" | "hasPendingMessages"> & {
 	ui?: { getEditorText?: () => string };
 };
 
+function isThenable(x: unknown): x is PromiseLike<unknown> {
+	return isRecord(x) && typeof x.then === "function";
+}
+
 export function createWakeEngine(deps: WakeDeps) {
 	let lead = "";
 	let key = "default";
 	let startedAt = 0;
 	let ctx: WakeCtx | undefined;
-	let persist: WakePersist = { enabled: true, wakeTimes: [], lastWakeAt: null, capNotifiedAt: null };
+	let persist: WakePersist = { enabled: true, wakeTimes: [], lastWakeAt: null, capNotifiedAt: null, startedAt: null };
 	let firstPendingAt: number | null = null;
 	let founderActiveAt: number | null = null;
+	let compactingSince: number | null = null;
 	let lastEditorText: string | undefined;
 	let capped = false;
 	let ticking = false;
+	let sendFailures = 0;
+	let nextSendAt = 0;
 
 	const envOff = (): boolean => process.env.LEAD_AUTOWAKE === "0";
 	const save = (): void => {
@@ -851,25 +1009,42 @@ export function createWakeEngine(deps: WakeDeps) {
 			return undefined;
 		}
 	};
+	const sendFailed = (now: number): void => {
+		sendFailures++;
+		const delay = Math.min(WAKE.backoffMaxSec, WAKE.backoffBaseSec * 2 ** (sendFailures - 1));
+		nextSendAt = now + delay;
+	};
 
 	return {
-		start(terminal: string | undefined, context: WakeCtx): void {
+		/** `reason` is session_start's event.reason ("startup" | "reload" | "new" | "resume" | "fork"). */
+		start(terminal: string | undefined, context: WakeCtx, reason?: string): void {
 			lead = terminal ?? "";
 			key = leadKey(terminal);
-			startedAt = deps.now();
 			ctx = context;
 			persist = loadPersist(key);
+			startedAt = wakeStartedAt(reason, persist.startedAt, persist.lastWakeAt, deps.now());
+			persist = { ...persist, startedAt };
+			if (lead) save();
 			firstPendingAt = null;
 			founderActiveAt = null;
+			compactingSince = null;
 			capped = false;
+			sendFailures = 0;
+			nextSendAt = 0;
 			lastEditorText = editorText();
 		},
 		stop(): void {
 			ctx = undefined;
 			lead = "";
 		},
+		startedAt(): number {
+			return startedAt;
+		},
 		founderInput(): void {
 			founderActiveAt = deps.now();
+		},
+		setCompacting(on: boolean): void {
+			compactingSince = on ? deps.now() : null;
 		},
 		enabled(): boolean {
 			return persist.enabled && !envOff();
@@ -885,7 +1060,11 @@ export function createWakeEngine(deps: WakeDeps) {
 			if (capped) return "wake cap hit";
 			return undefined;
 		},
-		tick(regs: WorkerReg[], seen: Record<string, number>): WakeDecision | undefined {
+		tick(
+			regs: WorkerReg[],
+			seen: Record<string, number>,
+			isRunning?: (slug: string) => boolean | undefined,
+		): WakeDecision | undefined {
 			if (!lead || !ctx || ticking) return undefined;
 			ticking = true;
 			try {
@@ -895,7 +1074,9 @@ export function createWakeEngine(deps: WakeDeps) {
 					lastEditorText = text;
 					founderActiveAt = now;
 				}
-				const world = readWakeWorld(stateDir(), regs, seen);
+				if (compactingSince !== null && now - compactingSince > WAKE.compactingMaxSec) compactingSince = null;
+				const world = readWakeWorld(stateDir(), regs, seen, isRunning);
+				const prevFirst = firstPendingAt;
 				const decision = decideWake(
 					world.events,
 					world.workers,
@@ -909,6 +1090,8 @@ export function createWakeEngine(deps: WakeDeps) {
 						idle: ctx.isIdle(),
 						pendingMessages: ctx.hasPendingMessages(),
 						founderActiveAt,
+						compacting: compactingSince !== null,
+						aliases: world.aliases,
 					},
 					now,
 				);
@@ -920,20 +1103,39 @@ export function createWakeEngine(deps: WakeDeps) {
 					deps.notify("lead wake cap hit");
 				}
 				if (!decision.wake) return decision;
-				deps.send(decision.digest);
+				if (now < nextSendAt) {
+					firstPendingAt = prevFirst ?? now;
+					return { ...decision, wake: false, reason: "backoff", firstPendingAt };
+				}
+				const cursors = cursorsAfterWake(world, decision.shown);
+				const commit = (): void => {
+					try {
+						advanceSeen(key, cursors);
+					} catch {
+						// cursor write failed; the next wake repeats these events at worst
+					}
+				};
+				let result: unknown;
+				try {
+					result = deps.send(decision.digest);
+				} catch {
+					sendFailed(now);
+					firstPendingAt = prevFirst ?? now;
+					return { ...decision, wake: false, reason: "backoff", firstPendingAt };
+				}
+				sendFailures = 0;
+				nextSendAt = 0;
 				persist = {
 					...persist,
 					lastWakeAt: now,
 					wakeTimes: [...persist.wakeTimes.filter((t) => now - t < 3600), now],
 				};
 				save();
-				// Every unseen line was in the digest (progress aside), so move each worker's cursor to its end.
-				const delivered: Record<string, number> = {};
-				for (const e of world.events) delivered[e.slug] = world.totals[e.slug] ?? 0;
-				try {
-					advanceSeen(key, delivered);
-				} catch {
-					// cursor write failed; the next wake repeats these events at worst
+				if (isThenable(result)) {
+					// Async delivery: mark seen only once Pi accepted it; on failure back off and retry.
+					result.then(commit, () => sendFailed(deps.now()));
+				} else {
+					commit();
 				}
 				return decision;
 			} finally {
@@ -954,11 +1156,45 @@ function notifyFounder(text: string): void {
 	}
 }
 
+export function leadScriptsDir(): string {
+	if (process.env.LEAD_SCRIPTS_DIR) return process.env.LEAD_SCRIPTS_DIR;
+	try {
+		const here = dirname(fileURLToPath(import.meta.url));
+		const sibling = resolve(here, "../skills/lead/scripts");
+		if (existsSync(join(sibling, "status.sh"))) return sibling;
+	} catch {
+		// not a file URL (bundled): fall back to the installed location
+	}
+	return join(process.env.HOME ?? "~", ".pi/agent/skills/lead/scripts");
+}
+
+/** After a lead restart (new HC_TERMINAL_ID) take over this cwd's workers whose old lead chat is gone. */
+function adoptWorkers(cwd: string, terminal: string): Promise<string> {
+	return new Promise((done) => {
+		try {
+			execFile(
+				"bash",
+				[join(leadScriptsDir(), "status.sh"), "--adopt"],
+				{ cwd, timeout: 30_000, env: { ...process.env, HC_TERMINAL_ID: terminal } },
+				(_err, stdout) => done(typeof stdout === "string" ? stdout : ""),
+			);
+		} catch {
+			done("");
+		}
+	});
+}
+
 let engine: ReturnType<typeof createWakeEngine> | undefined;
+let adoption: Promise<string> = Promise.resolve("");
 
 /** Test hook: the engine of the most recently installed extension instance. */
 export function currentWakeEngine(): ReturnType<typeof createWakeEngine> | undefined {
 	return engine;
+}
+
+/** Test hook: the adoption run started by the last session_start (stdout of status.sh --adopt). */
+export function pendingAdoption(): Promise<string> {
+	return adoption;
 }
 
 function loadOwnedRegs(): WorkerReg[] {
@@ -990,7 +1226,10 @@ function refresh(): void {
 function wakeTick(): void {
 	try {
 		if (!engine || !leadTerminal) return;
-		engine.tick(loadOwnedRegs(), loadSeen());
+		engine.tick(loadOwnedRegs(), loadSeen(), (slug) => {
+			const state = workerState(slug);
+			return state === undefined ? undefined : state === "working";
+		});
 	} catch {
 		// never break the session over a wake attempt
 	}
@@ -1008,7 +1247,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	engine = local;
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		leadTerminal = process.env.HC_TERMINAL_ID;
 		leadCwd = ctx.cwd;
 		lastHiddenNoteText = undefined;
@@ -1016,7 +1255,17 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.mode !== "tui") return;
 		ui = ctx.ui;
 		lastText = undefined;
-		if (leadTerminal) local.start(leadTerminal, ctx);
+		if (leadTerminal) {
+			local.start(leadTerminal, ctx, event?.reason);
+			const terminal = leadTerminal;
+			adoption = adoptWorkers(ctx.cwd, terminal).then((out) => {
+				if (out.includes("adopted:")) {
+					refresh();
+					wakeTick();
+				}
+				return out;
+			});
+		}
 		refresh();
 		if (pollTimer) clearInterval(pollTimer);
 		pollTimer = setInterval(() => {
@@ -1032,6 +1281,20 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_settled", () => {
+		wakeTick();
+	});
+
+	// Never wake into a compaction; deliver right after it ends.
+	pi.on("session_before_compact", () => {
+		local.setCompacting(true);
+		return undefined;
+	});
+	pi.on("session_compact", () => {
+		local.setCompacting(false);
+		wakeTick();
+	});
+	pi.on("session_compact_failed", () => {
+		local.setCompacting(false);
 		wakeTick();
 	});
 

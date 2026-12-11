@@ -13,16 +13,16 @@
     "slug": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 16 },
     "lead": { "type": "string", "pattern": "^[A-Za-z0-9_./:-]*$", "maxLength": 64 },
     "kind": { "enum": ["done", "need", "failed", "stalled", "exited", "idle", "progress"] },
-    "summary": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$" },
     "group": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9_-]*$", "maxLength": 32 },
     "next": { "type": "boolean" },
-    "question": { "type": ["string", "null"], "minLength": 1, "maxLength": 300, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
+    "question": { "type": ["string", "null"], "minLength": 1, "maxLength": 300, "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$" },
     "options": {
       "type": "array",
       "maxItems": 4,
-      "items": { "type": "string", "minLength": 1, "maxLength": 60, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" }
+      "items": { "type": "string", "minLength": 1, "maxLength": 60, "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$" }
     },
-    "rec": { "type": ["string", "null"], "minLength": 1, "maxLength": 120, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
+    "rec": { "type": ["string", "null"], "minLength": 1, "maxLength": 120, "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$" },
     "only_you": { "type": "boolean" },
     "sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{7,64}$" },
     "ahead": { "type": ["integer", "null"], "minimum": 0 },

@@ -182,7 +182,9 @@ def idle_fingerprint(state, address):
 def inbox_append(root, slug, kind, msg='', sha=''):
     """Append one typed watcher event (via events.py); ``kind`` may be a watcher name like ``stall``."""
     v1_kind, default = WATCH_KINDS.get(kind, (kind, None))
-    summary = ''.join(ch for ch in str(msg or default or kind) if ch >= ' ')[:events.LIMITS['summary']]
+    # One clean line: control characters (incl. DEL) become spaces before validation.
+    summary = ' '.join(re.sub(r'[\x00-\x1f\x7f]', ' ', str(msg or default or kind)).split())
+    summary = summary[:events.LIMITS['summary']]
     raw = events.from_state(Path(root), slug, v1_kind, summary or kind,
                             source=events.Source.WATCHER.value, sha=sha or None)
     try:

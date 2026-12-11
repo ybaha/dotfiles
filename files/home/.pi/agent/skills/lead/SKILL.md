@@ -69,7 +69,7 @@ Otherwise: do not poll, sleep-loop or promise to "bring the result". After spawn
 - **Where things show up** — footer `N need you · N running · N ready`; `/status` (`where.sh`); `/inbox` (`status.sh --inbox`, marks seen; `--peek` does not); the feed tab `feed-<lead>`; Telegram/desktop for `blocked`, `error`, unexpected `exited` (`remind notify`, ≤ 1 per worker per 30 min); a hidden one-line note on each founder message.
 - **Stall watchdog** — `working` (or idle without a report, even with a clean tree) and no commit/file/status change for `LEAD_STALL_MIN` (25) min → `stalled`; if the turn ended, ONE nudge to the worker per episode. Never nudges working/blocked terminals or a worker waiting on its `need`.
 - **Off switch** — `/autowake off|on` (per lead) or `LEAD_AUTOWAKE=0`. `--wake` is a deprecated no-op.
-- Lead restarted (new `$HC_TERMINAL_ID`)? `watch.sh <slug> --lead $HC_TERMINAL_ID` re-points the worker (also for workers started by hand). Events addressed to the old id do not wake you; use `/inbox`.
+- Lead restarted (new `$HC_TERMINAL_ID`)? The extension adopts this cwd's workers whose old lead chat is gone (`status.sh --adopt`, never from a live lead) and catches up on the last 30 min with one wake; `/reload` loses nothing. For a worker from another cwd or started by hand: `watch.sh <slug> --lead $HC_TERMINAL_ID`.
 - `watch-gc.sh [--kill]` lists stale watchers and orphan inbox files; watchers exit when the worker is gone, after `close.sh`, or after `LEAD_WATCH_TTL_SEC` (12h). `hc wait <terminal>` only for an immediate dependency.
 
 ## 5. Review

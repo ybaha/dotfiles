@@ -325,6 +325,55 @@ inbox_append() {
   python3 "$_LEAD_SCRIPT_DIR/events.py" "${args[@]}"
 }
 
+# adopt_workers LEAD CWD: after a lead restart (new $HC_TERMINAL_ID), re-point workers that an earlier
+# lead chat in the same cwd registered, when that terminal is gone or no longer a live Pi chat.
+# Never takes a worker from a live Pi lead or from another machine. Carries the /inbox cursor over.
+adopt_workers() {
+  local lead="$1" cwd="$2" dir want f slug old old_cwd info rc tmp seen_dir old_seen new_seen n
+  [[ "$lead" =~ $LOCAL_TERMINAL_RE && -n "$cwd" ]] || return 0
+  dir="$(state_dir)"
+  [[ -d "$dir" ]] || return 0
+  want="$(realpath -m -- "$cwd")"
+  seen_dir="$(inbox_seen_dir)"
+  for f in "$dir"/*.json; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    slug="$(jq -r '.slug // empty' "$f" 2>/dev/null)" || continue
+    (validate_slug "$slug") >/dev/null 2>&1 || continue
+    old="$(jq -r '.lead.terminal // empty' "$f")"
+    old_cwd="$(jq -r '.lead.cwd // empty' "$f")"
+    [[ -n "$old_cwd" && "$old" != "$lead" ]] || continue
+    [[ "$(realpath -m -- "$old_cwd")" == "$want" ]] || continue
+    if [[ -n "$old" ]]; then
+      [[ "$old" =~ $LOCAL_TERMINAL_RE ]] || continue
+      info="$(hc get "$old" 2>/dev/null)" && rc=0 || rc=$?
+      if (( rc == 0 )); then
+        jq -e '.state == "live" and (.status.app // "") == "pi"' <<<"$info" >/dev/null 2>&1 && continue
+      elif (( rc != 3 )); then
+        continue # hc could not answer: never guess
+      fi
+    fi
+    tmp="${f}.adopt.$$"
+    jq --arg lead "$lead" --arg old "$old" \
+      '.lead.terminal = $lead | .adoptedFrom = (((.adoptedFrom // []) + (if $old == "" then [] else [$old] end)) | unique)' \
+      "$f" >"$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; continue; }
+    old_seen="$seen_dir/$(HC_TERMINAL_ID="$old" lead_key).json"
+    new_seen="$seen_dir/$(HC_TERMINAL_ID="$lead" lead_key).json"
+    if [[ -n "$old" && -f "$old_seen" && ! -L "$old_seen" ]]; then
+      n="$(jq -r --arg s "$slug" '.[$s] // 0 | if type == "number" and . >= 0 then floor else 0 end' "$old_seen" 2>/dev/null || echo 0)"
+      if [[ "$n" =~ ^[0-9]+$ && "$n" -gt 0 ]]; then
+        mkdir -p "$seen_dir"
+        (
+          flock 9
+          cur="{}"
+          [[ -f "$new_seen" ]] && cur="$(jq -c 'if type == "object" then . else {} end' "$new_seen" 2>/dev/null || echo '{}')"
+          jq -c --arg s "$slug" --argjson n "$n" '.[$s] = ([(.[$s] // 0), $n] | max)' <<<"$cur" >"$new_seen.$$" && mv "$new_seen.$$" "$new_seen"
+        ) 9>"$seen_dir/.lock"
+      fi
+    fi
+    echo "adopted: ${slug} (from ${old:-no lead})"
+  done
+}
+
 # Remove per-worker inbox/status state; only the exact computed paths under the state dir.
 clean_slug_state() {
   local slug="$1" dir seen tmp f

@@ -85,6 +85,15 @@ test("schema, Python and TS agree on fields, enums and limits", () => {
 	assert.equal(p.group.maxLength, EVENT_LIMITS.group);
 	assert.equal(p.lead.maxLength, EVENT_LIMITS.lead);
 	for (const name of Object.keys(EVENT_PATTERNS)) assert.equal(p[name].pattern, EVENT_PATTERNS[name], name);
+	// Text patterns (ECMA-262, as JSON Schema uses them) agree with parseEvent on blank/control text.
+	for (const name of ["summary", "question", "rec"]) {
+		const re = new RegExp(p[name].pattern, "u");
+		for (const bad of ["", "   ", "x\ny", "del\x7f"]) {
+			assert.equal(re.test(bad), false, `${name} ${JSON.stringify(bad)}`);
+			assert.equal(parseEvent(name === "summary" ? ev({ summary: bad }) : need({ [name]: bad })), null);
+		}
+		assert.equal(re.test("a b 🚀"), true);
+	}
 	// Python side: events.py exposes the same names (checked against the same schema file in test_lead_events.py).
 	const py = execFileSync(
 		"python3",

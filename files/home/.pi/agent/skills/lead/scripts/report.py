@@ -57,9 +57,12 @@ def parse(argv: Sequence[str]) -> Args:
     if kind not in KINDS:
         raise UsageError(f"unknown kind '{kind}'; use one of: {', '.join(KINDS)}")
     out = Args(kind=kind)
+    literal = False  # after "--" everything is text, even "-5% latency"
     while args:
         arg = args.pop(0)
-        if arg in ("--rec", "--opt", "--slug", "--sha"):
+        if not literal and arg == "--":
+            literal = True
+        elif not literal and arg in ("--rec", "--opt", "--slug", "--sha"):
             if not args:
                 raise UsageError(f"{arg} needs a value")
             value = args.pop(0)
@@ -67,12 +70,12 @@ def parse(argv: Sequence[str]) -> Args:
                 out.options.append(value)
             else:
                 setattr(out, arg[2:], value)
-        elif arg == "--only-you":
+        elif not literal and arg == "--only-you":
             out.only_you = True
-        elif arg in ("-h", "--help"):
+        elif not literal and arg in ("-h", "--help"):
             raise HelpRequested
-        elif arg.startswith("-") and arg != "-":
-            raise UsageError(f"unknown option {arg}; see report.sh --help")
+        elif not literal and arg.startswith("-") and arg != "-":
+            raise UsageError(f"unknown option {arg}; see report.sh --help (put text starting with - after --)")
         elif out.text is None:
             out.text = arg
         else:
