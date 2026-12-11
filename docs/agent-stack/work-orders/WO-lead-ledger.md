@@ -1,4 +1,4 @@
-# Work order: lead ledger + /where, then quiet inbox
+# Work order: lead ledger + /status catch-up, then quiet inbox
 
 Repo: /home/baha/code/dotfiles (branch worktree/lead-ledger). Owned paths ONLY:
 `files/home/.pi/agent/skills/lead/**`, `files/home/.pi/agent/skills/overnight/SKILL.md`,
@@ -8,11 +8,11 @@ Do NOT touch live terminals, watchers or other repos. Do not reload/restart any 
 No push. Two commits minimum (Part 1, Part 2). Commit this work order into `docs/agent-stack/work-orders/` first.
 
 ## Problem (founder words, summarised)
-1. The founder cannot remember what the lead is doing after being away. `/status` only lists new worker events (inbox) and is empty once read, even when work is waiting on them.
+1. The founder cannot remember what the lead is doing after being away. The OLD `/status` only listed new worker events (inbox) and is empty once read, even when work is waiting on them.
 2. Decisions are asked only inside long chat replies and are rebuilt from memory on request. This morning the postmixr lead listed ~25 open items in 5 groups, later +7. Nearly all had a recommended "yes". Nothing is persisted.
 3. Worker/watcher messages must never appear in the lead's chat (the chat holds only the founder's messages and the lead's replies). Today the watcher still pushes a digest and a "NEEDS YOU" line with `hc send`, which Pi treats as the founder typing.
 
-## Part 1: ledger + /where (do this first)
+## Part 1: ledger + /status catch-up (do this first)
 
 ### 1a. `scripts/ledger.sh` (in `files/home/.pi/agent/skills/lead/scripts/`)
 Per-project ledger, default dir `~/.pi/agent/state/ledger/` (override `LEDGER_DIR`), project = basename of the git repo root of cwd (override `--project`). Source of truth is machine-readable (JSON or JSONL; your choice), written atomically under flock; a rendered markdown view is generated on demand, not hand-edited. Item ids are numeric, stable, per project, never reused.
@@ -36,9 +36,9 @@ Hard facts come from the same registry/state `status.sh` uses (reuse its helpers
 Stale hint: if the newest ledger item is older than the newest worker event, add one line `ledger may be behind the workers, reconcile`.
 
 ### 1c. Prompts
-- `prompts/where.md`: run `~/.pi/agent/skills/lead/scripts/where.sh` and relay the result in at most 12 short plain lines; do not reconstruct from memory, do not read worker terminals; if the lead KNOWS of an open question or task that is missing from the ledger, add it with `ledger.sh add` first, then relay.
-- `prompts/inbox.md`: the current content of `status.md` (`status.sh --inbox`).
-- `prompts/status.md`: DELETE it (the founder will not use /status). Remove or update every reference to /status in docs, AGENTS.md, skills and tests; mention the removal in the report.
+- `prompts/status.md` (the founder's command is `/status`; there is NO `/where` command): run `~/.pi/agent/skills/lead/scripts/where.sh` and relay the result in at most 12 short plain lines; do not reconstruct from memory, do not read worker terminals; if the lead KNOWS of an open question or task that is missing from the ledger, add it with `ledger.sh add` first, then relay. This REPLACES the old content of status.md (which ran `status.sh --inbox`).
+- `prompts/inbox.md`: the old status.md content (`status.sh --inbox`), for `/inbox`.
+- The script may keep the name `where.sh`; user-facing text, prompts, docs, footer hints and AGENTS/lead rules must say `/status` for the catch-up and `/inbox` for raw events. Do not create `prompts/where.md`.
 
 ### 1d. Footer (`extensions/lead-inbox.ts`)
 Show `N need you · N running · N ready` (omit zeros; keep existing behaviour of counting worker states; add open ledger needs/only-you into "need you"). Read the ledger file read-only with the same bounded-read safety already used. Keep the existing tests green and add one.
@@ -61,7 +61,7 @@ Goal: NOTHING from watchers/workers is delivered into the lead's chat by default
 2d. Wake mode: `spawn.sh --wake` (default off) records `wake: true` in the watcher registration; the watcher then keeps the OLD digest + NEEDS YOU `hc send` behaviour for that lead only. Update `skills/overnight/SKILL.md` to pass `--wake` for overnight runs and say why. Add tests for both modes.
 2e. Hidden awareness: read `~/.local/share/mise/installs/pi/1.9.0/pi/docs/extensions.md` (before_agent_start, custom_message with `display: false`, context events) in full. Implement in `lead-inbox.ts` a hidden (not displayed, not in the system prompt, to keep the prompt cache intact) note appended at each founder message: at most 3 lines, e.g. `hidden: 2 worker reports unread, 1 needs the founder; run where.sh`. Prove by a unit test or a scratch session that (a) it is not shown in the TUI chat (`display: false`) and (b) the system prompt is unchanged. If Pi cannot do this without displaying it or changing the system prompt, skip 2e and say so in the report; do not hack around it.
 2f. Separate read-only feed terminal: `scripts/feed.sh` formats inbox events live (`tail -F` + jq: `HH:MM slug kind message`). `spawn.sh` ensures ONE feed terminal per lead exists (idempotent; check `hc ls` by label first) created with `hc run --bg --no-parent` and labels so it shows as its own Ovis tab next to the lead. Read `hc --skill`, `hc run --help` and `docs/agent-stack/HC.md` first; use only documented flags. The feed terminal must not be mistaken for a worker by status/watch/close-all (give it a distinct label and exclude it in those scripts). Never close or reorganise existing terminals.
-2g. Docs: update the lead doc in `docs/agent-stack/` (new section: "Where things show up": footer, /where, /inbox, feed terminal, Telegram for blocked/error, wake mode) and delete stale text that describes the digest/NEEDS-YOU chat lines.
+2g. Docs: update the lead doc in `docs/agent-stack/` (new section: "Where things show up": footer, /status, /inbox, feed terminal, Telegram for blocked/error, wake mode) and delete stale text that describes the digest/NEEDS-YOU chat lines.
 
 ## Not in scope
 Do not hide or alter the lead's own background-subagent completion notices (`<task-notification>`): they are how the lead receives subagent results. Do not edit the postmixr repo or its live state. Do not seed the real postmixr ledger (the lead does that after merge). No new global dependencies.
@@ -69,7 +69,7 @@ Do not hide or alter the lead's own background-subagent completion notices (`<ta
 ## Verify (all one-shot, wrapped in `timeout`, report each as verified/failed/skipped with the exact command)
 1. Existing + new tests: `bash tests/run-tests.sh` (or the repo's documented equivalent; check `AGENTS.md`/README first; no watch mode). Do not start if another run for the same project is active (`pgrep`).
 2. Dry run of Part 1 against REAL postmixr worker state with a TEMP ledger: `LEDGER_DIR=$(mktemp -d)`; seed it with the items in `/home/baha/.pi/agent/state/briefs/lead-ledger/seed.tsv` (columns kind|text|rec|unblocks|revive; loop `ledger.sh add`), then run `where.sh --project postmixr` from `/home/baha/code/postmixr` (read-only, do not write anything in that repo) and paste the output into the report. Check it reads well, <= 15 lines, and is accurate versus `hc ls`.
-3. Live scratch run (throwaway lead + worker, like the earlier end-to-end test of this stack; clean up only what you started): spawn a worker, let it report done, confirm (a) no `hc send` text reached the lead terminal, (b) the lead's session JSONL contains no user-role message originating from the watcher, (c) footer + `/where` + `/inbox` show the right state, (d) the feed terminal exists once and a second spawn does not create another, (e) a blocked/error event produces exactly one notification and a repeat within 30 min produces none, (f) `--wake` brings the old behaviour back for that lead only.
+3. Live scratch run (throwaway lead + worker, like the earlier end-to-end test of this stack; clean up only what you started): spawn a worker, let it report done, confirm (a) no `hc send` text reached the lead terminal, (b) the lead's session JSONL contains no user-role message originating from the watcher, (c) footer + `/status` + `/inbox` show the right state, (d) the feed terminal exists once and a second spawn does not create another, (e) a blocked/error event produces exactly one notification and a repeat within 30 min produces none, (f) `--wake` brings the old behaviour back for that lead only.
 4. Shell/py hygiene: `bash -n` on every changed script; run `shellcheck` if installed.
 
 ## Report (<250 words, plain English)

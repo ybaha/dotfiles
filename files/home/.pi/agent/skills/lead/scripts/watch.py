@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""Watch one worker terminal; keep the lead's chat quiet.
+"""Watch one worker terminal; quiet by default.
 
 Every event is appended to ``$STATE/inbox/<slug>.jsonl`` (kinds: done, idle,
-blocked, error, exited, stall, nudged). Only ``blocked``, ``error`` and an
-unexpected ``exited`` interrupt the lead with one ``hc send`` line. The rest
-(done, idle, stall, nudged) are batched into one digest line, sent only when the
-lead terminal is idle/done and either all of the lead's workers have settled
-(30 s debounce) or 15 min have passed since the last digest. One flock holder
-sends at a time. ``report-done.sh`` writes the ``done`` marker and its inbox
-event. A stall watchdog records ``stall`` (no commit/file change for
-``LEAD_STALL_MIN`` minutes) and nudges a turn-ended worker once per episode.
-Writes a PID file under ``$STATE/watch-pid/`` and exits when the worker is gone,
-when signalled, or after TTL with no relevant state change.
+blocked, error, exited, stall, nudged). With ``wake`` false (default): nothing is
+``hc send`` to the lead; ``blocked``/``error``/unexpected ``exited`` use
+``remind notify`` once per worker per gap. With ``wake`` true: digest batching
+and ``[lead-watch] … NEEDS YOU`` lines behave as before (no remind). Digest goes
+only when the lead is idle/done and workers have settled (debounce) or the min gap
+elapsed. Stall watchdog nudges the *worker* terminal once per episode.
+``report-done.sh`` writes the ``done`` marker and inbox event. Exited with a done
+marker is silent (status only). Writes PID under ``$STATE/watch-pid/``.
 """
 import argparse
 import fcntl
@@ -20,6 +18,7 @@ import json
 import os
 import re
 import select
+import shlex
 import subprocess
 import sys
 import time
@@ -40,6 +39,9 @@ DIGEST_DEBOUNCE = int(os.environ.get('LEAD_DIGEST_DEBOUNCE_SEC', 30))
 DIGEST_POLL = 5.0
 STALL_MIN = float(os.environ.get('LEAD_STALL_MIN', 45))
 STALL_POLL = float(os.environ.get('LEAD_STALL_POLL_SEC', 60))
+NOTIFY_GAP = int(os.environ.get('LEAD_NOTIFY_GAP_SEC', 1800))
+NOTIFY_CMD = shlex.split(os.environ.get('LEAD_NOTIFY_CMD', 'remind notify'))
+FOUNDER_NOTIFY_KINDS = frozenset(('blocked', 'error', 'exited'))
 SLUG_RE = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
 NUDGE_TEXT = ('You look stalled (no file or commit change for {n} min). Say what you wait on. '
               'If a command hangs, interrupt it. Never run servers in the foreground. Commit WIP.')
@@ -206,6 +208,18 @@ def read_inbox(root, slug):
     except OSError:
         pass
     return events
+
+
+def last_idle_msg(root, slug):
+    for event in reversed(read_inbox(root, slug)):
+        if event.get('kind') == 'idle':
+            return event.get('msg')
+    return None
+
+
+def skip_duplicate_idle(root, slug, msg):
+    prior = last_idle_msg(root, slug)
+    return prior is not None and prior == msg
 
 
 def write_status(root, slug, state):
@@ -450,6 +464,57 @@ def lead_of(state_file):
     return state, (state.get('lead') or {}).get('terminal') or ''
 
 
+def wake_enabled(state_file):
+    with open(state_file) as handle:
+        return bool(json.load(handle).get('wake'))
+
+
+def founder_notify_text(slug, kind, project):
+    verbs = {'blocked': 'is blocked', 'error': 'hit an error', 'exited': 'exited without a report'}
+    verb = verbs.get(kind, kind)
+    if project:
+        text = f'[{project}] {slug} {verb}'
+    else:
+        text = f'{slug} {verb}'
+    return text[:120]
+
+
+def notify_founder(root, slug, kind, project=''):
+    if kind not in FOUNDER_NOTIFY_KINDS:
+        return
+    root = Path(root)
+    notified_dir = root / 'notified'
+    path = notified_dir / f'{slug}.json'
+    now = int(time.time())
+    try:
+        if path.is_file() and not path.is_symlink():
+            prior = load_json(path, {})
+            if now - int(prior.get('ts') or 0) < NOTIFY_GAP:
+                log(f'founder notify suppressed for {slug} ({kind})')
+                return
+    except OSError:
+        pass
+    text = founder_notify_text(slug, kind, project)
+    cmd = [*NOTIFY_CMD, text]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or '').strip()[:200]
+            log(f'founder notify failed for {slug} (rc={result.returncode}): {detail}')
+            return
+    except (OSError, subprocess.SubprocessError) as err:
+        log(f'founder notify failed for {slug}: {err}')
+        return
+    try:
+        notified_dir.mkdir(parents=True, exist_ok=True)
+        tmp = notified_dir / f'.{slug}.{os.getpid()}'
+        tmp.write_text(json.dumps({'ts': now, 'kind': kind}))
+        os.replace(tmp, path)
+        log(f'founder notified: {text}')
+    except OSError as err:
+        log(f'founder notify state write failed: {err}')
+
+
 def marker_paths(state_file, slug):
     root = Path(state_file).parent
     return root / 'done' / f'{slug}.json', root / 'watch-pid' / f'{slug}.pid'
@@ -524,13 +589,17 @@ def main():
         last_change = time.monotonic()
 
     def notify_lead(kind, address):
-        """Immediate, interrupting line; also recorded in the inbox."""
+        """Record inbox event; wake mode interrupts lead chat, else remind notify."""
         state, lead = lead_of(args.state)
         inbox_append(root, args.slug, kind, f'worker {address} {kind}')
-        if not lead:
-            log('no lead terminal recorded; nothing to tell')
-            return False
-        return deliver(lead, f'[lead-watch] {args.slug} NEEDS YOU: {kind}', args.slug)
+        project = os.path.basename(state.get('repoRoot') or '')
+        if wake_enabled(args.state):
+            if not lead:
+                log('no lead terminal recorded; nothing to tell')
+                return False
+            return deliver(lead, f'[lead-watch] {args.slug} NEEDS YOU: {kind}', args.slug)
+        notify_founder(root, args.slug, kind, project)
+        return False
 
     def maybe_marker_notice():
         """A new marker is only activity: report-done.sh already wrote the inbox event."""
@@ -557,7 +626,11 @@ def main():
             return False
         heuristic_sent.add(fp)
         tail = git_counts(state)
-        inbox_append(root, args.slug, 'idle', f'idle, no report (heuristic). {tail}'.strip())
+        msg = f'idle, no report (heuristic). {tail}'.strip()
+        if skip_duplicate_idle(root, args.slug, msg):
+            touch_activity()
+            return False
+        inbox_append(root, args.slug, 'idle', msg)
         touch_activity()
         return True
 
@@ -589,8 +662,9 @@ def main():
             now = time.monotonic()
             if now >= next_digest:
                 next_digest = now + DIGEST_POLL
-                _, lead = lead_of(args.state)
-                digest_tick(root, lead)
+                if wake_enabled(args.state):
+                    _, lead = lead_of(args.state)
+                    digest_tick(root, lead)
 
             if event is None:
                 if pending is not None and time.monotonic() >= pending[1]:
@@ -633,6 +707,8 @@ def main():
 
             if kind == 'finished':
                 write_status(root, args.slug, 'exited')
+                if marker_path.is_file():
+                    return 0
                 notify_lead('exited', worker)
                 return 0
 

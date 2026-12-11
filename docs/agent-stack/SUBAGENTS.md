@@ -68,7 +68,7 @@ Use fresh briefs for new independent work. Resume when preserving costly child-l
 
 ## Lead + worktree workers
 
-For durable parallel branches with one supervisor, use [`/skill:lead`](../../files/home/.pi/agent/skills/lead/SKILL.md) (scripts under `skills/lead/scripts/`). It creates git worktrees and labeled hc Pi terminals (`--bg --no-parent`). `spawn.sh` starts a small hc watcher terminal `lw-<slug>` by default (`--no-watch` skips it) that notifies the lead on worker completion; registration is `~/.pi/agent/state/worktree-watchers/<slug>.json` (`terminal`, `lead.terminal` addresses). Use `status.sh` / `prompt.sh`, `hc get/read`, and `hc wait` when an immediate dependency requires it. The legacy `worktree-lead` footer and `/workers` are disabled on hc. Closing approved workers retains worktree and branch. See [HC.md](HC.md). Do not use waiter subagents to block on finish.
+For durable parallel branches with one supervisor, use [`/skill:lead`](../../files/home/.pi/agent/skills/lead/SKILL.md) (scripts under `skills/lead/scripts/`). It creates git worktrees and labeled hc Pi terminals (`--bg --no-parent`). `spawn.sh` starts a small hc watcher terminal `lw-<slug>` by default (`--no-watch` skips it) that records worker events in the lead's inbox (nothing is typed into the lead's chat unless `--wake`; see [LEAD.md](LEAD.md)); registration is `~/.pi/agent/state/worktree-watchers/<slug>.json` (`terminal`, `lead.terminal` addresses). Use `status.sh` / `prompt.sh`, `hc get/read`, and `hc wait` when an immediate dependency requires it. The legacy `worktree-lead` footer and `/workers` are disabled on hc. Closing approved workers retains worktree and branch. See [HC.md](HC.md). Do not use waiter subagents to block on finish.
 
 ## Sync and maintenance
 

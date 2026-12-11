@@ -19,23 +19,32 @@ cmd = args[0]
 def load(name):
     path = root / name
     return json.loads(path.read_text()) if path.exists() else None
+TERMS = ('lead.json', 'terminal.json', 'watcher.json', 'feed.json')
+def all_infos():
+    return [info for name in TERMS for info in [load(name)] if info]
 def find(target):
-    for name in ('terminal.json', 'watcher.json'):
+    for name in TERMS:
         info = load(name)
-        if info and target in (info['address'], info['name']):
+        if info and target in (info.get('address'), info.get('name')):
             return name, info
     return None, None
 if cmd == 'ls':
     if os.environ.get('FAIL_LS'): sys.exit(2)
     # like the real hc ls: no labels
-    print(json.dumps({'terminals': [{k: v for k, v in info.items() if k != 'labels'} for info in map(load, ('terminal.json', 'watcher.json')) if info]}))
+    print(json.dumps({'terminals': [{k: v for k, v in info.items() if k != 'labels'} for info in all_infos()]}))
 elif cmd == 'run':
     def value(flag): return args[args.index(flag) + 1]
     labels = dict(args[i + 1].split('=', 1) for i, a in enumerate(args) if a == '--label')
-    watcher = 'dotfiles.watcher' in labels
-    info = {'address': 't43' if watcher else os.environ.get('FAKE_ADDRESS', 't42'), 'name':value('--name'), 'cwd':value('--cwd'), 'labels':labels,
+    if 'dotfiles.feed' in labels:
+        fname, addr = 'feed.json', os.environ.get('FAKE_FEED_ADDRESS', 't44')
+    elif 'dotfiles.watcher' in labels:
+        fname, addr = 'watcher.json', 't43'
+    else:
+        fname = 'terminal.json'
+        addr = os.environ.get('FAKE_ADDRESS', 't42')
+    info = {'address': addr, 'name':value('--name'), 'cwd':value('--cwd'), 'labels':labels,
             'state':'live', 'status':{'app':'pi', 'state':'idle'}, 'argv':['sh', '-c', args[-1]]}
-    (root / ('watcher.json' if watcher else 'terminal.json')).write_text(json.dumps(info))
+    (root / fname).write_text(json.dumps(info))
     print(json.dumps({'address': info['address']}))
 elif cmd == 'get':
     name, info = find(args[1])
@@ -43,8 +52,10 @@ elif cmd == 'get':
     print(json.dumps(info))
 elif cmd == 'kill':
     name, info = find(args[1])
-    info['state'] = 'finished'
-    (root / name).write_text(json.dumps(info)); print('{}')
+    if info:
+        info['state'] = 'finished'
+        (root / name).write_text(json.dumps(info))
+    print('{}')
 elif cmd in ('wait', 'send', 'rm'): print('{}')
 else: sys.exit(99)
 '''
@@ -78,6 +89,11 @@ class LeadTests(unittest.TestCase):
         self.git('commit', '-am', 'later')
         self.brief = self.root / 'brief'
         self.brief.write_text('Inspect only. Do not edit.\n')
+        (self.root / 'lead.json').write_text(json.dumps({
+            'address': 't1', 'name': 'lead', 'cwd': str(self.repo),
+            'labels': {'herdr.space': 'lead-space', 'ovis.workspace': 'lead-space'},
+            'state': 'live', 'status': {'app': 'pi', 'state': 'idle'},
+        }))
 
     def git(self, *args):
         return subprocess.run(['git', '-C', str(self.repo), *args], env=self.env,
@@ -89,10 +105,27 @@ class LeadTests(unittest.TestCase):
 
     def spawn(self):
         return self.script('spawn.sh', '--slug', 'fix', '--brief', str(self.brief),
-                           '--base', 'chosen-base', '--model', 'test/model:high')
+                           '--base', 'chosen-base', '--model', 'test/model:high', '--allow-model-override')
 
     def calls(self):
         return [json.loads(line) for line in (self.root / 'calls.jsonl').read_text().splitlines()]
+
+    def test_spawn_wake_flag(self):
+        self.script('spawn.sh', '--slug', 'wk', '--brief', str(self.brief),
+                    '--base', 'chosen-base', '--model', 'test/model:high', '--allow-model-override', '--wake')
+        state = json.loads((self.root / 'state/wk.json').read_text())
+        self.assertTrue(state.get('wake'))
+        plain = self.script('spawn.sh', '--slug', 'quiet', '--brief', str(self.brief),
+                            '--base', 'chosen-base', '--model', 'test/model:high', '--allow-model-override')
+        quiet_state = json.loads((self.root / 'state/quiet.json').read_text())
+        self.assertNotIn('wake', quiet_state)
+
+    def test_watch_sh_wake_toggle(self):
+        self.spawn()
+        self.script('watch.sh', 'fix', '--no-wake')
+        self.assertNotIn('wake', json.loads((self.root / 'state/fix.json').read_text()))
+        self.script('watch.sh', 'fix', '--wake')
+        self.assertTrue(json.loads((self.root / 'state/fix.json').read_text()).get('wake'))
 
     def test_spawn_labels_path_base_prompt_and_status(self):
         self.spawn()
@@ -112,7 +145,8 @@ class LeadTests(unittest.TestCase):
 
     def test_spawn_no_watch_skips_watcher(self):
         result = self.script('spawn.sh', '--slug', 'nw', '--brief', str(self.brief),
-                               '--base', 'chosen-base', '--model', 'test/model:high', '--no-watch')
+                               '--base', 'chosen-base', '--model', 'test/model:high',
+                               '--allow-model-override', '--no-watch')
         self.assertIn('no completion watcher', result.stderr)
         runs = [c for c in self.calls() if c[0] == 'run']
         self.assertEqual(len(runs), 1)
@@ -123,8 +157,11 @@ class LeadTests(unittest.TestCase):
         self.spawn()
         calls = self.calls()
         runs = [c for c in calls if c[0] == 'run']
-        self.assertEqual(len(runs), 2)
+        self.assertEqual(len(runs), 3)
         watcher = runs[1]
+        feed = runs[2]
+        self.assertIn('dotfiles.feed=t1', feed)
+        self.assertIn('--rm', feed)
         self.assertEqual(watcher[:3], ['run', '--bg', '--no-parent'])
         self.assertIn('--rm', watcher)
         self.assertIn('dotfiles.watcher=fix', watcher)
@@ -134,7 +171,7 @@ class LeadTests(unittest.TestCase):
         self.assertLess(calls.index(runs[1]), calls.index(['send', 't42', self.brief.read_text().rstrip()]))
         again = self.script('watch.sh', 'fix').stdout
         self.assertIn('already running', again)
-        self.assertEqual(len([c for c in self.calls() if c[0] == 'run']), 2)
+        self.assertEqual(len([c for c in self.calls() if c[0] == 'run']), 3)
 
     def test_no_watcher_without_a_lead_terminal_but_it_can_be_pointed_later(self):
         env = {k: v for k, v in self.env.items() if k != 'HC_TERMINAL_ID'}
@@ -148,7 +185,7 @@ class LeadTests(unittest.TestCase):
     def test_base_36_hc_addresses_are_local_terminals(self):
         self.env['FAKE_ADDRESS'] = 't3s'
         out = self.spawn()
-        self.assertNotIn('WARN', out.stderr)
+        self.assertNotIn('nobody is told', out.stderr)
         self.assertEqual([c for c in self.calls() if c[0] == 'send'], [['send', 't3s', self.brief.read_text().rstrip()]])
         self.script('prompt.sh', 'fix', '--text', 'again')
         self.script('close.sh', 'fix')

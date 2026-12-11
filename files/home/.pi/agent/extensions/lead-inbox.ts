@@ -14,14 +14,21 @@ export type WorkerReg = { slug: string; lead?: { terminal?: string; cwd?: string
 export type InboxEvent = { kind?: string };
 export type LedgerDoc = { items?: Array<{ kind?: string; status?: string }> };
 
-const STATE =
-	process.env.WORKTREE_WATCHERS_DIR ?? join(process.env.HOME ?? "~", ".pi/agent/state/worktree-watchers");
+function stateDir(): string {
+	return (
+		process.env.WORKTREE_WATCHERS_DIR ?? join(process.env.HOME ?? "~", ".pi/agent/state/worktree-watchers")
+	);
+}
+
+const HIDDEN_NOTE_COOLDOWN_MS = 10 * 60 * 1000;
 
 let ui: { setStatus(key: string, text: string | undefined): void } | undefined;
 let pollTimer: ReturnType<typeof setInterval> | undefined;
 let leadTerminal: string | undefined;
 let leadCwd: string | undefined;
 let lastText: string | undefined;
+let lastHiddenNoteText: string | undefined;
+let lastHiddenNoteAt = 0;
 
 function canonicalPath(path: string): string {
 	try {
@@ -102,6 +109,35 @@ export function formatFooterCounts(counts: { needYou: number; running: number; r
 	return parts.length ? parts.join(" · ") : undefined;
 }
 
+export type LeadInboxCounts = {
+	needsFounder: number;
+	running: number;
+	unreadReports: number;
+};
+
+export function aggregateLeadCounts(input: {
+	slugs: string[];
+	workerState: (slug: string) => string | undefined;
+	inboxFlags: (slug: string, seen: Record<string, number>) => { done: boolean; needs: boolean };
+	seen: Record<string, number>;
+	ledgerNeedYou: number;
+}): LeadInboxCounts {
+	let running = 0;
+	let unreadReports = 0;
+	let inboxNeeds = 0;
+	for (const slug of input.slugs) {
+		if (input.workerState(slug) === "working") running++;
+		const flags = input.inboxFlags(slug, input.seen);
+		if (flags.done) unreadReports++;
+		if (flags.needs) inboxNeeds++;
+	}
+	return {
+		needsFounder: inboxNeeds + input.ledgerNeedYou,
+		running,
+		unreadReports,
+	};
+}
+
 export function summarizeCounts(input: {
 	slugs: string[];
 	workerState: (slug: string) => string | undefined;
@@ -109,25 +145,32 @@ export function summarizeCounts(input: {
 	seen: Record<string, number>;
 	ledgerNeedYou: number;
 }): string | undefined {
-	let running = 0;
-	let ready = 0;
-	let needs = 0;
-	for (const slug of input.slugs) {
-		if (input.workerState(slug) === "working") running++;
-		const flags = input.inboxFlags(slug, input.seen);
-		if (flags.done) ready++;
-		if (flags.needs) needs++;
+	const c = aggregateLeadCounts(input);
+	return formatFooterCounts({ needYou: c.needsFounder, running: c.running, ready: c.unreadReports });
+}
+
+export function buildHiddenNote(counts: LeadInboxCounts): string | undefined {
+	if (!counts.unreadReports && !counts.needsFounder) return undefined;
+	const bits: string[] = [];
+	if (counts.unreadReports) {
+		const n = counts.unreadReports;
+		bits.push(`${n} worker report${n === 1 ? "" : "s"} unread`);
 	}
-	return formatFooterCounts({ needYou: needs + input.ledgerNeedYou, running, ready });
+	if (counts.needsFounder) {
+		const n = counts.needsFounder;
+		bits.push(`${n} need${n === 1 ? "s" : ""} the founder`);
+	}
+	return `hidden: ${bits.join(", ")}; run where.sh for details`;
 }
 
 function loadOwnedSlugs(): string[] {
 	try {
-		if (!existsSync(STATE)) return [];
+		const root = stateDir();
+		if (!existsSync(root)) return [];
 		const slugs: string[] = [];
-		for (const f of readdirSync(STATE)) {
+		for (const f of readdirSync(root)) {
 			if (f.startsWith(".") || !f.endsWith(".json")) continue;
-			const reg = readJson<WorkerReg>(join(STATE, f));
+			const reg = readJson<WorkerReg>(join(root, f));
 			if (!reg?.slug || !ownsWorker(reg)) continue;
 			slugs.push(reg.slug);
 		}
@@ -146,12 +189,12 @@ function ownsWorker(w: WorkerReg): boolean {
 }
 
 function workerState(slug: string): string | undefined {
-	return readJson<{ state?: string }>(join(STATE, "status", `${slug}.json`))?.state;
+	return readJson<{ state?: string }>(join(stateDir(), "status", `${slug}.json`))?.state;
 }
 
 function loadSeen(): Record<string, number> {
 	const key = leadTerminal ?? "default";
-	return readJson<Record<string, number>>(join(STATE, "inbox-seen", `${key}.json`)) ?? {};
+	return readJson<Record<string, number>>(join(stateDir(), "inbox-seen", `${key}.json`)) ?? {};
 }
 
 function readInboxText(path: string): { text: string; tailOnly: boolean } | undefined {
@@ -173,7 +216,7 @@ function readInboxText(path: string): { text: string; tailOnly: boolean } | unde
 }
 
 function inboxFlags(slug: string, seen: Record<string, number>): { done: boolean; needs: boolean } {
-	const raw = readInboxText(join(STATE, "inbox", `${slug}.jsonl`));
+	const raw = readInboxText(join(stateDir(), "inbox", `${slug}.jsonl`));
 	if (!raw) return { done: false, needs: false };
 	const lines = raw.text.split("\n").filter((l) => l.trim());
 	const slice = raw.tailOnly ? lines : lines.slice(seen[slug] ?? 0);
@@ -200,17 +243,26 @@ function loadLedgerNeedYou(cwd: string): number {
 	return countOpenLedger(readJsonBounded(path, MAX_INBOX_BYTES));
 }
 
-function summarize(): string | undefined {
+function gatherLeadCounts(): LeadInboxCounts {
 	const slugs = loadOwnedSlugs();
 	const seen = loadSeen();
 	const ledgerNeedYou = leadCwd ? loadLedgerNeedYou(leadCwd) : 0;
-	return summarizeCounts({
+	return aggregateLeadCounts({
 		slugs,
 		workerState,
 		inboxFlags,
 		seen,
 		ledgerNeedYou,
 	});
+}
+
+function summarize(): string | undefined {
+	const c = gatherLeadCounts();
+	return formatFooterCounts({ needYou: c.needsFounder, running: c.running, ready: c.unreadReports });
+}
+
+function hiddenNoteForRun(): string | undefined {
+	return buildHiddenNote(gatherLeadCounts());
 }
 
 function refresh(): void {
@@ -222,15 +274,43 @@ function refresh(): void {
 
 export default function (pi: import("@earendil-works/pi-coding-agent").ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
-		if (ctx.mode !== "tui") return;
-		ui = ctx.ui;
 		leadTerminal = process.env.HC_TERMINAL_ID;
 		leadCwd = ctx.cwd;
+		lastHiddenNoteText = undefined;
+		lastHiddenNoteAt = 0;
+		if (ctx.mode !== "tui") return;
+		ui = ctx.ui;
 		lastText = undefined;
 		refresh();
 		if (pollTimer) clearInterval(pollTimer);
 		pollTimer = setInterval(refresh, POLL_MS);
 		(pollTimer as unknown as { unref?: () => void }).unref?.();
+	});
+
+	pi.on("before_agent_start", async (event) => {
+		try {
+			if (event.messageType !== "user") return undefined;
+			const content = hiddenNoteForRun();
+			if (!content) return undefined;
+			const now = Date.now();
+			if (
+				content === lastHiddenNoteText &&
+				now - lastHiddenNoteAt < HIDDEN_NOTE_COOLDOWN_MS
+			) {
+				return undefined;
+			}
+			lastHiddenNoteText = content;
+			lastHiddenNoteAt = now;
+			return {
+				message: {
+					customType: "lead-inbox-note",
+					content,
+					display: false,
+				},
+			};
+		} catch {
+			return undefined;
+		}
 	});
 
 	pi.on("session_shutdown", () => {
@@ -241,5 +321,7 @@ export default function (pi: import("@earendil-works/pi-coding-agent").Extension
 		leadTerminal = undefined;
 		leadCwd = undefined;
 		lastText = undefined;
+		lastHiddenNoteText = undefined;
+		lastHiddenNoteAt = 0;
 	});
 }

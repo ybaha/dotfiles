@@ -14,9 +14,10 @@ ROLE="impl"
 MODEL=""
 ALLOW_OVERRIDE=0
 DRY_RUN=0
-USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|complex|review|mech] [--model ID --allow-model-override] [--setup CMD] [--no-watch] [--dry-run]'
+USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|complex|review|mech] [--model ID --allow-model-override] [--setup CMD] [--no-watch] [--wake] [--dry-run]'
 SETUP=""
 WATCH=1
+WAKE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --setup) SETUP="${2:?}"; shift 2 ;;
     --no-watch) WATCH=0; shift ;;
+    --wake) WAKE=1; shift ;;
     -h|--help)
       usage_die "$USAGE"
       ;;
@@ -140,7 +142,7 @@ CREATE_OUT="$(hc run --bg --no-parent --name "$SLUG" --cwd "$WT_PATH" \
   --label "ovis.workspace=$SLUG" --label "ovis.tab=worker" --label "ovis.pane=$SLUG" \
   --label "dotfiles.worker=$SLUG" "$LAUNCH")"
 TERMINAL="$(jq -er '.address' <<<"$CREATE_OUT")"
-write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD"
+write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD" "$WAKE"
 
 # hc wait ends when Pi first reports; a second wait covers a report that was not yet "idle" (still starting).
 READY=""
@@ -162,6 +164,7 @@ if [[ "$WATCH" == 0 ]]; then
   echo "no completion watcher (--no-watch): ${SLUG} will not report back; use status.sh or hc read ${TERMINAL}" >&2
 elif [[ -n "$LEAD_TERMINAL" ]]; then
   "$SCRIPT_DIR/watch.sh" "$SLUG" || echo "WARN: no completion watcher; run watch.sh ${SLUG} or check status.sh yourself" >&2
+  ensure_feed "$LEAD_TERMINAL" "$LEAD_CWD" || true
 else
   echo "WARN: spawned outside an hc terminal, so nobody is told when ${SLUG} finishes; run: watch.sh ${SLUG} --lead <your HC_TERMINAL_ID>" >&2
 fi

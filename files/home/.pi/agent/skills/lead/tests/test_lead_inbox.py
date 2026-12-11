@@ -47,11 +47,17 @@ class Base(unittest.TestCase):
     def flush(self):
         (self.fake / 'state.json').write_text(json.dumps({'terminals': self.terms, 'events': self.events}))
 
-    def worker(self, slug, addr, status='idle', wt=None):
+    def worker(self, slug, addr, status='idle', wt=None, wake=False, repo=None):
         self.terms[addr] = {'name': slug, 'status': status, 'status_ms': 0}
-        (self.root / f'{slug}.json').write_text(json.dumps({
+        reg = {
             'slug': slug, 'terminal': addr, 'worktreePath': str(wt) if wt else None,
-            'lead': {'terminal': LEAD, 'cwd': '/x'}}))
+            'lead': {'terminal': LEAD, 'cwd': '/x'},
+        }
+        if repo is not None:
+            reg['repoRoot'] = repo
+        if wake:
+            reg['wake'] = True
+        (self.root / f'{slug}.json').write_text(json.dumps(reg))
         self.flush()
 
     def sends(self):
@@ -69,7 +75,7 @@ class Base(unittest.TestCase):
 
 class ImmediateTests(Base):
     def test_blocked_sends_single_line_and_records(self):
-        self.worker('w1', 't2', status='working')
+        self.worker('w1', 't2', status='working', wake=True)
         self.events = [
             {'terminals': [{'address': 't2', 'state': 'live', 'status': {'state': 'working'}}]},
             {'params': {'terminal': 't2', 'type': 'status', 'data': {'status': {'state': 'blocked'}}}},

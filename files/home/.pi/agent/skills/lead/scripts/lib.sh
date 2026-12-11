@@ -101,7 +101,7 @@ is_branch_merged_into_base() {
 }
 
 write_worker_state() {
-  local slug="$1" terminal="$2" wt="$3" base="$4" repo="$5" lead="$6" lead_cwd="$7"
+  local slug="$1" terminal="$2" wt="$3" base="$4" repo="$5" lead="$6" lead_cwd="$7" wake="${8:-}"
   local dir tmp
   dir="$(state_dir)"
   mkdir -p "$dir"
@@ -109,8 +109,10 @@ write_worker_state() {
   jq -n --arg slug "$slug" --arg terminal "$terminal" --arg wt "$wt" \
     --arg base "$base" --arg repo "$repo" --arg lead "$lead" --arg cwd "$lead_cwd" \
     --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson wake "$([[ -n "$wake" && "$wake" != 0 ]] && echo true || echo false)" \
     '{slug:$slug, terminal:$terminal, worktreePath:$wt, base:$base, repoRoot:$repo,
-      space:$slug, spawnedAt:$at, lead:{terminal:$lead, cwd:$cwd}}' >"$tmp"
+      space:$slug, spawnedAt:$at, lead:{terminal:$lead, cwd:$cwd}}
+     + (if $wake then {wake:true} else {} end)' >"$tmp"
   mv "$tmp" "${dir}/${slug}.json"
 }
 
@@ -233,6 +235,67 @@ watcher_terminal() {
   [[ -n "$address" ]] || return 0
   info="$(hc get "$address")" || return 2
   jq -e --arg s "$slug" '.labels["dotfiles.watcher"] == $s' <<<"$info" >/dev/null && printf '%s' "$address"
+  return 0
+}
+
+feed_leadkey() {
+  local k="${1:-default}"
+  k="${k,,}"
+  k="${k//[^a-z0-9_-]/_}"
+  printf '%s' "$k"
+}
+
+feed_terminal_name() {
+  local leadkey name prefix=feed- max=32
+  leadkey="$(feed_leadkey "$1")"
+  name="${prefix}${leadkey}"
+  if ((${#name} > max)); then
+    name="${prefix}${leadkey:0:$((max - ${#prefix}))}"
+  fi
+  printf '%s' "$name"
+}
+
+feed_terminal_live() {
+  local name="$1" terminals
+  terminals="$(hc ls)" || return 2
+  jq -e --arg n "$name" '.terminals | any(.name == $n and .state == "live")' <<<"$terminals" >/dev/null
+}
+
+ensure_feed() {
+  local lead="${1:-}" lead_cwd="${2:-}"
+  [[ "$lead" =~ $LOCAL_TERMINAL_RE ]] || return 0
+  local name leadkey feed_sh hc_dir bash_bin launch out cwd space ovis_ws herdr_tab
+  local -a label_args
+  name="$(feed_terminal_name "$lead")"
+  if feed_terminal_live "$name"; then
+    return 0
+  fi
+  leadkey="$(feed_leadkey "$lead")"
+  feed_sh="$_LEAD_SCRIPT_DIR/feed.sh"
+  hc_dir="$(dirname "$(command -v hc)")"
+  bash_bin="$(command -v bash)"
+  printf -v launch 'PATH=%q:$PATH exec %q %q --lead %q' "$hc_dir" "$bash_bin" "$feed_sh" "$lead"
+  label_args=(--label "dotfiles.feed=$leadkey")
+  if lead_info="$(hc get "$lead" 2>/dev/null)"; then
+    space="$(jq -r '.labels["herdr.space"] // empty' <<<"$lead_info")"
+    if [[ -n "$space" ]]; then
+      herdr_tab="${space}:feed-${leadkey}"
+      label_args+=(--label "herdr.space=$space" --label "herdr.tab=$herdr_tab")
+      label_args+=(--label "ovis.tab=feed" --label "ovis.pane=${name}")
+      ovis_ws="$(jq -r '.labels["ovis.workspace"] // empty' <<<"$lead_info")"
+      [[ -n "$ovis_ws" ]] && label_args+=(--label "ovis.workspace=$ovis_ws")
+    else
+      echo "feed terminal ${name} is hidden (lead has no herdr space); attach with: hc attach ${name}" >&2
+    fi
+  else
+    echo "WARN: ensure_feed: hc get ${lead} failed" >&2
+    return 0
+  fi
+  cwd="${lead_cwd:-$HOME}"
+  [[ -n "$cwd" ]] || cwd="$HOME"
+  if ! out="$(hc run --bg --no-parent --rm --name "$name" --cwd "$cwd" "${label_args[@]}" "$launch" 2>&1)"; then
+    echo "WARN: ensure_feed: failed to start feed: ${out}" >&2
+  fi
   return 0
 }
 
