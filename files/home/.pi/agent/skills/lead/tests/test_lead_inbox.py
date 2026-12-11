@@ -47,11 +47,17 @@ class Base(unittest.TestCase):
     def flush(self):
         (self.fake / 'state.json').write_text(json.dumps({'terminals': self.terms, 'events': self.events}))
 
-    def worker(self, slug, addr, status='idle', wt=None):
+    def worker(self, slug, addr, status='idle', wt=None, wake=False, repo=None):
         self.terms[addr] = {'name': slug, 'status': status, 'status_ms': 0}
-        (self.root / f'{slug}.json').write_text(json.dumps({
+        reg = {
             'slug': slug, 'terminal': addr, 'worktreePath': str(wt) if wt else None,
-            'lead': {'terminal': LEAD, 'cwd': '/x'}}))
+            'lead': {'terminal': LEAD, 'cwd': '/x'},
+        }
+        if repo is not None:
+            reg['repoRoot'] = repo
+        if wake:
+            reg['wake'] = True
+        (self.root / f'{slug}.json').write_text(json.dumps(reg))
         self.flush()
 
     def sends(self):
@@ -69,7 +75,7 @@ class Base(unittest.TestCase):
 
 class ImmediateTests(Base):
     def test_blocked_sends_single_line_and_records(self):
-        self.worker('w1', 't2', status='working')
+        self.worker('w1', 't2', status='working', wake=True)
         self.events = [
             {'terminals': [{'address': 't2', 'state': 'live', 'status': {'state': 'working'}}]},
             {'params': {'terminal': 't2', 'type': 'status', 'data': {'status': {'state': 'blocked'}}}},
@@ -279,6 +285,21 @@ class CliTests(Base):
         self.assertIn('all good', events[0]['msg'])
         self.assertEqual(len(events[0]['sha']), 40)
 
+    def test_wake_enabled_and_lead_of_missing_state(self):
+        missing = self.root / 'gone.json'
+        self.assertFalse(self.watch.wake_enabled(missing))
+        state, lead = self.watch.lead_of(missing)
+        self.assertEqual(state, {})
+        self.assertEqual(lead, '')
+
+    def test_wake_enabled_and_lead_of_invalid_json(self):
+        bad = self.root / 'bad.json'
+        bad.write_text('{')
+        self.assertFalse(self.watch.wake_enabled(bad))
+        state, lead = self.watch.lead_of(bad)
+        self.assertEqual(state, {})
+        self.assertEqual(lead, '')
+
     def test_clean_slug_state_only_touches_that_slug(self):
         for slug in ('a', 'b'):
             self.watch.inbox_append(self.root, slug, 'done', 'x')
@@ -291,6 +312,14 @@ class CliTests(Base):
         self.assertFalse((self.root / 'status' / 'a.json').exists())
         self.assertTrue((self.root / 'inbox' / 'b.jsonl').exists())
         self.assertEqual(json.loads((self.root / 'inbox-seen' / 't1.json').read_text()), {'b': 1})
+
+    def test_clean_slug_state_removes_notified(self):
+        (self.root / 'notified').mkdir(exist_ok=True)
+        (self.root / 'notified' / 'a.json').write_text('{}')
+        (self.root / 'notified' / 'b.json').write_text('{}')
+        subprocess.run(['bash', '-c', f'source {SCRIPTS}/lib.sh; clean_slug_state a'], check=True, env=self.env)
+        self.assertFalse((self.root / 'notified' / 'a.json').exists())
+        self.assertTrue((self.root / 'notified' / 'b.json').exists())
 
 
 if __name__ == '__main__':

@@ -20,7 +20,8 @@ If the user already answered some of these, ask only for the rest. Write the ans
 
 ## 2. Run
 
-- Use `/skill:lead` for workers: spawn, review diffs, merge approved branches into LOCAL base only (unless the user allowed more).
+- Use `/skill:lead` for workers: spawn with `spawn.sh --wake` (and `watch.sh <slug> --wake` for any worker already running) so the lead chat gets digests and NEEDS YOU lines while you are away; by default watchers only fill the inbox and ping via `remind notify`, not `hc send`.
+- Spawn, review diffs, merge approved branches into LOCAL base only (unless the user allowed more).
 - Anything that needs a decision, a credential, a login, money, or something on the "no" list: add one line to the brief's **Needs you** list and continue with other lanes. Do not ask and wait.
 - A stuck or failing lane: retry once with a corrected prompt; then mark it blocked and move on.
 - Never print secrets. Never force input through a blocked permission dialog.

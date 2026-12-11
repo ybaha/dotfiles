@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Fake `remind notify` for lead watcher tests. Appends argv to $FAKE_NOTIFY_LOG."""
+import json
+import os
+import sys
+
+log_path = os.environ.get('FAKE_NOTIFY_LOG', '/dev/null')
+with open(log_path, 'a', encoding='utf-8') as handle:
+    handle.write(json.dumps(sys.argv[1:]) + '\n')
