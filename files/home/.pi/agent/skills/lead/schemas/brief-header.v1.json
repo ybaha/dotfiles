@@ -11,7 +11,7 @@
     "base": { "type": "string", "pattern": "^([0-9a-f]{7,40})?$", "description": "empty in the authored brief; spawn.sh pins the resolved commit sha" },
     "files": {
       "type": "array",
-      "items": { "type": "string", "minLength": 1, "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))" },
+      "items": { "type": "string", "minLength": 1, "pattern": "^(?![/~])(?!.*(?:^|/)\\.\\.(?:/|$)).+$" },
       "description": "repo-relative globs the worker may change; ** spans path segments, * and ? never match /"
     },
     "check": { "type": "string", "description": "one command that proves the work works; required for kind code" },

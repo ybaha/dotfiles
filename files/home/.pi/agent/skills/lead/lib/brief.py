@@ -339,8 +339,9 @@ def read_roles(path: str | os.PathLike[str]) -> set[str]:
 def pin(text: str, base_sha: str) -> str:
     """``text`` with its header ``base:`` value replaced by ``base_sha``; every other byte kept.
 
-    Only the ``base`` line changes (a trailing comment on it belongs to the old value and goes).
-    A brief without front matter is returned unchanged.
+    Only the ``base`` line changes (a trailing comment on it belongs to the old value and goes),
+    and it keeps its own line ending: a CRLF brief stays CRLF. A brief without front matter is
+    returned unchanged.
     """
     if parse(text)[0] is None:
         return text
@@ -348,12 +349,12 @@ def pin(text: str, base_sha: str) -> str:
         raise BriefError(f"brief header: base '{base_sha}' is not a commit sha (7-40 lowercase hex); pass a full sha")
     lines = text.split("\n")
     for index in range(1, len(lines)):
-        line = lines[index].rstrip("\r")
-        if line.strip() == "---":
+        ending = "\r" if lines[index].endswith("\r") else ""
+        if lines[index].rstrip("\r").strip() == "---":
             break
-        key, separator, _value = line.partition(":")
+        key, separator, _value = lines[index].partition(":")
         if separator and key.strip() == "base":
-            lines[index] = f"base: {base_sha}"
+            lines[index] = f"base: {base_sha}{ending}"
             return "\n".join(lines)
     raise BriefError('brief header: base is missing; add base: "" so spawn.sh can pin it')
 
@@ -388,8 +389,17 @@ def glob_match(path: str, pattern: str) -> bool:
 # --- CLI ----------------------------------------------------------------------
 
 
+def _read_text(path: str) -> str:
+    """The brief exactly as written on disk (no newline translation) or one line naming the fix."""
+    try:
+        with open(path, encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except UnicodeDecodeError as err:
+        raise BriefError(f"brief header: {path} is not UTF-8 text; save it as UTF-8") from err
+
+
 def _check(path: str, slug: str | None, roles_file: str | None) -> int:
-    text = Path(path).read_text(encoding="utf-8")
+    text = _read_text(path)
     header, _body = parse(text)
     if header is None:
         print("null")
@@ -400,13 +410,13 @@ def _check(path: str, slug: str | None, roles_file: str | None) -> int:
 
 
 def _pin(path: str, base_sha: str, out_path: str) -> int:
-    pinned = pin(Path(path).read_text(encoding="utf-8"), base_sha)
+    pinned = pin(_read_text(path), base_sha)
     out = Path(out_path)
     statepath.guard_write(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     handle_fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
     try:
-        with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(handle_fd, "w", encoding="utf-8", newline="") as handle:
             handle.write(pinned)
         os.replace(tmp_name, out)
     except BaseException:

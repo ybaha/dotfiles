@@ -51,6 +51,9 @@ validate_slug "$SLUG"
 
 ROLES_FILE="$SCRIPT_DIR/../roles.conf"
 BRIEF_PY="$SCRIPT_DIR/../lib/brief.py"
+for dependency in hc jq python3; do
+  command -v "$dependency" >/dev/null || { echo "missing dependency: $dependency" >&2; exit 1; }
+done
 [[ -f "$BRIEF" ]] || { echo "brief file not found: $BRIEF" >&2; exit 2; }
 # The header is the contract: it is validated before any side effect (no worktree, no terminal).
 HEADER_JSON="$(python3 "$BRIEF_PY" check "$BRIEF" --slug "$SLUG" --roles "$ROLES_FILE")" || exit 2
@@ -93,9 +96,6 @@ if [[ -z "$BASE" ]]; then
   BASE="$(git -C "$REPO" branch --show-current)"
 fi
 
-for dependency in hc jq python3; do
-  command -v "$dependency" >/dev/null || { echo "missing dependency: $dependency" >&2; exit 1; }
-done
 [[ -n "$BASE" ]] || { echo "detached HEAD: supply --base" >&2; exit 1; }
 BASE_SHA="$(git -C "$REPO" rev-parse --verify "${BASE}^{commit}" 2>/dev/null)" || {
   echo "error: base '${BASE}' is not a commit in ${REPO}; pass --base with the branch, tag or sha to fork from" >&2
@@ -148,9 +148,11 @@ fi
 
 # Existing ~/.herdr/worktrees directories are user data: never replace them.
 [[ ! -e "$WT_PATH" ]] || { echo "worktree path already exists: $WT_PATH" >&2; exit 1; }
-# The pinned brief is what the worker reads: base fixed to the sha it was branched from.
 BRIEF_DIR="$(state_dir)/briefs"
 guard_state_write "$BRIEF_DIR" || exit 1
+git -C "$REPO" worktree add -b "worktree/${SLUG}" "$WT_PATH" "$BASE_SHA"
+# The pinned brief is what the worker reads: base fixed to the sha it was branched from.
+# Written only after the worktree add succeeded, so a failed add leaves no orphan brief behind.
 mkdir -p "$BRIEF_DIR"
 chmod 700 "$BRIEF_DIR" 2>/dev/null || true
 PINNED_BRIEF="$BRIEF_DIR/${SLUG}.md"
@@ -158,7 +160,10 @@ python3 "$BRIEF_PY" pin "$BRIEF" --base "$BASE_SHA" --out "$PINNED_BRIEF" >/dev/
   echo "error: could not pin the brief to ${PINNED_BRIEF}" >&2
   exit 1
 }
-git -C "$REPO" worktree add -b "worktree/${SLUG}" "$WT_PATH" "$BASE_SHA"
+# The stored header must name the pinned sha, not the empty base the brief was authored with.
+if [[ "$HEADER_JSON" != null ]]; then
+  HEADER_JSON="$(jq -c --arg sha "$BASE_SHA" '.base = $sha' <<<"$HEADER_JSON")"
+fi
 WORKSPACE_ID="$SLUG"
 
 SETUP_LOG_DIR="$HOME/.pi/agent/state/worktree-setup"

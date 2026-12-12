@@ -308,6 +308,17 @@ class PinTests(unittest.TestCase):
         with self.assertRaises(brief.BriefError):
             brief.pin(GOOD, "master")
 
+    def test_pin_keeps_crlf_line_endings(self):
+        crlf = GOOD.replace("\n", "\r\n")
+        pinned = brief.pin(crlf, PINNED_SHA)
+        self.assertEqual(pinned, crlf.replace('base: ""', f"base: {PINNED_SHA}"))
+        before = crlf.split("\n")
+        after = pinned.split("\n")
+        changed = [index for index, (old, new) in enumerate(zip(before, after)) if old != new]
+        self.assertEqual([before[index] for index in changed], ['base: ""\r'])
+        for line in after[:-1]:
+            self.assertTrue(line.endswith("\r"), f"a CRLF line lost its \\r: {line!r}")
+
 
 class GlobMatchTests(unittest.TestCase):
     def test_documented_cases(self):
@@ -351,6 +362,28 @@ class SchemaTests(unittest.TestCase):
     def test_schema_closes_the_object(self):
         self.assertIs(self.schema["additionalProperties"], False)
         self.assertEqual(self.schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+
+    def test_files_item_pattern_agrees_with_the_code(self):
+        pattern = self.schema["properties"]["files"]["items"]["pattern"]
+        cases = {
+            "src/**": True,
+            "src/x.py": True,
+            "docs/a b.md": True,
+            "/etc/passwd": False,
+            "~/secrets": False,
+            "../outside": False,
+            "src/../../x": False,
+            "a/../b": False,
+        }
+        for item, allowed in cases.items():
+            with self.subTest(item=item):
+                self.assertIs(re.fullmatch(pattern, item) is not None, allowed, item)
+                try:
+                    brief.parse(with_fields(files=f"[{item}]"))
+                except brief.BriefError as err:
+                    self.assertFalse(allowed, f"the schema allows {item} but brief.py rejects it: {err}")
+                else:
+                    self.assertTrue(allowed, f"brief.py allows {item} but the schema rejects it")
 
     def test_to_dict_matches_the_schema_constraints(self):
         header, _ = brief.parse(brief.pin(GOOD, PINNED_SHA))
@@ -418,6 +451,29 @@ class CliTests(unittest.TestCase):
             "error: brief header: unknown key 'file'; allowed: slug, base, files, check, blocked_by, group, role, kind",
         )
 
+    def test_check_reports_a_non_utf8_brief_in_one_line(self):
+        path = self.tmp / "latin1.md"
+        path.write_bytes(GOOD.encode("utf-8") + b"caf\xe9\n")
+        result = self.run_cli("check", str(path))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(
+            result.stderr.strip(),
+            f"error: brief header: {path} is not UTF-8 text; save it as UTF-8",
+        )
+
+    def test_pin_reports_a_non_utf8_brief_and_writes_nothing(self):
+        path = self.tmp / "latin1.md"
+        path.write_bytes(b"---\nslug: fix-parser\nbase: \"\"\ncaf\xe9\n---\n")
+        out = self.tmp / "briefs" / "latin1.md"
+        result = self.run_cli("pin", str(path), "--base", PINNED_SHA, "--out", str(out))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(
+            result.stderr.strip(),
+            f"error: brief header: {path} is not UTF-8 text; save it as UTF-8",
+        )
+        self.assertFalse(out.exists())
+
     def test_check_uses_the_slug_and_roles_arguments(self):
         path = self.write("brief.md", GOOD)
         mismatch = self.run_cli("check", str(path), "--slug", "other-slug")
@@ -448,6 +504,16 @@ class CliTests(unittest.TestCase):
         self.assertIn(f"base: {PINNED_SHA}", pinned)
         self.assertEqual(pinned, brief.pin(GOOD, PINNED_SHA))
         self.assertEqual(sorted(path.name for path in out.parent.iterdir()), ["fix-parser.md"])
+
+    def test_pin_keeps_crlf_bytes_of_a_crlf_brief(self):
+        crlf = GOOD.replace("\n", "\r\n")
+        source = self.tmp / "crlf.md"
+        source.write_bytes(crlf.encode("utf-8"))
+        out = self.tmp / "briefs" / "crlf.md"
+        result = self.run_cli("pin", str(source), "--base", PINNED_SHA, "--out", str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = crlf.replace('base: ""', f"base: {PINNED_SHA}").encode("utf-8")
+        self.assertEqual(out.read_bytes(), expected)
 
     def test_pin_copies_a_header_less_brief_unchanged(self):
         source = self.write("plain.md", "# no header\n")
