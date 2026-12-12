@@ -1,0 +1,137 @@
+# PLAN: lead quality loop + agent-stack layout
+
+Work order: `~/.pi/agent/state/briefs/lead-quality/WO-lead-quality.md`. Opus plans, integrates and judges; `worker-oc` (DeepSeek) implements each slice; two `reviewer-sonnet` runs (spec, standards) review each slice from one review-package file; findings get an accept/reject line below.
+
+`L` = `files/home/.pi/agent/skills/lead`. `S` = `~/.pi/agent/state`. `W` = watcher state dir (`$WORKTREE_WATCHERS_DIR`, default `S/worktree-watchers`).
+
+## Baseline (master, before any change)
+
+| Suite | Result |
+| --- | --- |
+| `cd L/tests && python3 -m unittest test_lead_events test_lead_inbox test_lead_quiet` | 48 OK |
+| `bash L/tests/test_qa_slot.sh` | OK |
+| `bash L/tests/test_spawn_roles.sh` | 1 FAIL ("default role" expects Sonnet; roles.conf says DeepSeek) — pre-existing |
+| `python3 -m unittest tests/test_lead_feed.py tests/test_lead_ledger.py tests/test_lead_where.py tests/test_hc_lead.py` | all OK |
+| `python3 -m unittest tests/test_hc_watch.py` | 18 failures, 1 error (known) |
+| `node --test tests/*.test.mjs` | 64 tests, 62 pass, 1 fail (`pi-cheap-compact`, missing `jiti`; known) |
+
+`mypy` is not installed (not installing it). `shellcheck` is available and used where cheap.
+
+## Target layout
+
+```
+L/
+  SKILL.md            short: flow + rules; detail lives in README/templates/LEAD.md
+  README.md           NEW: one line per script/module/template (the map)
+  roles.conf
+  scripts/            public commands only, stable paths (briefs, skills, prompts, extensions call these)
+    spawn.sh prompt.sh tell.sh status.sh where.sh ledger.sh report.sh report-done.sh close.sh stop.sh
+    watch.sh watch-gc.sh feed.sh qa-slot.sh pick-model.sh reap-orphans.sh
+    verify.sh review-pack.sh fix.sh plan.sh lessons.sh            (NEW)
+    lib.sh            sourced bash helpers (sourced by path from tests and scripts; stays)
+    watch.py          stays: watch-gc/close.sh validate a watcher PID by this exact argv path
+  lib/                python modules (imported or exec'd by the .sh wrappers)
+    events.py ledger.py report.py where.py                         (moved from scripts/, git mv)
+    statepath.py brief.py verify.py review.py plan.py fixloop.py   (NEW)
+  schemas/            inbox-event.v1.json + NEW brief-header.v1.json, verify-result.v1.json, plan.v1.json
+  templates/          worker-brief.md (front matter) work-order.md review-checklist.md STATUS.md
+                      + NEW review-spec.md review-standards.md
+  tests/              ALL lead tests + bin/ fakes; run.sh = the one entry point (one-shot, timeouts)
+```
+
+Decisions:
+- `.sh` wrappers are the public API. The moved `.py` files get no shims: no brief, skill, prompt or extension calls them by path (grepped repo + `S/briefs`); running watchers imported `events` at start, new watchers use the new path. `docs/agent-stack/LEAD.md` path mentions are updated.
+- Repo-root `tests/test_lead_*.py`, `tests/test_hc_lead.py`, `tests/test_hc_watch.py` move into `L/tests/` (path constants fixed). The node tests (`tests/lead-*.test.mjs`) stay in `tests/`: they test `extensions/lead-inbox.ts` and need `tests/pi-test-runtime.mjs`; `run.sh` runs them when the repo checkout is present and says "skipped" otherwise (the live `~/.pi/agent` copy has no `tests/`).
+- `__pycache__` is already gitignored (`**/__pycache__/`) and untracked; delete the on-disk dirs, add `PYTHONDONTWRITEBYTECODE=1` in `run.sh`.
+- Left alone on purpose: `docs/agent-stack/work-orders/*` (historical), other skills, `S` layout (only new subdirs listed below), `close-all` scripts, `lib.sh` stays one file (splitting it would break `source` callers).
+
+New state (all overridable by env, all refused under the real `S` when `PI_LEAD_TEST=1`):
+
+| What | Path | Env |
+| --- | --- | --- |
+| pinned brief per worker | `W/briefs/<slug>.md` | (W) |
+| verify result + log + lock | `W/verify/<slug>.json`, `.log`, `.lock` | (W) |
+| review packs + verdicts + findings | `S/reviews/<slug>/pack-<n>.md`, `verdict.md`, `findings-<round>.md` | `LEAD_REVIEWS_DIR` |
+| plans | `S/plans/<project>/<plan>.json` | `LEAD_PLANS_DIR` |
+| lessons | `S/lessons/<project>.md` | `LEAD_LESSONS_DIR` |
+
+Worker state `W/<slug>.json` gains: `baseSha`, `brief` (pinned path), `header` (object or null), `fix` (`{round, history:[{round, role, at, findings, fromHead}], parked}`), and `plan` (`{project, name}` when spawned by plan.sh).
+
+## Slices
+
+Order: S0 → (S8 ‖ S3) → S1 → S2 → (S4 ‖ S6 ‖ S7b) → S5 → S7a → S9 → S10. Never two subagents on one file: S8 leaves `watch.py` to S3 (Opus adds its two guard lines as glue after both land). `blocked_by` lists hard dependencies. Every acceptance command runs from the worktree root and is wrapped in `timeout`.
+
+### S0 layout — blocked_by: none
+Goal: target layout above, one test entry point, README map; behaviour unchanged.
+Files: `git mv` `L/scripts/{events,ledger,report,where}.py` → `L/lib/`; update `L/scripts/{ledger,report,where}.sh`, `L/scripts/lib.sh` (events path), `L/scripts/watch.py` (import path), `L/lib/report.py` (import path); `git mv tests/test_lead_{feed,ledger,where}.py tests/test_hc_{lead,watch}.py` → `L/tests/` and fix their path constants; existing `L/tests/*.py` path constants; new `L/tests/run.sh`, `L/README.md`; `docs/agent-stack/LEAD.md` path mentions; `L/SKILL.md` first paragraph (script list) only.
+`run.sh`: `set -uo pipefail`; exports `PYTHONDONTWRITEBYTECODE=1`; runs each python test module with `timeout 300 python3 -m unittest`, each `test_*.sh` with `timeout 120 bash`, `bash -n` on every `scripts/*.sh`, and `timeout 300 node --test tests/lead-*.test.mjs` from the repo root when found; `--quick` skips `test_hc_watch.py`; prints one `ok|FAIL|skip <suite>` line each and a summary; exit 1 on any failure; `KNOWN_FAIL` list (test_hc_watch, test_spawn_roles default) reported as `known` not FAIL only when the failure count matches the baseline.
+Accept: `timeout 900 bash L/tests/run.sh` → same results as baseline; `git grep -n "skills/lead/scripts/\(events\|ledger\|report\|where\)\.py"` → only historical work orders.
+
+### S8 test isolation guard — blocked_by: S0
+Goal: no test can write the real `S`.
+Files: new `L/lib/statepath.py` (`real_state_root() -> Path` from `pwd.getpwuid(os.getuid()).pw_dir`, `guard_write(path: Path) -> None` raises `StateGuardError("refuse: test run (PI_LEAD_TEST=1) tried to write the real state dir <path>; set WORKTREE_WATCHERS_DIR/LEDGER_DIR/LEAD_*_DIR to a temp dir")` when `PI_LEAD_TEST=1` and realpath is under the real root); call it in `lib/events.py` `_write_line`, `lib/ledger.py` save path, `lib/report.py` `write_marker` (watch.py: glue by Opus after S3); bash `guard_state_write PATH` in `scripts/lib.sh` used by `write_worker_state`, spawn's setup log dir; TS `assertTestSafe(path)` in `extensions/lead-inbox.ts` `writeJsonAtomic`; `run.sh` exports `PI_LEAD_TEST=1` and temp `HOME`-independent dirs for every env above plus `LEAD_VERIFY_AUTO=0`; new `L/tests/test_state_guard.py` (unit: guard refuses/permits) and a run.sh snapshot step: list path+mtime+size of `S/{ledger,plans,reviews,lessons}/**` and `W/*.json`, `W/inbox/*` before and after all suites; any new/changed path fails with the list (live leads can write meanwhile: message says "re-run if a live lead wrote it").
+Accept: `timeout 900 bash L/tests/run.sh` (incl. `ok real-state untouched`); `PI_LEAD_TEST=1 python3 -c` writing an event to the real dir → one-line refusal.
+
+### S1 brief header + pinned base — blocked_by: S8, S3
+Goal: machine-readable brief header, validated at spawn; base SHA pinned.
+Header (YAML-subset front matter, first line `---`): `slug`, `base` (filled by spawn), `files` (flow list of globs, `**` allowed), `check` (string; may be empty only for `kind: research`), `blocked_by` (flow list of slugs), `group` (string or empty), `role` (roles.conf role), `kind` (`code`|`research`).
+Files: new `L/lib/brief.py` (`@dataclass(frozen=True) BriefHeader`; `parse(text) -> tuple[BriefHeader | None, str]` (None = no front matter); `validate(...)` raising `BriefError` with one line naming the fix, e.g. `brief header: files is empty; list the globs the worker may touch`; `pin(text, base_sha) -> str`; `to_dict`; CLI `brief.py check FILE [--slug S] [--roles roles.conf]` prints header JSON, `brief.py pin FILE --base SHA --out PATH`); `L/schemas/brief-header.v1.json`; `L/templates/worker-brief.md` (front matter block at top, plus bug-repro and no-sub-workers lines from §5); `L/scripts/spawn.sh` (validate before any side effect; header `role`/`group` used when flags absent, conflicting flag → error; resolve `BASE_SHA=$(git rev-parse BASE)`; write pinned brief `W/briefs/<slug>.md` and send that file; dry-run prints `base_sha=` and `header=ok|none`); `L/scripts/lib.sh` `write_worker_state` (extra args → `baseSha`, `brief`, `header`); `L/tests/test_brief.py`.
+No header → warning `note: brief has no header; verify will only check commits and a clean tree` (keeps old briefs working).
+Accept: `cd L/tests && timeout 120 python3 -m unittest test_brief`; `timeout 60 bash L/tests/test_spawn_roles.sh` (dry-run still works, header error case added).
+
+### S3 tell.sh + hidden watchers — blocked_by: S0 (parallel with S8)
+Goal: one safe way to message a worker; watchers are not chat-like tabs.
+Files: new `L/scripts/tell.sh SLUG (--file F | TEXT…)`: state → `terminal_for_state` (resolves the unique live name = slug; a watcher is `lw-<slug>` so never matches), `hc get`: must be live, `labels["dotfiles.worker"]==slug`, cwd == worktreePath, `status.app == "pi"`; else one line `refuse: <slug> terminal <addr> is <why>; …`. `hc send` (pastes and presses Enter). `L/scripts/prompt.sh` becomes a 2-line exec shim to `tell.sh`. `L/scripts/watch.sh`: watcher labels only `dotfiles.watcher=<slug>` (no herdr/ovis tab labels → no tab). `L/scripts/watch.py`: if stdin is a tty and has input (non-blocking `select`), drain it and emit one watcher `failed` event `message for <slug> went to its watcher lw-<slug>; resend with tell.sh <slug>` (once per 10 min) → the lead is woken and where.sh shows it. Tests: `L/tests/test_tell.py` (fake hc: pi ok, app=sh refused, missing terminal refused, watcher never targeted), watcher-label assertion.
+Accept: `cd L/tests && timeout 120 python3 -m unittest test_tell test_hc_lead`.
+
+### S2 verify — blocked_by: S1
+Goal: "done" is only trusted after `verify.sh`.
+Files: new `L/lib/verify.py` + `L/scripts/verify.sh SLUG [--timeout SEC] [--bg]`, `L/schemas/verify-result.v1.json`, hook in `L/lib/report.py` (on `done`, unless `LEAD_VERIFY_AUTO=0`: detached `subprocess.Popen([... "timeout", str(t+30), verify.sh, slug, "--bg"], start_new_session=True, stdio→W/verify/<slug>.log)`; returns at once), `L/tests/test_verify.py`.
+Rules: base = state `baseSha` or `git merge-base <base> HEAD`; `code`: ahead > 0; dirty = 0 (same exclusions as `count_dirty_excluding_herdr`); every `git diff --name-only base..HEAD` path matches a `files` glob (`**` any depth, `*` no slash); `check` passes via `bash -c` in the worktree under `timeout` (default 900 s, `LEAD_VERIFY_TIMEOUT`), last 60 output lines to `.log`. `research`: ahead must be 0, dirty 0, check optional. No header: ahead > 0 and dirty 0 only, `limited: true`. Per-slug `flock`; `--bg` exits 0 if already running.
+Result (`@dataclass VerifyResult`): `v=1, slug, ok, at (unix), head, base, ahead, dirty, kind, limited, outside: [paths], check: {cmd, rc, timed_out, secs} | null, reasons: [one-liners]`. Atomic write to `W/verify/<slug>.json`. `ok` → watcher `progress` event `verify: ok (…)`; not ok → watcher `failed` event `verify: <first reason>` (≤200) so auto-wake fires. Exit 0 ok / 1 failed / 2 usage. Helper `verify.status(root, slug, head) -> "verified"|"failed"|"stale"|"running"|"none"` (stale = result head ≠ current head) used by where/plan.
+Accept: `cd L/tests && timeout 300 python3 -m unittest test_verify test_lead_events`.
+
+### S4 review package + reviewer prompts — blocked_by: S2
+Files: new `L/lib/review.py`, `L/scripts/review-pack.sh SLUG [--since SHA]`, `L/templates/review-spec.md`, `L/templates/review-standards.md`, `L/tests/test_review_pack.py`.
+Pack `LEAD_REVIEWS_DIR/<slug>/pack-<n>.md` (n = 1 + highest existing): brief (pinned), base SHA, `--since` (default: state `fix.history[-1].fromHead` if any, else base) → "diff range", `git log --oneline range`, `diff --stat`, `diff -U10` capped at `LEAD_REVIEW_MAX_BYTES` (default 150000) with skipped generated files listed (lockfiles, `*.min.*`, `*.map`, `dist/`, `build/`, `*.snap`, `__pycache__`), then the verify result JSON (or "not verified"). Prints the path. Templates: role, "you may not edit", read the pack only (plus repo files it names), output exactly lines `P0|P1|P2 | file:line | finding | fix` or `none`; spec = does it do the slice, no more/less; standards = correctness, typing, errors, tests, conventions. `verdict.md` line format (documented in templates): `- accept|reject | P1 | file:line | finding | reason`.
+Accept: `cd L/tests && timeout 120 python3 -m unittest test_review_pack`.
+
+### S6 plans with dependencies — blocked_by: S2 (parallel with S4)
+Files: new `L/lib/plan.py`, `L/scripts/plan.sh`, `L/schemas/plan.v1.json`, `L/tests/test_plan.py`.
+Plan JSON `@dataclass Plan{v:1, project, name, repo, base, merge_required: bool, tasks: [Task{slug, brief, role, group|null, blocked_by: [slug], status}]}`; status ∈ `pending running done verified merged failed`; validation one-line errors (unknown dep, cycle, duplicate slug, bad slug/role/group). Commands: `plan.sh add PLAN --slug S --brief F [--role R] [--group G] [--blocked-by a,b] [--repo R --base B] [--merge-required]`; `plan.sh ls [PLAN] [--json]`; `plan.sh next PLAN [--dry-run]`; `plan.sh done PLAN SLUG`. `next` holds a flock on the plan, refreshes every status from the world (state file, done marker, `verify.status`, branch merged), then spawns each `pending` task whose deps are `verified` or `merged` (`merged` only when `merge_required`) via `${LEAD_SPAWN_SH:-scripts/spawn.sh} --slug --brief --role [--group G] [--next when another task depends on it] --repo --base`; a task whose worker state or branch exists is never spawned again (idempotent). Prints one line per action and `plan complete` when all are verified/merged. Project = main repo basename (same rule as ledger). `plan.summary(plan) -> {total, verified, running, ready, blocked}` for where/TS.
+Accept: `cd L/tests && timeout 120 python3 -m unittest test_plan`.
+
+### S5 fix loop with escalation — blocked_by: S3, S4
+Files: new `L/scripts/fix.sh SLUG FINDINGS_FILE [--dry-run]`, `L/lib/fixloop.py`, `L/scripts/spawn.sh` (`--respawn`: requires existing state, worktree and branch; ownership-checks then kills/removes the old worker terminal and its watcher like close.sh does, keeps `baseSha`/`fix`/`plan`/`adoptedFrom` by merging into the state, starts the new Pi on the role's model in the same worktree and sends the brief), `L/tests/test_fix.py`.
+Round = `fix.round + 1` (flock on the state): copy findings to `reviews/<slug>/findings-<round>.md`; record `{round, role, at, findings, fromHead: current HEAD}`; clear the done marker and verify result; ledger `running` item again; watcher `progress` event `fix round N (role)`. Rounds 1–2: `tell.sh` the worker: "Fix round N/4 … fix only these accepted findings, commit, run `<check>`, then report.sh done" + findings. Round 3: `spawn.sh --respawn --role impl-sonnet` with pinned brief + findings. Round 4: `--role complex`. Round 5+: no send; `fix.parked = true`, ledger `need` "`<slug>` failed 4 fix rounds" `--rec "revert the slice and re-scope it"`, watcher `failed` event `fix: parked after 4 rounds`, exit 3. Models via `pick-model.sh`.
+Accept: `cd L/tests && timeout 120 python3 -m unittest test_fix`.
+
+### S7a where.sh — blocked_by: S5, S6
+Files: `L/lib/where.py`, `L/tests/test_lead_where.py`.
+READY TO SHIP splits into `VERIFIED, WAITING FOR MERGE: a (3 ahead, 2h)` and `DONE, UNVERIFIED: b (verify failed: …, 40m), c (verifying)`; age from the done marker; live merged + clean workers → one line `merged and clean: x, y → /skill:close-all`; one `PLAN <name>: 3/6 verified, 2 running, 1 ready (plan.sh next <name>)` line per plan of this project; parked fix loops under NEEDS YOU. Watcher-misroute is covered by S3's event (shows as a worker `failed`).
+Accept: `cd L/tests && timeout 120 python3 -m unittest test_lead_where`.
+
+### S7b extension (footer, digest, plan hint, re-wake) — blocked_by: S2 (formats fixed in this plan; parallel with S4, S6)
+Files: `files/home/.pi/agent/extensions/lead-inbox.ts`, `tests/lead-wake.test.mjs`, `tests/lead-inbox-footer.test.mjs` (or a new `tests/lead-quality.test.mjs`).
+Footer: `ready` = unread done reports whose verify result is ok and whose head equals the done marker sha; others → `N unverified`. Digest finished line gets ` [verified]` / ` [unverified]` / ` [verify failed]`. When this project has plan files: digest tail adds `Plan <name>: N ready, M blocked. Run \`plan.sh next <name>\` to start the next ready tasks.` (pure `planHint(plans, verified)`). Self-check: pure `staleDone(workers, now, reminded)` → slugs whose latest event is a worker `done` ≥ 15 min old (`WAKE.staleDoneSec = 900`), registration still present and no `reviews/<slug>/verdict.md` newer than that done; `decideWake` wakes once per done event id (persisted `reminded` map), digest section `Waiting on you:`; counts toward the hourly cap and gates. No `any`.
+Accept: `timeout 300 node --test tests/lead-*.test.mjs`.
+
+### S9 end-to-end dry run — blocked_by: S7a, S7b
+Files: `L/tests/test_lead_e2e.py`, `L/tests/bin/hc` (fake: `run` returns addresses and stores name/labels/cwd, `get` reports `app: pi`, `send` logs, `kill`/`rm`/`wait`), `L/tests/bin/pi` (no-op).
+Temp git repo + temp state; plan A → (B ‖ C); `plan.sh next` spawns A; fake worker commits inside `files`, `report.sh done`, `verify.sh A` passes; `plan.sh next` spawns B and C (group, `--next`); B passes; C's check fails → `failed` event; `fix.sh C findings` → round 1, `tell.sh` send logged to C's Pi terminal (never `lw-c`); C fixes, done, verify passes; `plan.sh next` → `plan complete`. Prints a readable transcript (pasted in the final report).
+Accept: `cd L/tests && timeout 300 python3 -m unittest -v test_lead_e2e`.
+
+### S10 docs + lessons — blocked_by: S9 (Opus)
+Files: `L/SKILL.md` (short; numbered question rounds with recommended answers; facts looked up by agents; verify/review/fix/plan/tell flow; never `hc send` a worker; lessons rule "a lesson repeated twice becomes a check or script"), `L/README.md`, `docs/agent-stack/LEAD.md`, `files/home/.pi/agent/skills/fsd/SKILL.md` (two-axis review, bug repro command, no sub-workers/reviewers in workers), `files/home/.pi/agent/skills/overnight/SKILL.md` (plan.sh + verify), new `L/scripts/lessons.sh [--project P] add SLUG "line" | show` (≤ 1 line per slug, `S/lessons/<project>.md`).
+Accept: `timeout 900 bash L/tests/run.sh`.
+
+## Review log (accept/reject per finding)
+
+(filled per slice)
+
+## Subagent runs
+
+| Model | Runs |
+| --- | --- |
+| worker-oc (DeepSeek) | 0 |
+| reviewer-sonnet | 0 |
