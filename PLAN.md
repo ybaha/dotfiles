@@ -249,3 +249,68 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 ## Result
 
 All slices done. `bash L/tests/run.sh` → 23 ok, 0 failed, 1 known (test_hc_watch 15 failures + 1 error, down from 18 + 1 on master), `real-state untouched` ok. `node --test tests/*.test.mjs` → only `pi-cheap-compact` (missing `jiti`) fails, as on master. `tests/run-tests.sh` 18/18.
+
+## End-to-end dry run transcript (`cd L/tests && python3 -m unittest -v test_lead_e2e`)
+
+```
+added a to demo-plan (1 tasks)
+$ plan.sh add demo-plan --slug b --brief $T/briefs/b.md --blocked-by a --group bc
+added b to demo-plan (2 tasks)
+$ plan.sh add demo-plan --slug c --brief $T/briefs/c.md --blocked-by a --group bc
+added c to demo-plan (3 tasks)
+$ plan.sh ls demo-plan
+demo-plan: 0/3 verified, 0 running, 1 ready, 2 blocked, 0 failed
+a  pending  role=impl group=- after=-
+b  pending  role=impl group=bc after=a
+c  pending  role=impl group=bc after=a
+$ plan.sh next demo-plan
+sent to a (t1)
+started a (impl)
+waiting b (after a)
+waiting c (after a)
+$ plan.sh next demo-plan
+waiting b (after a)
+waiting c (after a)
+nothing ready; running: a
+$ report.sh done a finished
+ok: recorded (done); no lead terminal is registered for a
+$ verify.sh a
+verified: a (1 ahead of 6da5da2, check 0.003s)
+$ plan.sh next demo-plan
+sent to b (t2)
+sent to c (t3)
+started b (impl, bc)
+started c (impl, bc)
+$ report.sh done b finished
+ok: recorded (done); no lead terminal is registered for b
+$ verify.sh b
+verified: b (1 ahead of 6da5da2, check 0.003s)
+$ report.sh done c finished
+ok: recorded (done); no lead terminal is registered for c
+$ verify.sh c
+verify failed: c: check failed (rc 1): no output
+$ where.sh
+VERIFIED, WAITING FOR MERGE: a (1 ahead, 0m), b (1 ahead, 0m)
+DONE, UNVERIFIED: c (verify failed: check failed (rc 1): no output, 0m)
+RUNNING: PLAN demo-plan: 2/3 verified
+$ review-pack.sh c
+$T/state/reviews/c/pack-1.md
+$ fix.sh c $T/findings.md
+fix round 1/4 for c: sent to the worker (impl)
+$ report.sh done c fixed
+ok: recorded (done); no lead terminal is registered for c
+$ verify.sh c
+verified: c (2 ahead of 6da5da2, check 0.005s)
+$ review-pack.sh c
+$T/state/reviews/c/pack-2.md
+$ plan.sh next demo-plan
+plan complete: demo-plan
+$ plan.sh ls demo-plan
+demo-plan: 3/3 verified, 0 running, 0 ready, 0 blocked, 0 failed
+a  verified  role=impl group=- after=-
+b  verified  role=impl group=bc after=a
+c  verified  role=impl group=bc after=a
+$ where.sh
+VERIFIED, WAITING FOR MERGE: a (1 ahead, 0m), b (1 ahead, 0m), c (2 ahead, 0m)
+ok
+```
