@@ -10,6 +10,10 @@ the inbox (``extensions/lead-inbox.ts``). ``blocked``/``error``/unexpected
 watchdog nudges the *worker* terminal once per episode. ``report.sh`` writes the
 ``done`` marker and worker events; exited with a done marker is silent (status
 only). Writes PID under ``$STATE/watch-pid/``.
+
+Every write under the state dir (status, notified, pid, tmp files) first asks
+``lib/statepath.py``: in a test run (``PI_LEAD_TEST=1``) a write into the founder's real state dir
+is one refused line and exit 3, never a stray file.
 """
 import argparse
 import hashlib
@@ -26,6 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
 import activity  # noqa: E402
 import events  # noqa: E402
+import statepath  # noqa: E402
 
 SETTLE = 5.0
 MAX_NOTICES = 100
@@ -43,6 +48,9 @@ FOUNDER_NOTIFY_KINDS = frozenset(('blocked', 'error', 'exited'))
 STDIN_GAP = 600.0
 WATCHER_NAME = 'lw-{}'
 STDIN_MSG = 'message for {slug} went to its watcher {name}; resend with tell.sh {slug}'
+GUARD_EXIT = 3
+# Set by guard_write, so the ``finally`` cleanup does not repeat the refusal it already logged.
+guard_refused = False
 SLUG_RE = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
 NUDGE_TEXT = ('You look stalled (no file or commit change for {n} min). Say what you wait on. '
               'If a command hangs, interrupt it. Never run servers in the foreground. Commit WIP.')
@@ -62,6 +70,22 @@ WAITING_KINDS = ('need', 'failed', 'done')
 
 def log(text):
     print(f'[{time.strftime("%H:%M:%S")}] {text}', file=sys.stderr, flush=True)
+
+
+def guard_write(path):
+    """Refuse a state write into the founder's real state dir during a test run.
+
+    One line, then exit: the watcher's root is the state file's dir, so a test that forgot to point
+    ``WORKTREE_WATCHERS_DIR`` at a temp dir stops before it creates a pid or status file. The flag
+    keeps the ``finally`` cleanup from logging the same refusal a second time.
+    """
+    global guard_refused
+    try:
+        statepath.guard_write(path)
+    except statepath.StateGuardError as err:
+        log(str(err))
+        guard_refused = True
+        raise SystemExit(GUARD_EXIT)
 
 
 def hc(*args, timeout=130):
@@ -282,6 +306,7 @@ def skip_duplicate_idle(root, slug, msg):
 
 def write_status(root, slug, state):
     directory = Path(root) / 'status'
+    guard_write(directory)
     try:
         if directory.is_symlink():
             return
@@ -404,6 +429,7 @@ def notify_founder(root, slug, kind, project=''):
     root = Path(root)
     notified_dir = root / 'notified'
     path = notified_dir / f'{slug}.json'
+    guard_write(path)
     now = int(time.time())
     try:
         if path.is_file() and not path.is_symlink():
@@ -460,6 +486,7 @@ def proc_start_ticks(pid=None):
 
 
 def install_pid_file(pid_path, slug):
+    guard_write(pid_path)
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     if pid_path.is_symlink():
         log(f'refuse: symlinked watcher PID file {pid_path}')
@@ -469,6 +496,7 @@ def install_pid_file(pid_path, slug):
 
 
 def remove_pid_file(pid_path):
+    guard_write(pid_path)
     try:
         if not pid_path.is_file() or pid_path.is_symlink():
             return
@@ -671,7 +699,8 @@ def main():
         return 0
     finally:
         stream.close()
-        remove_pid_file(pid_path)
+        if not guard_refused:
+            remove_pid_file(pid_path)
 
 
 if __name__ == '__main__':

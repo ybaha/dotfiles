@@ -22,8 +22,9 @@ export LEAD_REVIEWS_DIR="$LEAD_TEST_TMP/reviews"
 export LEAD_LESSONS_DIR="$LEAD_TEST_TMP/lessons"
 mkdir -p "$WORKTREE_WATCHERS_DIR" "$LEDGER_DIR" "$LEAD_PLANS_DIR" "$LEAD_REVIEWS_DIR" "$LEAD_LESSONS_DIR"
 
-# The founder's real state dir must be identical before and after the suites. Without a baseline
-# the last suite must fail rather than silently compare against nothing.
+# The founder's real state dir must be identical before and after the suites. Files that belong to
+# a registered live worker are ignored (snapshot_state.py); without a baseline the last suite must
+# fail rather than silently compare against nothing.
 SNAPSHOT_BEFORE="$LEAD_TEST_TMP/real-state-before"
 SNAPSHOT_AFTER="$LEAD_TEST_TMP/real-state-after"
 HAVE_BASELINE=false

@@ -1,9 +1,11 @@
-"""The state guard: no test run may write the founder's real state dir.
+"""The state guard: no test run may write the founder's real state dir, and the real-state
+snapshot ignores only files a registered live worker owns.
 
 Run: cd tests && timeout 120 python3 -m unittest test_state_guard -v
 """
 import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,8 +18,10 @@ SKILL = HERE.parent
 LIB = SKILL / "lib"
 SCRIPTS = SKILL / "scripts"
 
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(LIB))
 import report  # noqa: E402
+import snapshot_state  # noqa: E402
 import statepath  # noqa: E402
 
 REAL_ROOT = statepath.real_state_root()
@@ -165,6 +169,163 @@ class BashWorkerStateRefusalTests(unittest.TestCase):
         self.assertEqual(len(lines), 1, proc.stderr)
         self.assertTrue(lines[0].startswith("refuse: test run (PI_LEAD_TEST=1)"), proc.stderr)
         self.assertFalse(REAL_WORKER_STATE.exists(), f"the refusal wrote {REAL_WORKER_STATE}")
+
+
+def write_tree(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+class SnapshotSlugTests(unittest.TestCase):
+    """The slug is what decides whether a live worker owns a watcher file."""
+
+    def test_slug_of_every_watcher_file_name(self):
+        cases = {
+            "worktree-watchers/inbox/live-one.jsonl": "live-one",
+            "worktree-watchers/verify/live-one.json": "live-one",
+            "worktree-watchers/verify/live-one.log": "live-one",
+            "worktree-watchers/verify/live-one.out": "live-one",
+            "worktree-watchers/verify/live-one.lock": "live-one",
+            "worktree-watchers/verify/live-one.running": "live-one",
+            "worktree-watchers/verify/live-one.rerun": "live-one",
+            "worktree-watchers/done/live-one.json": "live-one",
+            "worktree-watchers/status/live-one.json": "live-one",
+            "worktree-watchers/status/.live-one.4242": "live-one",
+            "worktree-watchers/notified/live-one.json": "live-one",
+            "worktree-watchers/watch-pid/live-one.pid": "live-one",
+            "worktree-watchers/briefs/live-one.md": "live-one",
+            "worktree-watchers/briefs/live-one.base.md": "live-one",
+            "worktree-watchers/inbox/_rejected.jsonl": "",
+            "worktree-watchers/live-one.json": "",
+            "worktree-watchers/inbox/notASlug.jsonl": "",
+            "worktree-watchers/inbox/live--one.jsonl": "",
+            "worktree-watchers/inbox/nested/live-one.jsonl": "",
+            "ledger/live-one.json": "",
+        }
+        for rel, expected in cases.items():
+            with self.subTest(rel=rel):
+                self.assertEqual(snapshot_state.slug_of(rel), expected)
+
+
+class SnapshotCoverageTests(unittest.TestCase):
+    def test_snapshot_covers_every_watcher_subdir_and_registration(self):
+        files = {f"worktree-watchers/{sub}/live-one.json": "x\n"
+                 for sub in snapshot_state.WATCHER_SUBDIRS}
+        files["worktree-watchers/live-one.json"] = "{}"
+        files["ledger/dotfiles.json"] = "[]"
+        with tempfile.TemporaryDirectory(prefix="lead-snap-") as tmp:
+            root = Path(tmp) / "state"
+            write_tree(root, files)
+            snap = snapshot_state.snapshot(root)
+        self.assertEqual(sorted(snap), sorted(files))
+
+
+# A live worker writes while the suites run: its own files may change, everything else may not.
+BEFORE_TREE: dict[str, str] = {
+    "ledger/dotfiles.json": "[]",
+    "worktree-watchers/live-one.json": "{}",
+    "worktree-watchers/inbox/live-one.jsonl": "a\n",
+    "worktree-watchers/inbox/_rejected.jsonl": "a\n",
+    "worktree-watchers/inbox/stray.jsonl": "a\n",
+    "worktree-watchers/status/live-one.json": '{"state": "working"}',
+    "worktree-watchers/verify/live-one.log": "ok\n",
+    "worktree-watchers/watch-pid/live-one.pid": "1\n2\n",
+    "worktree-watchers/done/old-one.json": "{}",
+    "worktree-watchers/briefs/old-two.md": "gone in the second snapshot\n",
+}
+AFTER_TREE: dict[str, str] = {
+    "ledger/dotfiles.json": "[]",
+    "worktree-watchers/live-one.json": "{}",
+    "worktree-watchers/inbox/live-one.jsonl": "a\nb\n",
+    "worktree-watchers/inbox/_rejected.jsonl": "a\nb\n",
+    "worktree-watchers/inbox/stray.jsonl": "a\nb\n",
+    "worktree-watchers/status/live-one.json": '{"state": "idle"}',
+    "worktree-watchers/verify/live-one.log": "ok\nmore\n",
+    "worktree-watchers/done/old-one.json": '{"sha": "dead"}',
+    # watch-pid/live-one.pid and briefs/old-two.md are gone; a worker spawned mid-run appears.
+    "worktree-watchers/new-one.json": "{}",
+    "worktree-watchers/inbox/new-one.jsonl": "a\n",
+}
+
+
+class SnapshotCompareTests(unittest.TestCase):
+    """A quiet tree stays quiet; only the paths a change touched are reported."""
+
+    def tree_of(self, tmp: str, tag: str, files: dict[str, str]) -> Path:
+        root = Path(tmp) / tag
+        write_tree(root, files)
+        return root
+
+    def snapshot_file(self, tmp: str, tag: str, root: Path) -> Path:
+        snapfile = Path(tmp) / f"{tag}.snap"
+        snapshot_state.write_snapshot(snapfile, root)
+        return snapfile
+
+    def parsed(self, snapfile: Path) -> dict[str, tuple[int, int]]:
+        parsed = snapshot_state.read_snapshot(snapfile)
+        self.assertIsNotNone(parsed, snapfile)
+        return parsed or {}
+
+    def change_into(self, root: Path, after: dict[str, str]) -> None:
+        """Apply only the paths ``after`` really changes, so untouched mtimes stay untouched."""
+        for path in [p for p in root.rglob("*") if p.is_file()]:
+            if str(path.relative_to(root)) not in after:
+                path.unlink()
+        for rel, text in after.items():
+            path = root / rel
+            if not path.is_file() or path.read_text(encoding="utf-8") != text:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+    def test_compare_ignores_only_registered_worker_files(self):
+        with tempfile.TemporaryDirectory(prefix="lead-snap-") as tmp:
+            before_root = self.tree_of(tmp, "before", BEFORE_TREE)
+            after_root = Path(tmp) / "after"
+            shutil.copytree(before_root, after_root)
+            self.change_into(after_root, AFTER_TREE)
+            old = self.parsed(self.snapshot_file(tmp, "before", before_root))
+            new = self.parsed(self.snapshot_file(tmp, "after", after_root))
+        self.assertEqual(snapshot_state.compare(old, new), [
+            "worktree-watchers/briefs/old-two.md",
+            "worktree-watchers/done/old-one.json",
+            "worktree-watchers/inbox/_rejected.jsonl",
+            "worktree-watchers/inbox/stray.jsonl",
+            "worktree-watchers/new-one.json",
+        ])
+
+    def test_compare_of_an_untouched_tree_is_clean(self):
+        with tempfile.TemporaryDirectory(prefix="lead-snap-") as tmp:
+            before_root = self.tree_of(tmp, "before", BEFORE_TREE)
+            after_root = Path(tmp) / "after"
+            shutil.copytree(before_root, after_root)
+            old = self.parsed(self.snapshot_file(tmp, "before", before_root))
+            new = self.parsed(self.snapshot_file(tmp, "after", after_root))
+        self.assertEqual(snapshot_state.compare(old, new), [])
+
+
+class WatchPyRefusalTests(unittest.TestCase):
+    """watch.py derives its root from the state file, so a real-dir state file must stop it."""
+
+    def test_refuses_the_real_watchers_dir_before_writing(self):
+        state_file = REAL_WATCHERS / f"{REAL_BAD_SLUG}.json"
+        pid_file = REAL_WATCHERS / "watch-pid" / f"{REAL_BAD_SLUG}.pid"
+        assert_guard_refuses(self, pid_file)
+        self.assertFalse(state_file.exists(), f"{state_file} already existed before this run")
+        self.assertFalse(pid_file.exists(), f"{pid_file} already existed before this run")
+        env = {**os.environ, "PI_LEAD_TEST": "1", "WORKTREE_WATCHERS_DIR": str(REAL_WATCHERS)}
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / "watch.py"), "--slug", REAL_BAD_SLUG,
+             "--state", str(state_file)],
+            env=env, text=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        lines = [line for line in proc.stderr.strip().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, proc.stderr)
+        self.assertIn("refuse: test run (PI_LEAD_TEST=1)", lines[0])
+        self.assertFalse(pid_file.exists(), f"the refusal wrote {pid_file}")
+        self.assertFalse(state_file.exists(), f"the refusal wrote {state_file}")
 
 
 if __name__ == "__main__":
