@@ -1,4 +1,5 @@
 """Exercise the lead completion watcher against a fake hc event stream; never contact a running terminal."""
+import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import json
 import os
 from pathlib import Path

@@ -39,6 +39,30 @@ resolve_state_fields() {
 state_file_for() { printf '%s/%s.json' "$(state_dir)" "$1"; }
 usage_die() { echo "$1" >&2; exit 2; }
 
+# The logged-in user's real lead state dir, from passwd ($HOME can be faked by tests).
+real_state_root() {
+  local home
+  home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)" || true
+  if [[ -z "$home" ]]; then
+    home="$(eval echo "~$(id -un)")"
+  fi
+  realpath -m -- "$home/.pi/agent/state"
+}
+
+# guard_state_write PATH: refuse a state write into the real state dir during a test run.
+# Mirrors lib/statepath.py guard_write; returns 1 with one stderr line so callers can fail the command.
+guard_state_write() {
+  local path="$1" root target
+  [[ "${PI_LEAD_TEST:-}" == 1 ]] || return 0
+  root="$(real_state_root)"
+  target="$(realpath -m -- "$path")"
+  if [[ "$target" == "$root" || "$target" == "$root"/* ]]; then
+    echo "refuse: test run (PI_LEAD_TEST=1) tried to write the real state dir: $path; point WORKTREE_WATCHERS_DIR, LEDGER_DIR, LEAD_PLANS_DIR, LEAD_REVIEWS_DIR, LEAD_LESSONS_DIR at a temp dir" >&2
+    return 1
+  fi
+  return 0
+}
+
 LEAD_MATCH_JQ='.lead.terminal == $p or .lead.cwd == $c'
 
 matches_lead() {
@@ -108,6 +132,7 @@ write_worker_state() {
   local group="${8:-}" next="${9:-}" ledger_project="${10:-}"
   local dir tmp
   dir="$(state_dir)"
+  guard_state_write "${dir}/${slug}.json" || return 1
   mkdir -p "$dir"
   tmp="${dir}/.${slug}.json.$$"
   jq -n --arg slug "$slug" --arg terminal "$terminal" --arg wt "$wt" \
@@ -335,6 +360,7 @@ adopt_workers() {
   [[ "$lead" =~ $LOCAL_TERMINAL_RE && -n "$cwd" ]] || return 0
   dir="$(state_dir)"
   [[ -d "$dir" ]] || return 0
+  guard_state_write "$dir" || return 1
   want="$(realpath -m -- "$cwd")"
   seen_dir="$(inbox_seen_dir)"
   for f in "$dir"/*.json; do
@@ -381,8 +407,10 @@ clean_slug_state() {
   local slug="$1" dir seen tmp f
   validate_slug "$slug"
   dir="$(state_dir)"
+  guard_state_write "$dir" || return 1
   rm -f -- "$(inbox_file "$slug")" "$dir/status/$slug.json" "$dir/notified/$slug.json"
   seen="$(inbox_seen_dir)"
+  guard_state_write "$seen" || return 1
   if [[ -d "$seen" && ! -L "$seen" ]]; then
     for f in "$seen"/*.json; do
       [[ -f "$f" && ! -L "$f" ]] || continue

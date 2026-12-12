@@ -3,6 +3,7 @@
 Run: cd tests && timeout 120 python3 -m unittest -v
 Uses a fake `hc` (tests/bin/hc) and a temp state dir; never touches real terminals.
 """
+import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import importlib.util
 import json
 import os

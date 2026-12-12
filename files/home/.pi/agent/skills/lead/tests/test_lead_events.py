@@ -3,6 +3,7 @@
 Run: cd tests && timeout 120 python3 -m unittest test_lead_events -v
 Temp state dir (WORKTREE_WATCHERS_DIR) and ledger dir (LEDGER_DIR); never touches real terminals.
 """
+import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import dataclasses
 import importlib.util
 import json

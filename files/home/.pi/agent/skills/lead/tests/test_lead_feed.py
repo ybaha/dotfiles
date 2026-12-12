@@ -1,4 +1,5 @@
 """Tests for lead feed.sh and ensure_feed. Never contact real hc terminals."""
+import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import json
 import os
 import re

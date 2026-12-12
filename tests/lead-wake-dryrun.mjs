@@ -9,6 +9,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
+// Test isolation: a test must never write the founder's real ~/.pi/agent/state.
+process.env.PI_LEAD_TEST = "1";
+process.env.WORKTREE_WATCHERS_DIR ??= mkdtempSync(join(tmpdir(), "lead-test-watchers-"));
+process.env.LEDGER_DIR ??= mkdtempSync(join(tmpdir(), "lead-test-ledger-"));
 const scripts = join(here, "../files/home/.pi/agent/skills/lead/scripts");
 const lib = join(here, "../files/home/.pi/agent/skills/lead/lib");
 const base = mkdtempSync(join(tmpdir(), "lead-wake-dryrun-"));

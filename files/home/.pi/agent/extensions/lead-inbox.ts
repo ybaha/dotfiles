@@ -18,6 +18,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -946,7 +947,38 @@ export function wakeStartedAt(reason: string | undefined, persisted: number | nu
 	return Math.max(lastWakeAt ?? 0, now - WAKE.catchUpSec);
 }
 
+/** The founder's real state root, from the passwd entry: tests fake HOME. */
+function realStateRoot(): string {
+	const root = resolve(userInfo().homedir, ".pi", "agent", "state");
+	try {
+		return realpathSync(root);
+	} catch {
+		return root;
+	}
+}
+
+/**
+ * Refuse a state write into the real `~/.pi/agent/state` while a test run is active
+ * (PI_LEAD_TEST=1), mirroring `lib/statepath.py` `guard_write`.
+ */
+export function assertTestSafe(path: string): void {
+	if (process.env.PI_LEAD_TEST !== "1") return;
+	const root = realStateRoot();
+	let target: string;
+	try {
+		target = realpathSync(path);
+	} catch {
+		target = resolve(path);
+	}
+	if (target === root || target.startsWith(`${root}/`)) {
+		throw new Error(
+			`refuse: test run (PI_LEAD_TEST=1) tried to write the real state dir: ${path}; point WORKTREE_WATCHERS_DIR, LEDGER_DIR, LEAD_PLANS_DIR, LEAD_REVIEWS_DIR, LEAD_LESSONS_DIR at a temp dir`,
+		);
+	}
+}
+
 function writeJsonAtomic(path: string, data: unknown): void {
+	assertTestSafe(path);
 	mkdirSync(dirname(path), { recursive: true });
 	const tmp = `${path}.${process.pid}.tmp`;
 	writeFileSync(tmp, JSON.stringify(data));

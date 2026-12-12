@@ -117,6 +117,7 @@ git -C "$REPO" worktree add -b "worktree/${SLUG}" "$WT_PATH" "$BASE"
 WORKSPACE_ID="$SLUG"
 
 SETUP_LOG_DIR="$HOME/.pi/agent/state/worktree-setup"
+guard_state_write "$SETUP_LOG_DIR" || exit 1
 mkdir -p "$SETUP_LOG_DIR"
 chmod 700 "$SETUP_LOG_DIR" 2>/dev/null || true
 SETUP_LOG="$SETUP_LOG_DIR/${SLUG}.log"

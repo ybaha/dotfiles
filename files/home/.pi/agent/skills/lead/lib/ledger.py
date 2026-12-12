@@ -13,6 +13,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import statepath  # noqa: E402
+
 KINDS = frozenset({"need", "only-you", "decided", "running", "parked"})
 STATUSES = frozenset({"open", "done", "undone", "answered"})
 TEXT_MAX = 300
@@ -126,6 +129,7 @@ def load_doc(path: Path, project: str) -> dict[str, Any]:
 
 
 def save_doc(path: Path, doc: dict[str, Any]) -> None:
+    statepath.guard_write(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     doc["updated_at"] = now()
     payload = json.dumps(doc, separators=(",", ":")) + "\n"
@@ -143,6 +147,7 @@ def lock_path(ledger: Path, project: str) -> Path:
 
 
 def with_lock(ledger: Path, project: str, exclusive: bool, fn):
+    statepath.guard_write(ledger)
     ledger.mkdir(mode=0o700, parents=True, exist_ok=True)
     lp = lock_path(ledger, project)
     with lp.open("a+", encoding="utf-8") as lf:
@@ -621,6 +626,14 @@ def parse_argv(argv: list[str]) -> tuple[str | None, list[str]]:
 
 
 def main(argv: list[str] | None = None) -> None:
+    try:
+        dispatch(argv)
+    except OSError as err:
+        # StateGuardError and filesystem errors: one line, never a traceback.
+        die(f"error: {err}")
+
+
+def dispatch(argv: list[str] | None = None) -> None:
     argv = argv if argv is not None else sys.argv[1:]
     project, rest = parse_argv(argv)
     if not rest or rest[0] in ("-h", "--help") or (len(rest) == 1 and rest[0] == "help"):

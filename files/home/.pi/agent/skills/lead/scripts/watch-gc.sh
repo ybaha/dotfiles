@@ -63,6 +63,7 @@ for pf in "$PID_DIR"/*.pid; do
   printf '%-16s pid=%-8s %-8s %s\n' "$slug" "$pid" "$flag" "${reason:-live}"
 
   if [[ "$KILL" == true && "$flag" == orphan ]]; then
+    guard_state_write "$pf"
     if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && watch_py_cmdline_ok "$pid" "$slug"; then
       kill "$pid" 2>/dev/null || true
     fi

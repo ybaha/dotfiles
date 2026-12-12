@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import events  # noqa: E402
+import statepath  # noqa: E402
 
 HELP = """usage: report.sh KIND "one line" [--slug S]   (run exactly one of done/need/failed last)
   done "what you finished"                          lead is told; you are finished
@@ -123,6 +124,7 @@ def find_slug(root: Path, cwd: Path) -> str:
 
 def write_marker(root: Path, slug: str, raw: dict[str, object]) -> None:
     """Authoritative done marker (silences the watcher's exited/stall for this worker)."""
+    statepath.guard_write(root)
     directory = root / "done"
     if directory.is_symlink():
         raise OSError(f"refuse: symlinked marker directory {directory}")

@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # Dry-run tests only: no worktree or terminal is created.
 set -uo pipefail
+# Test isolation: a test must never write the founder's real ~/.pi/agent/state.
+LEAD_TEST_TMP="$(mktemp -d)"
+trap 'rm -rf "$LEAD_TEST_TMP"' EXIT
+export PI_LEAD_TEST=1
+export LEAD_VERIFY_AUTO=0
+export WORKTREE_WATCHERS_DIR="${WORKTREE_WATCHERS_DIR:-$LEAD_TEST_TMP/worktree-watchers}"
+export LEDGER_DIR="${LEDGER_DIR:-$LEAD_TEST_TMP/ledger}"
+export LEAD_PLANS_DIR="${LEAD_PLANS_DIR:-$LEAD_TEST_TMP/plans}"
+export LEAD_REVIEWS_DIR="${LEAD_REVIEWS_DIR:-$LEAD_TEST_TMP/reviews}"
+export LEAD_LESSONS_DIR="${LEAD_LESSONS_DIR:-$LEAD_TEST_TMP/lessons}"
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)/spawn.sh"
 B="$(mktemp)"; echo brief >"$B"
 fail=0

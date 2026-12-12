@@ -2,6 +2,7 @@
 
 Run: cd tests && timeout 120 python3 -m unittest -v test_lead_where
 """
+import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import json
 import os
 import subprocess

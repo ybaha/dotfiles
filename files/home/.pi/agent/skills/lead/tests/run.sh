@@ -9,6 +9,24 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL="$(cd "$HERE/.." && pwd)"
 SCRIPTS="$SKILL/scripts"
 
+# Test isolation: no suite may write the founder's real ~/.pi/agent/state (PI_LEAD_TEST guards it)
+# and auto-verify stays off. One temp dir holds every state dir for the whole run.
+LEAD_TEST_TMP="$(mktemp -d)"
+trap 'rm -rf "$LEAD_TEST_TMP"' EXIT
+export PI_LEAD_TEST=1
+export LEAD_VERIFY_AUTO=0
+export WORKTREE_WATCHERS_DIR="$LEAD_TEST_TMP/worktree-watchers"
+export LEDGER_DIR="$LEAD_TEST_TMP/ledger"
+export LEAD_PLANS_DIR="$LEAD_TEST_TMP/plans"
+export LEAD_REVIEWS_DIR="$LEAD_TEST_TMP/reviews"
+export LEAD_LESSONS_DIR="$LEAD_TEST_TMP/lessons"
+mkdir -p "$WORKTREE_WATCHERS_DIR" "$LEDGER_DIR" "$LEAD_PLANS_DIR" "$LEAD_REVIEWS_DIR" "$LEAD_LESSONS_DIR"
+
+# The founder's real state dir must be identical before and after the suites.
+SNAPSHOT_BEFORE="$LEAD_TEST_TMP/real-state-before"
+SNAPSHOT_AFTER="$LEAD_TEST_TMP/real-state-after"
+python3 "$HERE/snapshot_state.py" "$SNAPSHOT_BEFORE" || echo "WARN: could not snapshot the real state dir" >&2
+
 # Pre-existing failures on master, reported as "known" only when the failure matches exactly.
 # Format: <suite>|<expected failure>. Python suites must end with "(<expected>)" in the
 # unittest summary; shell suites must print exactly one "FAIL: " line, starting with <expected>.
@@ -32,6 +50,23 @@ FAILED=0
 KNOWN_N=0
 OUT=""
 RC=0
+
+# Report the snapshot suite: the one line run.sh prints for the real state dir check.
+report_real_state() {
+  if ! python3 "$HERE/snapshot_state.py" "$SNAPSHOT_AFTER"; then
+    printf 'FAIL real-state untouched (could not snapshot the real state dir)\n'
+    FAILED=$((FAILED + 1))
+    return
+  fi
+  if OUT="$(python3 "$HERE/snapshot_state.py" --compare "$SNAPSHOT_BEFORE" "$SNAPSHOT_AFTER")"; then
+    printf 'ok   real-state untouched\n'
+    OK=$((OK + 1))
+    return
+  fi
+  printf 'FAIL real-state untouched (a live lead may have written it; re-run to confirm)\n'
+  sed 's/^/     /' <<<"$OUT"
+  FAILED=$((FAILED + 1))
+}
 
 run_in() { # DIR CMD... : capture combined output and exit status of CMD in DIR
   local dir="$1"
@@ -113,6 +148,9 @@ else
   run_in "$ROOT" timeout 300 node --test "${node_files[@]}"
   report "node lead-*.test.mjs"
 fi
+
+# --- the founder's real state dir must be untouched by every suite above ---
+report_real_state
 
 printf '%d ok, %d failed, %d known\n' "$OK" "$FAILED" "$KNOWN_N"
 [[ "$FAILED" -eq 0 ]]

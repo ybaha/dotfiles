@@ -27,6 +27,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import statepath  # noqa: E402
+
 VERSION: Final = 1
 
 
@@ -302,6 +305,7 @@ def state_dir() -> Path:
 
 
 def _write_line(path: Path, data: Mapping[str, object]) -> None:
+    statepath.guard_write(path)
     directory = path.parent
     if directory.is_symlink() or path.is_symlink():
         raise OSError(f"refuse: symlinked inbox path {path}")

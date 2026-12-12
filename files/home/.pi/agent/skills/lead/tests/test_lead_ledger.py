@@ -1,6 +1,7 @@
 """Tests for lead ledger CLI (ledger.sh)."""
 from __future__ import annotations
 
+import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import json
 import os
 import subprocess

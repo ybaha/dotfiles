@@ -24,7 +24,7 @@ wrappers below; nothing outside this skill calls them by path.
 - `qa-slot.sh` — run a command while holding one of N flock slots, so browser/e2e runs never overlap.
 - `pick-model.sh` — print the model for a role from `roles.conf`, with the OpenCode Go quota fallback.
 - `reap-orphans.sh` — dry-run (or `--kill`) terminals whose worktree folder is gone.
-- `lib.sh` — sourced bash helpers (state dirs, worker state, inbox append, feed, adopt); keeps `watch.py`'s path.
+- `lib.sh` — sourced bash helpers (state dirs, worker state, inbox append, feed, adopt, `guard_state_write`); keeps `watch.py`'s path.
 - `watch.py` — the completion watcher itself: `hc events`, stall watchdog, typed inbox events, `remind notify`.
 
 ## Library (`lib/`, python)
@@ -33,6 +33,7 @@ wrappers below; nothing outside this skill calls them by path.
 - `ledger.py` — per-project ledger document: flocked atomic JSON, numeric ids, `ls --json` for other tools.
 - `report.py` — worker report CLI behind `report.sh`: detects slug/lead/git counts and writes the done marker.
 - `where.py` — catch-up view behind `where.sh`: workers, ledger, unread events, next actions.
+- `statepath.py` — the state guard: `guard_write` raises `StateGuardError` when a test run (`PI_LEAD_TEST=1`) would write the real `~/.pi/agent/state`; `real_state_root()` comes from passwd, not `$HOME`.
 
 ## Templates (`templates/`)
 
@@ -53,4 +54,7 @@ wrappers below; nothing outside this skill calls them by path.
 
 ## Tests (`tests/`)
 
-- `run.sh` — the one entry point: every python suite, every shell suite, `bash -n` on `scripts/*.sh`, and the node `lead-*.test.mjs` suites from the repo checkout. `--quick` skips `test_hc_watch`.
+- `run.sh` — the one entry point: every python suite, every shell suite, `bash -n` on `scripts/*.sh`, and the node `lead-*.test.mjs` suites from the repo checkout. `--quick` skips `test_hc_watch`. It exports `PI_LEAD_TEST=1` with every state dir under one temp dir, and ends with `real-state untouched`.
+- `_isolate.py` — imported first by every python suite: marks the run as a test and points `WORKTREE_WATCHERS_DIR`, `LEDGER_DIR` and the `LEAD_*_DIR` vars at one temp dir.
+- `snapshot_state.py` — writes/compares path+mtime+size of the real `ledger/ plans/ reviews/ lessons/` and `worktree-watchers/*.json`; proves no suite touched them.
+- `test_state_guard.py` — the guard refuses the real state dir from python, `lib.sh` and the `events.py emit` CLI, and permits temp paths.
