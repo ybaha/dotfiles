@@ -8,11 +8,15 @@ import os
 import re
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from activity import helpers_active  # noqa: E402  (lib/activity.py: shared with watch.py)
+import plan  # noqa: E402  (lib/plan.py: the plans of this project)
+import verify  # noqa: E402  (lib/verify.py: did a finished worker's work pass?)
 
 try:
     from typing import Any
@@ -26,6 +30,13 @@ SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 REG_FILE_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*\.json$")
 FS = "\x1f"
 USAGE = "Usage: where.sh [--project P] [--max-lines N]"
+VERIFIED_HEADER = "VERIFIED, WAITING FOR MERGE"
+UNVERIFIED_HEADER = "DONE, UNVERIFIED"
+DONE_AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+MINUTE = 60
+HOUR = 60 * MINUTE
+DAY = 24 * HOUR
+VERIFY_PART = {"running": "verifying", "none": "not verified", "stale": "stale verify"}
 
 
 def die(msg: str) -> None:
@@ -61,6 +72,109 @@ def slug_list_line(prefix: str, slugs: list[str]) -> str:
     if len(slugs) <= 5:
         return f"{prefix} {join_by(', ', slugs)}"
     return f"{prefix} {join_by(', ', slugs[:5])}, +{len(slugs) - 5}"
+
+
+def done_age_seconds(path: Path, now: float) -> float | None:
+    """Seconds since the done marker's ``at``; None when the marker or its stamp is unreadable."""
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    at = raw.get("at") if isinstance(raw, dict) else None
+    if not isinstance(at, str):
+        return None
+    try:
+        stamped = datetime.strptime(at, DONE_AT_FORMAT).replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+    return max(0.0, now - stamped)
+
+
+def format_age(seconds: float | None) -> str:
+    """``40m`` under an hour, ``2h`` under two days, else ``2d``; unknown omits the age."""
+    if seconds is None:
+        return ""
+    if seconds < HOUR:
+        return f"{int(seconds // MINUTE)}m"
+    if seconds < 2 * DAY:
+        return f"{int(seconds // HOUR)}h"
+    return f"{int(seconds // DAY)}d"
+
+
+def age_order(seconds: float | None) -> tuple[int, float]:
+    """Sort key: oldest first, a worker without a readable stamp last."""
+    return (1, 0.0) if seconds is None else (0, -seconds)
+
+
+def entry_line(slug: str, parts: list[str], age: str) -> str:
+    if age:
+        parts = [*parts, age]
+    return f"{slug} ({join_by(', ', parts)})"
+
+
+def verify_part(root: Path, slug: str, vstatus: str) -> str:
+    """The one word that says why a finished worker does not count as verified."""
+    if vstatus == "failed":
+        result = verify.load_result(root, slug)
+        if result is not None and result.reasons:
+            return f"verify failed: {trim50(result.reasons[0])}"
+        return "verify failed"
+    return VERIFY_PART.get(vstatus, "not verified")
+
+
+def format_plan_line(name: str, counts: dict[str, int]) -> str:
+    total = counts["total"]
+    if total and counts["verified"] == total:
+        return f"PLAN {name}: complete ({total}/{total})"
+    parts = [f"{counts['verified']}/{total} verified"]
+    for key in ("running", "ready", "blocked"):
+        if counts[key]:
+            parts.append(f"{counts[key]} {key}")
+    line = f"PLAN {name}: {join_by(', ', parts)}"
+    if counts["ready"]:
+        line += f" (plan.sh next {name})"
+    return line
+
+
+def plan_lines(project: str, root: Path) -> list[str]:
+    """One line per plan of this project; statuses are recomputed in memory, never saved."""
+    try:
+        directory = plan.plans_dir() / plan.project_dir(project)
+    except plan.UsageError:
+        return []
+    lines: list[str] = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            loaded = plan.refresh(plan.load(path), root)
+        except (plan.PlanError, OSError):
+            lines.append(f"PLAN {path.name}: unreadable")
+            continue
+        lines.append(format_plan_line(loaded.name, plan.summary(loaded)))
+    return lines
+
+
+def parked_fix_part(fix: object) -> str | None:
+    """``4 rounds; revert or re-scope`` for a parked fix loop, None for every other worker."""
+    if not isinstance(fix, dict) or fix.get("parked") is not True:
+        return None
+    rounds = fix.get("round")
+    if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 0:
+        return f"{rounds} rounds; revert or re-scope"
+    return "revert or re-scope"
+
+
+def left_its_spawn(base_sha: str, head: str, has_done: bool) -> bool:
+    """A branch tip equal to the state's ``baseSha`` is a fresh spawn, not a merge.
+
+    ``spawn.sh`` creates ``worktree/<slug>`` at the base sha, so an untouched worker is an
+    ancestor of the base branch and would otherwise look merged. Without both shas the
+    comparison proves nothing, and a done marker is what makes a branch finished.
+    """
+    if has_done:
+        return True
+    return bool(base_sha and head and base_sha != head)
 
 
 def state_dir() -> Path:
@@ -261,9 +375,29 @@ def cap_section(header: str, entries: list[str], cap: int) -> tuple[list[str], i
         return lines, 0
     show = entries[: cap - 1]
     hidden = len(entries) - len(show)
+    if not show:
+        return [f"{header}: +{hidden} more (ledger.sh render)"], hidden
     lines = [f"{header}: {show[0]}"]
     lines.extend(f"  {e}" for e in show[1:])
     lines.append(f"  +{hidden} more (ledger.sh render)")
+    return lines, hidden
+
+
+def render_ready_pair(verified: list[str], merged_line: str, unverified: list[str], cap: int) -> tuple[list[str], int]:
+    """The two sections that replaced READY TO SHIP: verified first, so it keeps its lines."""
+    lines: list[str] = []
+    hidden = 0
+    if verified:
+        entries = verified + ([merged_line] if merged_line else [])
+        block, lost = cap_section(VERIFIED_HEADER, entries, cap)
+        lines.extend(block)
+        hidden += lost
+    elif merged_line:
+        lines.append(merged_line)
+    if unverified:
+        block, lost = cap_section(UNVERIFIED_HEADER, unverified, cap)
+        lines.extend(block)
+        hidden += lost
     return lines, hidden
 
 
@@ -395,6 +529,29 @@ def git_ahead_count(wt: str, repo: str, base: str, slug: str, cache: RepoBranchC
     return 0
 
 
+def branch_head_sha(repo: str, wt: str, base: str, slug: str, cache: RepoBranchCache) -> str:
+    """Tip of ``worktree/<slug>`` in the repo, else the worktree's HEAD; "" when unknown."""
+    br = f"worktree/{slug}"
+    try:
+        if repo and Path(repo).is_dir() and cache.has_worktree_branch(repo, base, slug):
+            return subprocess.check_output(
+                ["git", "-C", repo, "rev-parse", "--verify", br],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=GIT_ENV,
+            ).strip()
+        if wt and Path(wt).is_dir():
+            return subprocess.check_output(
+                ["git", "-C", wt, "rev-parse", "--verify", "HEAD"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=GIT_ENV,
+            ).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        pass
+    return ""
+
+
 def worktree_dirty(wt: str) -> bool:
     if not wt or not Path(wt).is_dir():
         return False
@@ -422,14 +579,6 @@ def format_need_line(item_id: int, text: str, rec: str = "") -> str:
     if rec:
         return f"#{item_id} {text} (rec: {trim50(rec)})"
     return f"#{item_id} {text}"
-
-
-def format_ready_line(parts: list[str]) -> list[str]:
-    if not parts:
-        return []
-    if len(parts) <= 6:
-        return [f"READY TO SHIP: {join_by(', ', parts)}"]
-    return [f"READY TO SHIP: {join_by(', ', parts[:6])}, +{len(parts) - 6} more"]
 
 
 def run_cmd_lines(cmd: list[str], timeout_s: int) -> list[str]:
@@ -472,7 +621,10 @@ def main() -> None:
                 ledger_newest = v
 
     needs_ledger: list[tuple[int, int, str]] = []
-    ready_parts: list[str] = []
+    verified_parts: list[tuple[tuple[int, float], str]] = []
+    unverified_parts: list[tuple[tuple[int, float], str]] = []
+    merged_clean_slugs: list[str] = []
+    parked_fix_parts: list[str] = []
     running_worker_slugs: list[str] = []
     running_idle_slugs: list[str] = []
     running_ledger: list[tuple[int, str]] = []
@@ -544,15 +696,17 @@ def main() -> None:
             done_path = done_marker_file(slug, root)
             has_done = done_path.is_file() and not done_path.is_symlink()
 
-            need_ahead = need_dirty = False
+            need_ahead = need_dirty = need_head = False
             if has_branch and not merged:
                 if has_done:
-                    need_ahead = need_dirty = True
+                    need_ahead = need_dirty = need_head = True
                 if not live or hc_state == "finished":
                     if not has_done:
                         need_ahead = True
                 if hc_status in ("idle", "done") and not has_done:
                     need_ahead = True
+            if merged and live and has_branch:
+                need_dirty = need_head = True
 
             row = {
                 "slug": slug,
@@ -565,33 +719,48 @@ def main() -> None:
                 "wt": wt,
                 "repo": repo,
                 "base": base,
+                "base_sha": data.get("baseSha") if isinstance(data.get("baseSha"), str) else "",
+                "fix": data.get("fix"),
                 "ahead": 0,
                 "dirty": 0,
+                "head": "",
             }
             worker_rows.append(row)
-            if need_ahead or need_dirty:
-                git_jobs.append({"row": row, "need_ahead": need_ahead, "need_dirty": need_dirty})
+            if need_ahead or need_dirty or need_head:
+                git_jobs.append(
+                    {
+                        "row": row,
+                        "need_ahead": need_ahead,
+                        "need_dirty": need_dirty,
+                        "need_head": need_head,
+                    }
+                )
 
-    ahead_dirty: dict[str, tuple[int, int]] = {}
+    ahead_dirty: dict[str, tuple[int, int, str]] = {}
 
-    def _git_task(job: dict) -> tuple[str, int, int]:
+    def _git_task(job: dict) -> tuple[str, int, int, str]:
         row = job["row"]
         slug = row["slug"]
         a = git_ahead_count(row["wt"], row["repo"], row["base"], slug, cache) if job["need_ahead"] else 0
         d = 1 if job["need_dirty"] and worktree_dirty(row["wt"]) else 0
-        return slug, a, d
+        h = ""
+        if job["need_head"]:
+            h = branch_head_sha(row["repo"], row["wt"], row["base"], slug, cache)
+        return slug, a, d, h
 
     if git_jobs:
         with ThreadPoolExecutor(max_workers=8) as ex:
             futs = [ex.submit(_git_task, j) for j in git_jobs]
             for fut in as_completed(futs):
-                slug, a, d = fut.result()
-                ahead_dirty[slug] = (a, d)
+                slug, a, d, h = fut.result()
+                ahead_dirty[slug] = (a, d, h)
+
+    now = time.time()
 
     for row in worker_rows:
         slug = row["slug"]
         if slug in ahead_dirty:
-            row["ahead"], row["dirty"] = ahead_dirty[slug]
+            row["ahead"], row["dirty"], row["head"] = ahead_dirty[slug]
         hc_status = row["hc_status"]
         hc_state = row["hc_state"]
         live = row["live"]
@@ -600,6 +769,11 @@ def main() -> None:
         has_done = row["has_done"]
         ahead = row["ahead"]
         dirty = row["dirty"]
+        head = row["head"]
+
+        fix_part = parked_fix_part(row["fix"])
+        if fix_part is not None:
+            parked_fix_parts.append(f"{slug} ({fix_part})")
 
         if hc_status == "error":
             error_slugs.append(slug)
@@ -611,11 +785,17 @@ def main() -> None:
             exited_slugs.append(slug)
 
         if has_done and not merged and has_branch and ahead > 0:
-            part = f"{slug} ({ahead} ahead"
-            if dirty:
-                part += ", dirty"
-            part += ")"
-            ready_parts.append(part)
+            age_seconds = done_age_seconds(done_marker_file(slug, root), now)
+            age = format_age(age_seconds)
+            vstatus = verify.status(root, slug, head or None)
+            if vstatus == "verified":
+                parts = [f"{ahead} ahead"] + (["dirty"] if dirty else [])
+                verified_parts.append((age_order(age_seconds), entry_line(slug, parts, age)))
+            else:
+                entry = entry_line(slug, [verify_part(root, slug, vstatus)], age)
+                unverified_parts.append((age_order(age_seconds), entry))
+        if live and merged and has_branch and not dirty and left_its_spawn(row["base_sha"], head, has_done):
+            merged_clean_slugs.append(slug)
 
         if hc_status == "working":
             running_worker_slugs.append(slug)
@@ -637,6 +817,10 @@ def main() -> None:
             worker_need_lines.append(line)
     if exited_slugs:
         line = slug_list_line("exited without a report:", exited_slugs)
+        if line:
+            worker_need_lines.append(line)
+    if parked_fix_parts:
+        line = slug_list_line("fix loop parked:", parked_fix_parts)
         if line:
             worker_need_lines.append(line)
 
@@ -665,20 +849,20 @@ def main() -> None:
     running_ledger.sort(key=lambda x: x[0])
     parked_ledger.sort(key=lambda x: x[0])
 
+    verified_entries = [entry for _, entry in sorted(verified_parts)]
+    unverified_entries = [entry for _, entry in sorted(unverified_parts)]
+    merged_line = ""
+    if merged_clean_slugs:
+        merged_line = slug_list_line("merged and clean:", merged_clean_slugs) + " → /skill:close-all"
+
     running_entries: list[str] = []
     worker_bits = list(running_worker_slugs) + list(running_idle_slugs)
     if worker_bits:
         running_entries.append(join_by(", ", worker_bits))
     running_entries.extend(ln for _, ln in running_ledger)
+    running_entries.extend(plan_lines(proj, root))
+    running_entries.extend(preview_lines)
     running_entries.extend(reminder_lines)
-
-    ready_entries: list[str] = []
-    if ready_parts:
-        if len(ready_parts) <= 6:
-            ready_entries.append(join_by(", ", ready_parts))
-        else:
-            ready_entries.append(f"{join_by(', ', ready_parts[:6])}, +{len(ready_parts) - 6} more")
-    ready_entries.extend(preview_lines[: max(0, SECTION_CAPS_DEFAULT["ready"] - len(ready_entries))])
 
     parked_entries = [ln for _, ln in parked_ledger]
 
@@ -697,7 +881,9 @@ def main() -> None:
     has_any = bool(
         ledger_need_entries
         or worker_need_lines
-        or ready_entries
+        or verified_entries
+        or merged_line
+        or unverified_entries
         or running_entries
         or parked_entries
         or decided_items
@@ -723,12 +909,12 @@ def main() -> None:
     elif ledger_need_entries or worker_need_lines:
         dropped_total += len(ledger_need_entries) + len(worker_need_lines)
 
-    if caps["ready"] and ready_entries:
-        ready_block, hidden = cap_section("READY TO SHIP", ready_entries, caps["ready"])
+    if caps["ready"] and (verified_entries or merged_line or unverified_entries):
+        pair_lines, hidden = render_ready_pair(verified_entries, merged_line, unverified_entries, caps["ready"])
         dropped_total += hidden
-        body.extend(ready_block)
-    elif ready_entries:
-        dropped_total += len(ready_entries)
+        body.extend(pair_lines)
+    elif verified_entries or merged_line or unverified_entries:
+        dropped_total += len(verified_entries) + len(unverified_entries) + (1 if merged_line else 0)
 
     if caps["running"] and running_entries:
         run_block, hidden = cap_section("RUNNING", running_entries, caps["running"])
@@ -753,8 +939,12 @@ def main() -> None:
         body.append(f"+{dropped_total} more, run ledger.sh render")
     if stale_kept and len(body) < max_lines:
         body.append(stale_kept)
+    if len(body) > max_lines:
+        # The two ready sections can add a line each over the budget: cut from the tail and
+        # leave one note that says where the rest is.
+        body = body[: max_lines - 1] + [f"+{len(body) - max_lines + 1} more, run ledger.sh render"]
 
-    for line in body[:max_lines]:
+    for line in body:
         print(line)
 
 

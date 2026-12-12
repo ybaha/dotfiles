@@ -6,14 +6,19 @@ import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / 'scripts'
 FAKE_HC_BIN = HERE / 'bin'
 LEAD = 't1'
+
+sys.path.insert(0, str(HERE.parent / 'lib'))
+import verify  # noqa: E402  (the result format where.py reads; write tests through it)
 
 
 class WhereTests(unittest.TestCase):
@@ -24,6 +29,8 @@ class WhereTests(unittest.TestCase):
         self.root.mkdir()
         self.ledger = Path(self.tmp.name) / 'ledger'
         self.ledger.mkdir()
+        self.plans = Path(self.tmp.name) / 'plans'
+        self.plans.mkdir()
         self.fake = Path(self.tmp.name) / 'fake'
         self.fake.mkdir()
         self.repo = Path(self.tmp.name) / 'myproj'
@@ -33,6 +40,7 @@ class WhereTests(unittest.TestCase):
             'FAKE_HC_DIR': str(self.fake),
             'WORKTREE_WATCHERS_DIR': str(self.root),
             'LEDGER_DIR': str(self.ledger),
+            'LEAD_PLANS_DIR': str(self.plans),
             'HC_TERMINAL_ID': LEAD,
             'PATH': f'{FAKE_HC_BIN}:{os.environ["PATH"]}',
         }
@@ -48,15 +56,62 @@ class WhereTests(unittest.TestCase):
     def flush_hc(self):
         (self.fake / 'state.json').write_text(json.dumps({'terminals': self.terms, 'events': []}))
 
-    def worker(self, slug, addr, status='idle', wt=None, lead_terminal=LEAD, lead_cwd=None, repo=None):
+    def worker(self, slug, addr, status='idle', wt=None, lead_terminal=LEAD, lead_cwd=None, repo=None,
+               base_sha=None, fix=None):
         lead_cwd = lead_cwd or str(self.repo)
         repo = repo or str(self.repo)
         self.terms[addr] = {'name': slug, 'status': status, 'state': 'live', 'status_ms': 0}
-        (self.root / f'{slug}.json').write_text(json.dumps({
+        state = {
             'slug': slug, 'terminal': addr, 'worktreePath': str(wt) if wt else None,
             'repoRoot': repo, 'base': 'master',
-            'lead': {'terminal': lead_terminal, 'cwd': lead_cwd}}))
+            'lead': {'terminal': lead_terminal, 'cwd': lead_cwd}}
+        if base_sha:
+            state['baseSha'] = base_sha
+        if fix is not None:
+            state['fix'] = fix
+        (self.root / f'{slug}.json').write_text(json.dumps(state))
         self.flush_hc()
+
+    def write_done(self, slug, age_s=0):
+        directory = self.root / 'done'
+        directory.mkdir(exist_ok=True)
+        at = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+        (directory / f'{slug}.json').write_text(json.dumps(
+            {'slug': slug, 'sha': '', 'ahead': 0, 'dirty': 0, 'note': '',
+             'at': at.strftime('%Y-%m-%dT%H:%M:%SZ')}))
+
+    def write_verify(self, slug, head='', ok=True, reasons=(), at=0.0):
+        directory = self.root / 'verify'
+        directory.mkdir(exist_ok=True)
+        result = verify.VerifyResult(
+            v=verify.VERSION, slug=slug, ok=ok, at=at, head=head, base='b' * 40, ahead=1, dirty=0,
+            kind='code', limited=False, outside=(), check=None, reasons=tuple(reasons))
+        (directory / f'{slug}.json').write_text(json.dumps(verify.to_dict(result)))
+
+    def write_verifying(self, slug):
+        directory = self.root / 'verify'
+        directory.mkdir(exist_ok=True)
+        (directory / f'{slug}.running').write_text(f'{os.getpid()}\n')
+
+    def write_plan(self, name, tasks, project='myproj', raw=None):
+        directory = self.plans / project
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f'{name}.json'
+        if raw is not None:
+            path.write_text(raw)
+            return path
+        path.write_text(json.dumps({
+            'v': 1, 'project': project, 'name': name, 'repo': str(self.repo),
+            'base': 'master', 'merge_required': False,
+            'tasks': [{'slug': slug, 'brief': f'/tmp/{slug}.md', 'role': 'impl', 'group': None,
+                       'blocked_by': list(deps), 'status': status}
+                      for slug, status, deps in tasks],
+        }))
+        return path
+
+    def branch_head(self, slug):
+        return subprocess.run(['git', '-C', str(self.repo), 'rev-parse', f'worktree/{slug}'],
+                              capture_output=True, text=True, env=self.env, check=True).stdout.strip()
 
     def write_ledger(self, items, project='myproj', next_id=None):
         doc = {
@@ -105,20 +160,125 @@ class WhereTests(unittest.TestCase):
         self.assertIn('worker error: err', out)
         self.assertLess(out.index('NEEDS YOU'), out.index('worker error:'))
 
-    def test_ready_to_ship_done_marker_unmerged(self):
+    def test_done_unverified_done_marker_unmerged(self):
         wt = self.make_wt('ship', ahead=2)
         self.worker('ship', 't2', status='done', wt=wt)
         (self.root / 'done').mkdir(exist_ok=True)
         (self.root / 'done' / 'ship.json').write_text('{}')
         out = self.run_where().stdout
-        self.assertIn('READY TO SHIP: ship (2 ahead)', out)
+        self.assertIn('DONE, UNVERIFIED: ship (not verified)', out)
+        self.assertNotIn('VERIFIED, WAITING FOR MERGE', out)
 
-    def test_ready_omitted_when_merged(self):
+    def test_verified_waiting_for_merge_shows_ahead_and_age(self):
+        wt = self.make_wt('vf', ahead=3)
+        self.worker('vf', 't2', status='done', wt=wt)
+        self.write_done('vf', age_s=2 * 3600)
+        self.write_verify('vf', head=self.branch_head('vf'))
+        out = self.run_where().stdout
+        self.assertIn('VERIFIED, WAITING FOR MERGE: vf (3 ahead, 2h)', out)
+        self.assertNotIn('DONE, UNVERIFIED', out)
+
+    def test_done_unverified_verify_failed_shows_first_reason(self):
+        wt = self.make_wt('bad', ahead=1)
+        self.worker('bad', 't2', status='done', wt=wt)
+        self.write_done('bad', age_s=40 * 60)
+        reason = 'check failed (rc 1): 12 files outside the brief files, fix the globs now'
+        self.write_verify('bad', head=self.branch_head('bad'), ok=False, reasons=(reason, 'second'))
+        out = self.run_where().stdout
+        self.assertIn('DONE, UNVERIFIED: bad (verify failed: ' + reason[:49] + '…, 40m)', out)
+        self.assertNotIn('second', out)
+
+    def test_done_unverified_verifying(self):
+        wt = self.make_wt('ver', ahead=1)
+        self.worker('ver', 't2', status='done', wt=wt)
+        self.write_done('ver', age_s=5 * 60)
+        self.write_verifying('ver')
+        self.assertIn('DONE, UNVERIFIED: ver (verifying, 5m)', self.run_where().stdout)
+
+    def test_done_unverified_not_verified(self):
+        wt = self.make_wt('none', ahead=1)
+        self.worker('none', 't2', status='done', wt=wt)
+        self.write_done('none', age_s=3600)
+        self.assertIn('DONE, UNVERIFIED: none (not verified, 1h)', self.run_where().stdout)
+
+    def test_done_unverified_stale_verify(self):
+        wt = self.make_wt('old', ahead=1)
+        self.worker('old', 't2', status='done', wt=wt)
+        self.write_done('old', age_s=2 * 3600)
+        self.write_verify('old', head='0' * 40)
+        self.assertIn('DONE, UNVERIFIED: old (stale verify, 2h)', self.run_where().stdout)
+
+    def test_done_unverified_oldest_first(self):
+        for slug, age in (('newer', 10 * 60), ('older', 3 * 24 * 3600)):
+            wt = self.make_wt(slug, ahead=1)
+            self.worker(slug, f't-{slug}', status='done', wt=wt)
+            self.write_done(slug, age_s=age)
+            self.write_verify(slug, head=self.branch_head(slug), ok=False, reasons=('nope',))
+        out = self.run_where().stdout
+        self.assertIn('older (verify failed: nope, 3d)', out)
+        self.assertIn('newer (verify failed: nope, 10m)', out)
+        self.assertLess(out.index('older ('), out.index('newer ('))
+
+    def test_merged_and_clean_live_worker_lists_close_all(self):
+        wt = self.make_wt('mc', ahead=1, merged=True)
+        base_sha = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD^1'],
+                                  capture_output=True, text=True, env=self.env,
+                                  check=True).stdout.strip()
+        self.worker('mc', 't2', status='idle', wt=wt, base_sha=base_sha)
+        out = self.run_where().stdout
+        self.assertIn('merged and clean: mc → /skill:close-all', out)
+        self.assertNotIn('VERIFIED, WAITING FOR MERGE', out)
+        self.assertNotIn('DONE, UNVERIFIED', out)
+
+    def test_fresh_worker_at_base_is_not_merged_and_clean(self):
+        """spawn.sh branches at the base sha: an untouched worker only looks merged."""
+        base_sha = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD'],
+                                  capture_output=True, text=True, env=self.env,
+                                  check=True).stdout.strip()
+        subprocess.run(['git', '-C', str(self.repo), 'branch', 'worktree/fresh', base_sha],
+                       check=True, env=self.env, capture_output=True)
+        self.worker('fresh', 't2', status='working', base_sha=base_sha)
+        out = self.run_where().stdout
+        self.assertNotIn('merged and clean', out)
+        self.assertNotIn('close-all', out)
+        self.assertIn('RUNNING: fresh', out)
+
+    def test_plan_line_counts_and_no_hint_without_ready(self):
+        self.worker('b', 't2', status='working')
+        self.write_plan('p', [('a', 'verified', ()), ('b', 'running', ('a',)), ('c', 'pending', ('b',))])
+        out = self.run_where().stdout
+        self.assertIn('PLAN p: 1/3 verified, 1 running, 1 blocked', out)
+        self.assertNotIn('plan.sh next', out)
+
+    def test_plan_line_ready_hint(self):
+        self.write_plan('r', [('a', 'verified', ()), ('b', 'pending', ('a',))])
+        self.assertIn('PLAN r: 1/2 verified, 1 ready (plan.sh next r)', self.run_where().stdout)
+
+    def test_plan_line_complete(self):
+        self.write_plan('q', [('x', 'verified', ()), ('y', 'verified', ('x',))])
+        self.assertIn('PLAN q: complete (2/2)', self.run_where().stdout)
+
+    def test_unreadable_plan_line(self):
+        self.write_plan('broken', [], raw='{not json')
+        self.assertIn('PLAN broken.json: unreadable', self.run_where().stdout)
+
+    def test_parked_fix_loop_in_needs_you(self):
+        wt = self.make_wt('loop', ahead=1)
+        self.worker('loop', 't2', status='idle', wt=wt,
+                    fix={'round': 4, 'parked': True, 'history': []})
+        out = self.run_where().stdout
+        self.assertIn('NEEDS YOU:', out)
+        self.assertIn('fix loop parked: loop (4 rounds; revert or re-scope)', out)
+
+    def test_merged_with_done_marker_lists_close_all(self):
         wt = self.make_wt('gone', ahead=1, merged=True)
         self.worker('gone', 't2', status='done', wt=wt)
         (self.root / 'done').mkdir(exist_ok=True)
         (self.root / 'done' / 'gone.json').write_text('{}')
-        self.assertEqual(self.run_where().stdout.strip(), 'nothing open')
+        out = self.run_where().stdout
+        self.assertIn('merged and clean: gone → /skill:close-all', out)
+        self.assertNotIn('VERIFIED, WAITING FOR MERGE', out)
+        self.assertNotIn('DONE, UNVERIFIED', out)
 
     def test_running_working(self):
         self.worker('run', 't2', status='working')
@@ -257,9 +417,9 @@ class WhereTests(unittest.TestCase):
         (self.root / 'done').mkdir(exist_ok=True)
         (self.root / 'done' / 'r.json').write_text('{}')
         out = self.run_where().stdout
-        idx = {k: out.index(k) for k in ('NEEDS YOU', 'READY TO SHIP', 'RUNNING', 'PARKED', 'DECIDED FOR YOU')}
-        self.assertLess(idx['NEEDS YOU'], idx['READY TO SHIP'])
-        self.assertLess(idx['READY TO SHIP'], idx['RUNNING'])
+        idx = {k: out.index(k) for k in ('NEEDS YOU', 'DONE, UNVERIFIED', 'RUNNING', 'PARKED', 'DECIDED FOR YOU')}
+        self.assertLess(idx['NEEDS YOU'], idx['DONE, UNVERIFIED'])
+        self.assertLess(idx['DONE, UNVERIFIED'], idx['RUNNING'])
         self.assertLess(idx['RUNNING'], idx['PARKED'])
         self.assertLess(idx['PARKED'], idx['DECIDED FOR YOU'])
 
@@ -312,7 +472,8 @@ class WhereTests(unittest.TestCase):
         (self.root / 'done').mkdir(exist_ok=True)
         (self.root / 'done' / 'zship.json').write_text('{}')
         out = self.run_where().stdout
-        self.assertNotIn('READY TO SHIP', out)
+        self.assertNotIn('VERIFIED, WAITING FOR MERGE', out)
+        self.assertNotIn('DONE, UNVERIFIED', out)
 
     def test_many_regs_no_branches_fast_nothing_open(self):
         import time
