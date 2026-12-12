@@ -17,8 +17,8 @@ except ImportError:
     pass  # py3.8
 
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-SCRIPT_DIR = Path(__file__).resolve().parent
-LEDGER_SH = SCRIPT_DIR / "ledger.sh"
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+LEDGER_SH = SCRIPTS_DIR / "ledger.sh"
 SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 REG_FILE_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*\.json$")
 FS = "\x1f"

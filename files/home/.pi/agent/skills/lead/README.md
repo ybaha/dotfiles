@@ -1,0 +1,56 @@
+# Lead skill map
+
+One Pi session plans work, spawns isolated worktree workers and reviews their diffs.
+Rules and flow live in `SKILL.md`; the end-to-end reference is `docs/agent-stack/LEAD.md`.
+
+Public paths in `scripts/` never move; `watch.py` stays in `scripts/` because watcher PIDs are
+validated by its exact path. Python modules live in `lib/` and are imported or exec'd by the
+wrappers below; nothing outside this skill calls them by path.
+
+## Commands (`scripts/`, public and stable)
+
+- `spawn.sh` — create a worktree + labeled hc Pi worker, register state, start the watcher (`--dry-run` prints the plan).
+- `prompt.sh` — send one message from a file or `--text` to a running worker.
+- `status.sh` — full open picture for this lead (`--all`), unread inbox (`--inbox [--peek]`), or adopt orphaned workers (`--adopt`).
+- `where.sh` — catch-up view: workers, ledger sections and next actions (thin wrapper for `lib/where.py`).
+- `ledger.sh` — per-project decision ledger: `add`, `answer`, `park`, `undo`, `done`, `ls` (thin wrapper for `lib/ledger.py`).
+- `report.sh` — worker → lead report, one validated inbox event: `done | need | failed | progress` (wrapper for `lib/report.py`).
+- `report-done.sh` — deprecated shim: `--slug S [--sha X] [--note TEXT]` becomes `report.sh done`.
+- `close.sh` — close an approved worker with checks; keeps worktree and branch (`--force`, `--remove-worktree`).
+- `stop.sh` — stop a worker's Pi process without removing the registration (`SLUG [--grace S]`).
+- `watch.sh` — start the completion watcher for one worker: typed inbox events, never types into the lead.
+- `watch-gc.sh` — list watcher PIDs; stop orphans only, never `pkill`/`killall`.
+- `feed.sh` — read-only live view of one lead's inbox events.
+- `qa-slot.sh` — run a command while holding one of N flock slots, so browser/e2e runs never overlap.
+- `pick-model.sh` — print the model for a role from `roles.conf`, with the OpenCode Go quota fallback.
+- `reap-orphans.sh` — dry-run (or `--kill`) terminals whose worktree folder is gone.
+- `lib.sh` — sourced bash helpers (state dirs, worker state, inbox append, feed, adopt); keeps `watch.py`'s path.
+- `watch.py` — the completion watcher itself: `hc events`, stall watchdog, typed inbox events, `remind notify`.
+
+## Library (`lib/`, python)
+
+- `events.py` — inbox event v1: draft/validate/append (the only inbox writer) and `emit` CLI.
+- `ledger.py` — per-project ledger document: flocked atomic JSON, numeric ids, `ls --json` for other tools.
+- `report.py` — worker report CLI behind `report.sh`: detects slug/lead/git counts and writes the done marker.
+- `where.py` — catch-up view behind `where.sh`: workers, ledger, unread events, next actions.
+
+## Templates (`templates/`)
+
+- `worker-brief.md` — the brief sent to a worker: context, scope, rules, how to report back.
+- `work-order.md` — work-order shape for a slice (`branch`, `files`, `accept`).
+- `review-checklist.md` — lead's review pass before merging a worker's diff.
+- `review-spec.md` — reviewer prompt, spec axis: does the change do exactly its slice.
+- `review-standards.md` — reviewer prompt, standards axis: correctness, typing, errors, tests, conventions.
+- `STATUS.md` — short status block a worker keeps in its worktree.
+
+## Schemas (`schemas/`)
+
+- `inbox-event.v1.json` — the v1 inbox event, shared by `lib/events.py` and `extensions/lead-inbox.ts`.
+
+## Other
+
+- `roles.conf` — role → model map read by `pick-model.sh` and `spawn.sh --role`.
+
+## Tests (`tests/`)
+
+- `run.sh` — the one entry point: every python suite, every shell suite, `bash -n` on `scripts/*.sh`, and the node `lead-*.test.mjs` suites from the repo checkout. `--quick` skips `test_hc_watch`.

@@ -15,9 +15,10 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+LIB = HERE.parent / 'lib'
 SCRIPTS = HERE.parent / 'scripts'
 SCHEMA = HERE.parent / 'schemas' / 'inbox-event.v1.json'
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(LIB))
 import events  # noqa: E402
 
 
@@ -191,7 +192,7 @@ class ReportTests(unittest.TestCase):
         return events.read_inbox(self.root, 'api')
 
     def ledger(self, *args):
-        out = subprocess.run([sys.executable, str(SCRIPTS / 'ledger.py'), '--project', 'proj', *args],
+        out = subprocess.run([sys.executable, str(LIB / 'ledger.py'), '--project', 'proj', *args],
                              env=self.env, capture_output=True, text=True, check=True, timeout=30)
         return out.stdout
 

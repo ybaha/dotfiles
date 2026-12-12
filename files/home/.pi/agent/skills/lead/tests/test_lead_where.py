@@ -1,6 +1,6 @@
 """Tests for where.sh (lead catch-up view).
 
-Run: timeout 120 python3 -m unittest -v tests/test_lead_where.py
+Run: cd tests && timeout 120 python3 -m unittest -v test_lead_where
 """
 import json
 import os
@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SCRIPTS = HERE.parent / 'files/home/.pi/agent/skills/lead/scripts'
-FAKE_HC_BIN = HERE.parent / 'files/home/.pi/agent/skills/lead/tests/bin'
+SCRIPTS = HERE.parent / 'scripts'
+FAKE_HC_BIN = HERE / 'bin'
 LEAD = 't1'
 
 

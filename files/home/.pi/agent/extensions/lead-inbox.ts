@@ -44,7 +44,7 @@ type RawInboxLine = { kind?: string };
 export type LedgerDoc = { items?: Array<{ kind?: string; status?: string; ref?: string }> };
 
 // ---------------------------------------------------------------------------------------------
-// Inbox event v1. Mirrors skills/lead/schemas/inbox-event.v1.json and scripts/events.py
+// Inbox event v1. Mirrors skills/lead/schemas/inbox-event.v1.json and lib/events.py
 // (tests assert the three agree on fields, enums and limits).
 // ---------------------------------------------------------------------------------------------
 

@@ -9,8 +9,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-LEDGER_SH = ROOT / "files/home/.pi/agent/skills/lead/scripts/ledger.sh"
+HERE = Path(__file__).resolve().parent
+LEDGER_SH = HERE.parent / "scripts" / "ledger.sh"
 
 
 class LedgerTests(unittest.TestCase):

@@ -5,7 +5,7 @@ description: Run one lead session that spawns and reviews labeled hc worktree wo
 
 # Lead (worktree workers)
 
-One Pi session plans work, spawns isolated worktree workers, reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts: `~/.pi/agent/skills/lead/scripts/{spawn.sh,prompt.sh,status.sh,where.sh,ledger.sh,stop.sh,watch.sh,close.sh,report.sh,watch-gc.sh}` (`watch.py` is the watcher, `events.py` the typed inbox writer; `tests/` holds their unittests). `/status` = full open picture; `/inbox` = unread worker events only (`status.sh --inbox [--peek]`).
+One Pi session plans work, spawns isolated worktree workers, reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts: `~/.pi/agent/skills/lead/scripts/{spawn.sh,prompt.sh,status.sh,where.sh,ledger.sh,stop.sh,watch.sh,close.sh,report.sh,watch-gc.sh}` (`watch.py` is the watcher and stays in `scripts/`; `lib/` holds the python modules: `events.py` the typed inbox writer, plus `ledger.py`, `report.py`, `where.py`). `tests/run.sh` runs all tests and `README.md` is the file map. `/status` = full open picture; `/inbox` = unread worker events only (`status.sh --inbox [--peek]`).
 
 ## 1. Role
 

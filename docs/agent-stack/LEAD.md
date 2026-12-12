@@ -33,7 +33,7 @@ Nothing is typed into the lead chat. An `exited` event after a done report is si
 
 ## Typed events
 
-One schema, `skills/lead/schemas/inbox-event.v1.json`, shared by `scripts/events.py` (the only inbox writer; `lib.sh inbox_append` and `watch.py` call it) and `extensions/lead-inbox.ts` (`parseEvent`); tests check all three agree. Fields: `v, id, ts, slug, lead, kind, summary (≤200), group, next, question (≤300), options (≤4×60), rec (≤120), only_you, sha, ahead, dirty, source`. Kinds: `done need failed stalled exited idle progress`. Invalid input never reaches `inbox/<slug>.jsonl`; it goes to `inbox/_rejected.jsonl` with the reason. Legacy lines (no `v`) stay readable but never wake.
+One schema, `skills/lead/schemas/inbox-event.v1.json`, shared by `lib/events.py` (the only inbox writer; `lib.sh inbox_append` and `watch.py` call it) and `extensions/lead-inbox.ts` (`parseEvent`); tests check all three agree. Fields: `v, id, ts, slug, lead, kind, summary (≤200), group, next, question (≤300), options (≤4×60), rec (≤120), only_you, sha, ahead, dirty, source`. Kinds: `done need failed stalled exited idle progress`. Invalid input never reaches `inbox/<slug>.jsonl`; it goes to `inbox/_rejected.jsonl` with the reason. Legacy lines (no `v`) stay readable but never wake.
 
 Workers report with one command (slug, lead, group and git counts are auto-detected from the worktree; `report-done.sh` is a shim for old briefs):
 

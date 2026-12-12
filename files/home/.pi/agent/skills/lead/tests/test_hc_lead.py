@@ -6,8 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / 'files/home/.pi/agent/skills/lead/scripts'
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 
 FAKE_HC = '''#!/usr/bin/env python3
 import json, os, sys

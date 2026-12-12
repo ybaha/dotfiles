@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const scripts = join(here, "../files/home/.pi/agent/skills/lead/scripts");
+const lib = join(here, "../files/home/.pi/agent/skills/lead/lib");
 const base = mkdtempSync(join(tmpdir(), "lead-wake-dryrun-"));
 const state = join(base, "state");
 const ledgerDir = join(base, "ledger");
@@ -24,7 +25,7 @@ const LEAD = "t1";
 const { createWakeEngine } = await import(pathToFileURL(join(here, "../files/home/.pi/agent/extensions/lead-inbox.ts")).href);
 
 const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { env, encoding: "utf-8" });
-const ledger = (...args) => execFileSync("python3", [join(scripts, "ledger.py"), "--project", "demo", ...args], { env, encoding: "utf-8" });
+const ledger = (...args) => execFileSync("python3", [join(lib, "ledger.py"), "--project", "demo", ...args], { env, encoding: "utf-8" });
 writeFileSync(join(ledgerDir, "demo.json"), JSON.stringify({ project: "demo", next_id: 1, items: [] }));
 for (const slug of ["api", "web"]) {
 	const wt = join(base, slug);

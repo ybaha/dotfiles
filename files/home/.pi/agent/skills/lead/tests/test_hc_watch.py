@@ -7,8 +7,7 @@ import tempfile
 import time
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / 'files/home/.pi/agent/skills/lead/scripts'
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 WATCH = SCRIPTS / 'watch.py'
 REPORT_DONE = SCRIPTS / 'report-done.sh'
 LIB = SCRIPTS / 'lib.sh'

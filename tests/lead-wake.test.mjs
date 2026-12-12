@@ -97,7 +97,7 @@ test("schema, Python and TS agree on fields, enums and limits", () => {
 	// Python side: events.py exposes the same names (checked against the same schema file in test_lead_events.py).
 	const py = execFileSync(
 		"python3",
-		["-c", "import sys, json; sys.path.insert(0, sys.argv[1]); import events; print(json.dumps({'fields': list(events.FIELDS), 'kinds': [k.value for k in events.Kind], 'sources': [s.value for s in events.Source], 'limits': events.LIMITS}))", join(here, "../files/home/.pi/agent/skills/lead/scripts")],
+		["-c", "import sys, json; sys.path.insert(0, sys.argv[1]); import events; print(json.dumps({'fields': list(events.FIELDS), 'kinds': [k.value for k in events.Kind], 'sources': [s.value for s in events.Source], 'limits': events.LIMITS}))", join(here, "../files/home/.pi/agent/skills/lead/lib")],
 		{ encoding: "utf-8", timeout: 20_000 },
 	);
 	const got = JSON.parse(py);

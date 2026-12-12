@@ -324,7 +324,7 @@ inbox_append() {
   local slug="$1" kind="$2" summary="$3" sha="${4:-}"
   local -a args=(emit --slug "$slug" --kind "$kind" --summary "$summary")
   [[ -z "$sha" ]] || args+=(--sha "$sha")
-  python3 "$_LEAD_SCRIPT_DIR/events.py" "${args[@]}"
+  python3 "$_LEAD_SCRIPT_DIR/../lib/events.py" "${args[@]}"
 }
 
 # adopt_workers LEAD CWD: after a lead restart (new $HC_TERMINAL_ID), re-point workers that an earlier
