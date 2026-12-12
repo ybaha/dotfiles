@@ -16,7 +16,8 @@ notes a repeated text, so the file points at a check or a script instead of grow
 ``os.replace``), so two leads never interleave a line. Every write goes through the
 state guard: a test run (``PI_LEAD_TEST=1``) cannot touch the real state dir.
 
-CLI: ``lessons.py [--project P] add SLUG TEXT | show``
+CLI: ``lessons.py [--project P] add SLUG [--] TEXT | show``. The text may start with ``-``:
+``add s1 "-x is wrong"`` and ``add s1 -- "-x is wrong"`` are both the one text argument.
 """
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ REPEAT_NOTE: Final = (
     "note: this lesson repeats an earlier one; turn it into a check or a script instead of more text"
 )
 DESCRIPTION: Final = "one verified lesson line per slice, per project"
-USAGE_LINE: Final = 'lessons.sh [--project P] add SLUG "one line" | show'
+USAGE_LINE: Final = 'lessons.sh [--project P] add SLUG [--] "one line" | show'
 
 
 class LessonError(ValueError):
@@ -177,7 +178,8 @@ def locked(path: Path) -> Iterator[None]:
 
 def cmd_add(project: str, args: argparse.Namespace) -> int:
     slug = check_slug(args.slug)
-    text = check_text(args.text)
+    # ``text`` is a REMAINDER, so a dash-leading lesson arrives here as words, not as an option.
+    text = check_text(" ".join(args.text))
     lesson = Lesson(date=datetime.date.today().isoformat(), slug=slug, text=text)
     path = lessons_path(project)
     repeated = False
@@ -221,7 +223,11 @@ def build_parser() -> _Parser:
     sub = parser.add_subparsers(dest="command", required=True)
     add = sub.add_parser("add", help="append one lesson line for a verified slice (one line per slug)")
     add.add_argument("slug")
-    add.add_argument("text")
+    add.add_argument(
+        "text",
+        nargs=argparse.REMAINDER,
+        help='the one line; a leading "-" needs a quote or a preceding "--"',
+    )
     sub.add_parser("show", help="print this project's lessons")
     return parser
 
@@ -242,6 +248,10 @@ def split_project(argv: Sequence[str]) -> tuple[str | None, list[str]]:
         elif item.startswith("--project="):
             project = item.split("=", 1)[1]
             index += 1
+        elif item == "--":
+            # Everything after ``--`` is the command's own text, never a project flag.
+            rest.extend(items[index:])
+            break
         else:
             rest.append(item)
             index += 1

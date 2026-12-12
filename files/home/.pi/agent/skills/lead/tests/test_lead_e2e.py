@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent
@@ -150,13 +151,13 @@ class LeadEndToEndTests(unittest.TestCase):
         self.assertEqual(done.returncode, expect, f"{display}: {output}")
         return done
 
-    def state_of(self, slug: str) -> dict:
+    def state_of(self, slug: str) -> dict[str, Any]:
         return json.loads((self.watchers / f"{slug}.json").read_text(encoding="utf-8"))
 
     def worktree_of(self, slug: str) -> Path:
         return Path(self.state_of(slug)["worktreePath"])
 
-    def sends(self) -> list[dict]:
+    def sends(self) -> list[dict[str, Any]]:
         path = self.hc_dir / "sends.jsonl"
         if not path.exists():
             return []
@@ -169,13 +170,13 @@ class LeadEndToEndTests(unittest.TestCase):
         parsed = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         return [call for call in parsed if call and call[0] == command]
 
-    def inbox(self, slug: str) -> list[dict]:
+    def inbox(self, slug: str) -> list[dict[str, Any]]:
         path = self.watchers / "inbox" / f"{slug}.jsonl"
         if not path.exists():
             return []
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def verify_result(self, slug: str) -> dict:
+    def verify_result(self, slug: str) -> dict[str, Any]:
         return json.loads((self.watchers / "verify" / f"{slug}.json").read_text(encoding="utf-8"))
 
     def worker_commit(self, slug: str, relative: str, content: str) -> str:
@@ -191,6 +192,12 @@ class LeadEndToEndTests(unittest.TestCase):
     def worker_report_done(self, slug: str, text: str) -> subprocess.CompletedProcess[str]:
         """What the worker does last: report.sh done from inside its own worktree."""
         return self.step([SCRIPTS / "report.sh", "done", text], cwd=self.worktree_of(slug))
+
+    def where(self) -> str:
+        """What the lead sees: where.sh from the repo root, workers matched by cwd, not terminal."""
+        env = dict(self.env)
+        env.pop("HC_TERMINAL_ID", None)
+        return self.step([SCRIPTS / "where.sh"], cwd=self.repo, env=env).stdout
 
     # --- the flow ---
     def test_plan_verify_fix_complete(self) -> None:
@@ -285,6 +292,14 @@ class LeadEndToEndTests(unittest.TestCase):
         self.assertTrue(failed_events[0]["summary"].startswith("verify: "), failed_events[0]["summary"])
         self.assertIn("check failed", failed_events[0]["summary"])
 
+        # 7b. the lead's view before the fix: c is listed unverified with its reason, and the
+        # plan is not complete, so where.sh still prints its line (inside RUNNING)
+        where_unfixed = self.where()
+        self.assertRegex(where_unfixed, r"(?m)^DONE, UNVERIFIED: c \(verify failed: check failed")
+        plan_lines = [line for line in where_unfixed.splitlines() if f"PLAN {PLAN}:" in line]
+        self.assertEqual(len(plan_lines), 1, where_unfixed)
+        self.assertIn("2/3 verified", plan_lines[0])
+
         # 8. the review pack carries the verify failure
         pack_one = Path(self.step([SCRIPTS / "review-pack.sh", "c"]).stdout.strip())
         self.assertEqual(pack_one, self.reviews_dir / "c" / "pack-1.md")
@@ -331,19 +346,16 @@ class LeadEndToEndTests(unittest.TestCase):
         for slug in ("a", "b", "c"):
             self.assertRegex(listing, rf"(?m)^{slug}  verified  ")
 
-        # 12. where.sh catches the lead up: the plan line and the verified section
-        # (HC_TERMINAL_ID is empty, so the workers match this lead by cwd — the repo root)
-        where_env = dict(self.env)
-        where_env.pop("HC_TERMINAL_ID", None)
-        where = self.step([SCRIPTS / "where.sh"], cwd=self.repo, env=where_env).stdout
-        plan_lines = [line for line in where.splitlines() if line.startswith("PLAN ")]
-        if plan_lines:
-            self.assertIn(PLAN, plan_lines[0])
-            self.assertTrue("complete" in plan_lines[0] or "3/3" in plan_lines[0], plan_lines[0])
-            self.assertIn("VERIFIED", where)
-        else:
-            # A where.py before S7a has no plan lines; only the exit status is the contract here.
-            self.assertNotIn("unreadable", where)
+        # 12. where.sh catches the lead up: one verified section naming every branch, and no plan
+        # line at all — where.py drops a plan with nothing left to do
+        where = self.where()
+        verified_lines = [line for line in where.splitlines()
+                          if line.startswith("VERIFIED, WAITING FOR MERGE:")]
+        self.assertEqual(len(verified_lines), 1, where)
+        for slug in ("a", "b", "c"):
+            self.assertRegex(verified_lines[0], rf"(?:^|: |, ){slug} \(")
+        self.assertNotIn(f"PLAN {PLAN}", where, "a complete plan stays out of the view")
+        self.assertNotIn("DONE, UNVERIFIED", where)
 
 
 if __name__ == "__main__":

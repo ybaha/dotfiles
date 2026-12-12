@@ -13,6 +13,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 root = Path(os.environ["FAKE_HC_DIR"])
 root.mkdir(parents=True, exist_ok=True)
@@ -22,17 +23,17 @@ with (root / "calls.jsonl").open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(args) + "\n")
 
 
-def load() -> dict:
+def load() -> dict[str, Any]:
     if state_path.exists():
         return json.loads(state_path.read_text(encoding="utf-8"))
     return {"terminals": {}, "next": 1}
 
 
-def save(state: dict) -> None:
+def save(state: dict[str, Any]) -> None:
     state_path.write_text(json.dumps(state, indent=1), encoding="utf-8")
 
 
-def find(state: dict, ref: str) -> tuple[str, dict] | tuple[None, None]:
+def find(state: dict[str, Any], ref: str) -> tuple[str, dict[str, Any]] | tuple[None, None]:
     terminals = state["terminals"]
     if ref in terminals:
         return ref, terminals[ref]

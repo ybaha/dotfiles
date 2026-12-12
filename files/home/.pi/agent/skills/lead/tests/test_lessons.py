@@ -147,6 +147,14 @@ class LessonsTests(unittest.TestCase):
         self.run_lessons("--project", "proj", "add", "slug", f"  {longest}  ")
         self.assertEqual(self.bullets(), [(TODAY, "slug", longest)])
 
+    def test_dash_leading_text_is_a_lesson_not_an_option(self) -> None:
+        self.run_lessons("--project", "proj", "add", "first", "-x flag is wrong")
+        self.run_lessons("--project", "proj", "add", "second", "--", "-y is also wrong")
+        self.assertEqual(
+            self.bullets(),
+            [(TODAY, "first", "-x flag is wrong"), (TODAY, "second", "-y is also wrong")],
+        )
+
     def test_show_missing_file(self) -> None:
         proc = self.run_lessons("--project", "proj", "show")
         self.assertEqual(proc.returncode, 0, proc.stderr)
