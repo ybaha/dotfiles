@@ -64,13 +64,7 @@ if ! jq -e --arg slug "$SLUG" --arg cwd "$WT" '.cwd == $cwd and .labels["dotfile
   exit 1
 fi
 # Completion watcher (PID file, never pkill): stops notices during close.
-stop_watcher_pid "$SLUG" || true
-WATCHER="$(watcher_terminal "$SLUG" || true)"
-if [[ -n "$WATCHER" ]]; then
-  hc kill "$WATCHER" >/dev/null 2>&1 || true
-  hc wait "$WATCHER" --timeout 15 >/dev/null 2>&1 || true
-  hc rm "$WATCHER" >/dev/null 2>&1 || true
-fi
+stop_watcher "$SLUG"
 if [[ "$(jq -r '.state' <<<"$INFO")" == live ]]; then
   hc kill "$TERMINAL" >/dev/null
 fi

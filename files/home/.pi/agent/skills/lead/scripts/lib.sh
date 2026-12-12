@@ -285,6 +285,19 @@ watcher_terminal() {
   return 0
 }
 
+# stop_watcher SLUG: stop a worker's completion watcher for good: its PID file (stop_watcher_pid)
+# and its hidden hc terminal lw-<slug> (kill, wait, rm). Used by close.sh and spawn.sh --respawn.
+stop_watcher() {
+  local slug="$1" watcher
+  stop_watcher_pid "$slug" || true
+  watcher="$(watcher_terminal "$slug" || true)"
+  if [[ -n "$watcher" ]]; then
+    hc kill "$watcher" >/dev/null 2>&1 || true
+    hc wait "$watcher" --timeout 15 >/dev/null 2>&1 || true
+    hc rm "$watcher" >/dev/null 2>&1 || true
+  fi
+}
+
 feed_leadkey() {
   local k="${1:-default}"
   k="${k,,}"
