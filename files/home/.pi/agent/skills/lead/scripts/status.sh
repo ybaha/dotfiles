@@ -166,3 +166,8 @@ for f in "${FILES[@]}"; do
 done
 
 [[ "$found" -eq 1 ]] || echo "no workers"
+
+orphans="$("$SCRIPT_DIR/reap-orphans.sh" 2>/dev/null | grep -c 'cwd gone' || true)"
+if [[ "${orphans:-0}" -gt 0 ]]; then
+  echo "WARNING: ${orphans} terminal(s) point at deleted folders: run reap-orphans.sh --kill"
+fi

@@ -6,21 +6,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 FORCE=false
+REMOVE_WT=false
 SLUG=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --force) FORCE=true; shift ;;
-    -h|--help) usage_die "Usage: close.sh SLUG [--force]" ;;
+    --remove-worktree) REMOVE_WT=true; shift ;;
+    -h|--help) usage_die "Usage: close.sh SLUG [--force] [--remove-worktree]" ;;
     *)
-      [[ -z "$SLUG" ]] || usage_die "Usage: close.sh SLUG [--force]"
+      [[ -z "$SLUG" ]] || usage_die "Usage: close.sh SLUG [--force] [--remove-worktree]"
       SLUG="$1"
       shift
       ;;
   esac
 done
 
-[[ -n "$SLUG" ]] || usage_die "Usage: close.sh SLUG [--force]"
+[[ -n "$SLUG" ]] || usage_die "Usage: close.sh SLUG [--force] [--remove-worktree]"
 validate_slug "$SLUG"
 
 STATE_FILE="$(state_file_for "$SLUG")"
@@ -29,6 +31,16 @@ if [[ ! -f "$STATE_FILE" ]]; then
     echo "state file missing (required without path guess): $STATE_FILE" >&2
   fi
   echo "state file missing: $STATE_FILE" >&2
+  # No registration left: still close any terminal labelled for this slug so no stale space remains.
+  if [[ "$FORCE" == true ]]; then
+    while IFS= read -r addr; do
+      [[ -n "$addr" ]] || continue
+      hc kill "$addr" >/dev/null 2>&1 || true
+      hc rm "$addr" >/dev/null 2>&1 || true
+      echo "close: removed leftover terminal ${addr} for ${SLUG}"
+    done < <(hc ls | jq -r '.terminals[].address' | while read -r a; do hc get "$a" 2>/dev/null | jq -r --arg s "$SLUG" 'select(.labels["dotfiles.worker"] == $s or .labels["dotfiles.watcher"] == $s) | .address'; done)
+    exit 0
+  fi
   exit 1
 fi
 
@@ -66,4 +78,14 @@ hc rm "$TERMINAL" >/dev/null
 rm -f "$STATE_FILE"
 clean_slug_state "$SLUG"
 echo "close: ${SLUG} terminal and state removed"
-echo "retained: $WT and worktree/${SLUG}; worktree deletion requires separate owner approval"
+if [[ "$REMOVE_WT" == true ]]; then
+  # Folder only, branch always kept. Needs: merged into base and nothing uncommitted except herdr/changelog noise.
+  if [[ -d "$WT" ]] && is_branch_merged_into_base "$REPO" "$SLUG" "$BASE" && ! has_uncommitted_non_herdr "$WT" \
+     && [[ -z "$(git -C "$WT" status --short | grep -v '^ M .changelog/pending.md$' || true)" ]]; then
+    git -C "$REPO" worktree remove --force "$WT" && echo "removed folder: $WT (branch worktree/${SLUG} kept)"
+  else
+    echo "kept folder: $WT (not merged or has changes)"
+  fi
+else
+  echo "retained: $WT and worktree/${SLUG}; worktree deletion requires separate owner approval (or use --remove-worktree: merged and clean only)"
+fi

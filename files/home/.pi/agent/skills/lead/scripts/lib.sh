@@ -89,6 +89,8 @@ count_dirty_excluding_herdr() {
     path="${line:3}"
     path="${path%% *}"
     [[ "$path" == .herdr-* ]] && continue
+    # The commit hook rewrites this file in every worktree; it is never committed.
+    [[ "$path" == .changelog/pending.md ]] && continue
     count=$((count + 1))
   done < <(git -C "$1" status --porcelain)
   echo "$count"
