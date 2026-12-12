@@ -53,6 +53,8 @@ root = os.environ["WORKTREE_WATCHERS_DIR"]
 with open(os.path.join(root, slug + ".json"), "w", encoding="utf-8") as handle:
     json.dump({"slug": slug, "terminal": "t-" + slug, "worktreePath": os.environ["LEAD_REPO"],
                "base": base, "baseSha": base_sha}, handle)
+if os.environ.get("LEAD_SPAWN_FAIL_AFTER") == slug:
+    sys.exit(4)  # fails after the branch and the state exist, like a real wonky spawn
 '''
 
 
@@ -93,6 +95,7 @@ class PlanCase(unittest.TestCase):
             LEAD_REPO=str(self.repo),
         )
         self.env.pop("LEAD_SPAWN_FAIL", None)
+        self.env.pop("LEAD_SPAWN_FAIL_AFTER", None)
         self.env.pop("LEAD_SPAWN_SLEEP", None)
         self.env.pop("LEAD_PLAN_SPAWN_TIMEOUT", None)
 
@@ -144,8 +147,13 @@ class PlanCase(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / f"{slug}.json").write_text(json.dumps({"slug": slug, "sha": head, "ahead": 1, "dirty": 0}))
 
-    def write_verify(self, slug: str, head: str, ok: bool = True) -> None:
+    def write_verify(self, slug: str, head: str, ok: bool = True, limited: bool = False) -> None:
         """A verify result built from ``verify.VerifyResult`` so it stays in sync with the module."""
+        reasons: tuple[str, ...] = ()
+        if limited:
+            reasons = ("no brief header",)
+        elif not ok:
+            reasons = ("check failed (rc 1): boom",)
         result = verify.VerifyResult(
             v=1,
             slug=slug,
@@ -156,10 +164,10 @@ class PlanCase(unittest.TestCase):
             ahead=1,
             dirty=0,
             kind="code",
-            limited=False,
+            limited=limited,
             outside=(),
             check=None,
-            reasons=() if ok else ("check failed (rc 1): boom",),
+            reasons=reasons,
         )
         verify.write_result(self.root, result)
 
@@ -205,6 +213,7 @@ class AddTests(PlanCase):
                 "group": None,
                 "blocked_by": [],
                 "status": "pending",
+                "reason": None,
             },
         )
 
@@ -260,6 +269,19 @@ class AddTests(PlanCase):
         self.assertEqual(out.returncode, 2)
         self.assertIn("add tasks in dependency order", out.stderr)
 
+    def test_a_slug_whose_branch_already_exists_is_refused(self):
+        """A reused slug would reuse the old branch: a merged one reads as MERGED on day one,
+        so its dependents start on stale work. Same rule as spawn.sh."""
+        self.add_base_tip_branch("a")
+        out = self.add_task_line("a")
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(
+            out.stderr,
+            f"error: branch worktree/a already exists in {self.repo};"
+            " pick a new slug or delete the old branch\n",
+        )
+        self.assertFalse(self.plan_file().exists())
+
 
 class LoadTests(unittest.TestCase):
     """Strict reading and semantic validation, straight from the module."""
@@ -308,6 +330,15 @@ class LoadTests(unittest.TestCase):
         with self.assertRaises(plan.PlanError) as caught:
             plan.plan_from_dict(bad_group)
         self.assertIn("task.group must be a string or null", str(caught.exception))
+        # ``reason`` arrived after the first plans were written: absent still loads, wrong type does not.
+        older = json.loads(json.dumps(good))
+        older["tasks"][0].pop("reason")
+        self.assertIsNone(plan.plan_from_dict(older).tasks[0].reason)
+        bad_reason = json.loads(json.dumps(good))
+        bad_reason["tasks"][0]["reason"] = 7
+        with self.assertRaises(plan.PlanError) as caught:
+            plan.plan_from_dict(bad_reason)
+        self.assertIn("task.reason must be a string or null", str(caught.exception))
 
 
 class RefreshTests(PlanCase):
@@ -375,6 +406,26 @@ class RefreshTests(PlanCase):
         plan_obj.merge_required = True
         self.assertEqual(plan.ready(plan_obj), [])
         self.assertEqual(plan.summary(plan_obj)["blocked"], 2)
+
+    def test_a_recorded_spawn_failure_stays_failed(self):
+        """Its leftover branch sits on the base sha, so the world would call it merged or running."""
+        self.add_base_tip_branch("stuck")
+        self.write_state("stuck", base="master", baseSha=git(self.repo, "rev-parse", "master"))
+        task = self.task("stuck", status=plan.Status.FAILED)
+        task.reason = "spawn failed (rc 4) after creating worktree/stuck"
+        plan_obj = self.build(task, self.task("next", blocked_by=("stuck",)))
+        plan.refresh(plan_obj, self.root)
+        self.assertIs(plan_obj.tasks[0].status, plan.Status.FAILED)
+        self.assertEqual(plan.ready(plan_obj), [])
+
+    def test_a_limited_verify_result_is_done_not_verified(self):
+        """No brief header: verify cannot vouch for the work, so the task is done, not verified."""
+        head = self.add_branch("lim")
+        self.write_done("lim", head)
+        self.write_verify("lim", head, ok=False, limited=True)
+        plan_obj = self.build(self.task("lim"))
+        plan.refresh(plan_obj, self.root)
+        self.assertIs(plan_obj.tasks[0].status, plan.Status.DONE)
 
     def test_a_merge_required_dependency_counts_once_it_is_merged(self):
         self.verify_task("a")
@@ -460,6 +511,41 @@ class NextTests(PlanCase):
         started = self.run_plan("next", "demo")
         self.assertEqual(started.stdout, "started b (impl)\n")
         self.assertEqual([argv[1] for argv in self.spawns()], ["b"])
+
+    def test_a_spawn_that_fails_after_creating_the_branch_is_failed_with_a_reason(self):
+        """The branch it left would read as a fresh (or merged) worker forever: record the failure."""
+        self.add_task("a")
+        self.add_task("b", "--blocked-by", "a")
+        reason = (
+            "spawn failed (rc 4) after creating worktree/a;"
+            " delete the branch or run plan.sh done demo a"
+        )
+        env = dict(self.env, LEAD_SPAWN_FAIL_AFTER="a")
+        out = self.run_plan("next", "demo", env=env)
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(
+            out.stdout,
+            "spawn failed: a (rc 4); see output above\n"
+            f"marked a failed: {reason}\n"
+            "blocked: b waits on a, which failed; fix it or run plan.sh done demo a\n",
+        )
+        self.assertEqual(self.statuses(), {"a": "failed", "b": "pending"})
+        self.assertEqual(self.store()["tasks"][0]["reason"], reason)
+
+        # ls shows the reason, and a refresh never flips the task back to running.
+        self.assertEqual(
+            self.run_plan("ls", "demo").stdout,
+            "demo: 0/2 verified, 0 running, 0 ready, 1 blocked, 1 failed\n"
+            f"a  failed  role=impl group=- after=-  reason={reason}\n"
+            "b  pending  role=impl group=- after=a\n",
+        )
+        again = self.run_plan("next", "demo")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(
+            again.stdout, "blocked: b waits on a, which failed; fix it or run plan.sh done demo a\n"
+        )
+        self.assertEqual(self.statuses(), {"a": "failed", "b": "pending"})
+        self.assertEqual(len(self.spawns()), 1)
 
     def test_a_failed_spawn_leaves_the_task_pending_and_exits_1(self):
         self.add_task("a")
@@ -620,6 +706,20 @@ class DoneTests(PlanCase):
         self.assertEqual(self.statuses(), {"a": "verified", "b": "pending"})
         self.assertEqual(self.run_plan("ls", "demo").stdout.splitlines()[1], "a  verified  role=impl group=- after=-")
 
+    def test_done_clears_a_recorded_spawn_failure(self):
+        """``plan.sh done`` is the documented escape hatch out of a recorded spawn failure."""
+        self.add_task("a")
+        self.add_task("b", "--blocked-by", "a")
+        env = dict(self.env, LEAD_SPAWN_FAIL_AFTER="a")
+        self.assertEqual(self.run_plan("next", "demo", env=env).returncode, 1)
+        self.assertEqual(self.statuses(), {"a": "failed", "b": "pending"})
+
+        out = self.run_plan("done", "demo", "a")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, "demo: 1/2 verified, 0 running, 1 ready, 0 blocked, 0 failed\n")
+        self.assertIsNone(self.store()["tasks"][0]["reason"])
+        self.assertEqual(self.run_plan("ls", "demo").stdout.splitlines()[1], "a  verified  role=impl group=- after=-")
+
     def test_an_unknown_task_is_one_line(self):
         self.add_task("a")
         out = self.run_plan("done", "demo", "zzz")
@@ -640,7 +740,9 @@ class SchemaTests(unittest.TestCase):
         self.assertIs(self.schema["additionalProperties"], False)
         self.assertEqual(self.schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
         self.assertEqual(list(self.task_schema["properties"]), self.task_fields)
-        self.assertEqual(self.task_schema["required"], self.task_fields)
+        # ``reason`` is optional so plans written before it existed still load.
+        self.assertEqual(self.task_schema["required"], [f for f in self.task_fields if f != "reason"])
+        self.assertEqual(self.task_schema["properties"]["reason"]["type"], ["string", "null"])
         self.assertIs(self.task_schema["additionalProperties"], False)
 
     def test_the_code_and_the_schema_agree_on_the_limits(self):

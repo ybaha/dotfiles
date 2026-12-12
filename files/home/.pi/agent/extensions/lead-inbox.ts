@@ -362,17 +362,33 @@ export function isWakeWorthy(e: InboxEvent, workers: WakeWorker[], batch: InboxE
 
 export type VerifyState = "verified" | "unverified" | "failed" | "running";
 
+const SHA_PREFIX: RegExp = /^[0-9a-f]{7,64}$/;
+
+/** Abbreviated and full ids name the same commit when one is a prefix of the other (git, >= 7 chars). */
+function sameCommit(a: string, b: string): boolean {
+	if (a === b) return true;
+	const shorter = a.length <= b.length ? a : b;
+	const longer = shorter === a ? b : a;
+	if (shorter.length < 7) return false;
+	if (!SHA_PREFIX.test(shorter) || !SHA_PREFIX.test(longer)) return false;
+	return longer.startsWith(shorter);
+}
+
 /**
  * A done report is trusted only when the verify result describes the same HEAD the worker reported
- * done (`marker.sha`); a result for another head says nothing about this report.
+ * done (`marker.sha`) — an abbreviated id and the full one name the same commit. A result for
+ * another head says nothing about this report, and a limited one (no brief header) never verifies.
  */
 export function verifyStateOf(result: unknown, marker: unknown, running: boolean): VerifyState {
 	if (running) return "running";
 	const ok = isRecord(result) ? result.ok : undefined;
 	const head = isRecord(result) ? result.head : undefined;
 	const reported = isRecord(marker) ? marker.sha : undefined;
-	if (typeof ok !== "boolean" || typeof reported !== "string" || !reported) return "unverified";
-	if (head !== reported) return "unverified";
+	if (typeof ok !== "boolean" || typeof head !== "string" || typeof reported !== "string" || !reported) {
+		return "unverified";
+	}
+	if (!sameCommit(head, reported)) return "unverified";
+	if (isRecord(result) && result.limited === true) return "unverified";
 	return ok ? "verified" : "failed";
 }
 

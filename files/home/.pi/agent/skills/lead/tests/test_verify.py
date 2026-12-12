@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent
@@ -22,6 +23,7 @@ SCRIPTS = SKILL / "scripts"
 SCHEMAS = SKILL / "schemas"
 
 sys.path.insert(0, str(LIB))
+import brief  # noqa: E402
 import events  # noqa: E402
 import report  # noqa: E402
 import verify  # noqa: E402
@@ -192,12 +194,9 @@ class FailureTests(VerifyCase):
         self.assertEqual((data["check"]["rc"], data["check"]["timed_out"]), (None, True))
         self.assertEqual(data["reasons"], ["check timed out after 1 s"])
 
-    def test_research_with_commits_fails(self):
-        self.commit("src/a.py")
-        self.write_state(kind="research", check="")
-        out = self.verify()
-        self.assertEqual(out.returncode, 1)
-        self.assertEqual(self.result()["reasons"], ["research task has 1 commits; research must not commit"])
+
+class KindTests(VerifyCase):
+    """Commits and the check are owed by ``code`` alone; research and review may skip both."""
 
     def test_research_without_commits_or_check_passes(self):
         self.write_state(kind="research", check="")
@@ -207,23 +206,80 @@ class FailureTests(VerifyCase):
         self.assertEqual((data["ok"], data["kind"], data["ahead"], data["check"]), (True, "research", 0, None))
         self.assertEqual(self.inbox()[0]["summary"], "verify: ok (0 commits, no check)")
 
+    def test_research_may_commit(self):
+        self.commit("src/a.py")
+        self.write_state(kind="research", check="")
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        data = self.result()
+        self.assertEqual((data["ok"], data["kind"], data["ahead"], data["check"]), (True, "research", 1, None))
+        self.assertEqual(self.inbox()[0]["summary"], "verify: ok (1 commits, no check)")
+
+    def test_review_without_commits_or_check_passes(self):
+        self.write_state(kind="review", check="")
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        data = self.result()
+        self.assertEqual((data["ok"], data["kind"], data["ahead"], data["check"]), (True, "review", 0, None))
+        self.assertEqual(self.inbox()[0]["summary"], "verify: ok (0 commits, no check)")
+
+    def test_review_may_commit_and_its_check_still_runs(self):
+        self.commit("src/a.py")
+        self.write_state(kind="review", check="")
+        self.assertEqual(self.verify().returncode, 0)
+        self.write_state(kind="review", check="exit 3")
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        data = self.result()
+        self.assertEqual((data["kind"], data["check"]["rc"]), ("review", 3))
+        self.assertEqual(data["reasons"], ["check failed (rc 3): no output"])
+
 
 class LimitedTests(VerifyCase):
-    def test_no_header_checks_only_commits_and_a_clean_tree(self):
-        self.commit("anywhere/x.txt")
+    """A worker spawned before brief headers existed: never verified, never a false failure."""
+
+    def test_no_header_skips_the_gates_and_is_unverified(self):
+        self.commit("anywhere/x.txt")  # one commit, outside the brief's files: both gates would fail
+        self.write_state(header=False)
+        out = self.verify()
+        self.assertEqual((out.returncode, out.stderr, out.stdout), (0, "", "unverified: api (no brief header)\n"))
+        data = self.result()
+        self.assertEqual((data["ok"], data["limited"], data["kind"], data["ahead"]), (False, True, "code", 1))
+        self.assertEqual((data["outside"], data["check"]), ([], None))
+        self.assertEqual(data["reasons"], ["no brief header: not verified"])
+        [event] = self.inbox()
+        self.assertEqual((event["kind"], event["source"]), ("progress", "watcher"))
+        self.assertEqual(event["summary"], "verify: skipped (no brief header)")
+
+    def test_no_header_without_commits_is_unverified_too(self):
+        self.write_state(header=False)
+        out = self.verify()
+        self.assertEqual((out.returncode, out.stdout), (0, "unverified: api (no brief header)\n"))
+        self.assertEqual(self.result()["reasons"], ["no brief header: not verified"])
+
+    def test_no_header_records_dirty_paths_without_failing(self):
+        (self.wt / "src" / "b.py").write_text("b = 2\n")
         self.write_state(header=False)
         out = self.verify()
         self.assertEqual(out.returncode, 0, out.stderr)
         data = self.result()
-        self.assertEqual((data["limited"], data["kind"], data["outside"], data["check"]),
-                         (True, "code", [], None))
-        self.assertEqual(self.inbox()[0]["summary"], "verify: ok (limited: no brief header)")
+        self.assertEqual((data["ok"], data["dirty"]), (False, 1))
+        self.assertEqual(data["reasons"], ["no brief header: not verified"])
+        self.assertEqual([event["kind"] for event in self.inbox()], ["progress"])
 
-    def test_no_header_still_fails_without_commits(self):
+    def test_no_header_writes_no_failed_event(self):
+        self.commit("src/a.py")
         self.write_state(header=False)
-        self.assertEqual(self.verify().returncode, 1)
-        self.assertTrue(self.result()["limited"])
-        self.assertIn("no commits ahead of base", self.result()["reasons"][0])
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertEqual([event["kind"] for event in self.inbox()], ["progress"])
+
+    def test_status_calls_a_no_header_result_unverified(self):
+        head = self.commit("src/a.py")
+        self.write_state(header=False)
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertEqual(verify.status(self.root, self.slug, head), "unverified")
+        self.assertEqual(verify.status(self.root, self.slug), "unverified")
+        self.assertEqual(verify.status(self.root, self.slug, "0" * 40), "stale")
 
 
 class StatusTests(VerifyCase):
@@ -282,6 +338,34 @@ class DirtyTests(VerifyCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.result()["dirty"], 0)
 
+    def test_a_path_with_a_space_stays_one_path(self):
+        self.commit("src/a.py")
+        (self.wt / "src" / "a b.py").write_text("x\n")
+        self.assertEqual(verify.dirty_paths(str(self.wt)), ["src/a b.py"])
+        self.write_state()
+        self.assertEqual(self.verify().returncode, 1)
+        data = self.result()
+        self.assertEqual(data["dirty"], 1)
+        self.assertEqual(data["reasons"], ["1 uncommitted files (e.g. src/a b.py); commit or remove them"])
+
+    def test_a_rename_is_its_new_path_only(self):
+        self.commit("src/a.py")
+        git(self.wt, "mv", "src/a.py", "src/b.py")
+        self.assertEqual(verify.dirty_paths(str(self.wt)), ["src/b.py"])
+        self.write_state()
+        self.assertEqual(self.verify().returncode, 1)
+        data = self.result()
+        self.assertEqual(data["dirty"], 1)
+        self.assertEqual(data["reasons"], ["1 uncommitted files (e.g. src/b.py); commit or remove them"])
+
+    def test_a_non_ascii_path_comes_unquoted(self):
+        self.commit("src/a.py")
+        (self.wt / "src" / "ünïcode.py").write_text("x\n")
+        self.assertEqual(verify.dirty_paths(str(self.wt)), ["src/ünïcode.py"])
+        self.write_state()
+        self.assertEqual(self.verify().returncode, 1)
+        self.assertEqual(self.result()["dirty"], 1)
+
 
 class LockTests(VerifyCase):
     def hold_lock(self) -> int:
@@ -335,6 +419,27 @@ class RerunTests(VerifyCase):
         self.assertEqual(self.result()["head"], moved)
         self.assertFalse(flag.exists())
         self.assertEqual(len(self.inbox()), 2)
+
+    def test_a_flag_written_just_before_the_unlock_is_not_lost(self):
+        self.commit("src/a.py")
+        self.write_state()
+        original = verify._rerun_wanted
+        late = {"written": False}
+
+        def rerun_wanted_with_a_late_writer(root, slug, result, worktree):
+            found = original(root, slug, result, worktree)
+            if not late["written"]:
+                late["written"] = True
+                git(self.wt, "commit", "-q", "--allow-empty", "-m", "late commit")
+                verify.queue_rerun(root, slug)  # the --bg run that lost the lock race
+            return found
+
+        with mock.patch.object(verify, "_rerun_wanted", rerun_wanted_with_a_late_writer):
+            result = verify.run(self.root, self.slug, 60)
+        self.assertEqual(result.head, git(self.wt, "rev-parse", "HEAD"))
+        self.assertEqual(result.ahead, 2)
+        self.assertFalse((self.root / "verify" / "api.rerun").exists())
+        self.assertEqual([event["kind"] for event in self.inbox()], ["progress", "progress"])
 
 
 class SigtermTests(VerifyCase):
@@ -506,11 +611,15 @@ class ClipTests(unittest.TestCase):
 
 
 class ReportTimeoutTests(unittest.TestCase):
-    def test_wrapper_timeout_is_the_check_timeout_plus_grace(self):
-        self.assertEqual(report.wrapper_timeout(), verify.DEFAULT_TIMEOUT + report.WRAPPER_GRACE)
+    def test_the_wrapper_budgets_every_pass_a_run_can_make(self):
+        self.assertEqual(verify.MAX_PASSES, report.RERUN_PASSES)
+
+    def test_wrapper_timeout_covers_two_check_timeouts_plus_grace(self):
+        self.assertEqual(report.wrapper_timeout(),
+                         report.RERUN_PASSES * verify.DEFAULT_TIMEOUT + report.WRAPPER_GRACE)
         os.environ["LEAD_VERIFY_TIMEOUT"] = "1800.5"
         self.addCleanup(os.environ.pop, "LEAD_VERIFY_TIMEOUT", None)
-        self.assertEqual(report.wrapper_timeout(), 1831)
+        self.assertEqual(report.wrapper_timeout(), 3661)
 
 
 class SchemaTests(unittest.TestCase):
@@ -538,7 +647,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(properties["reasons"]["items"]["maxLength"], verify.REASON_MAX)
         self.assertEqual(properties["outside"]["maxItems"], verify.OUTSIDE_MAX)
         self.assertEqual(properties["v"], {"const": verify.VERSION})
-        self.assertEqual(properties["kind"]["enum"], ["code", "research"])
+        self.assertEqual(properties["kind"]["enum"], [kind.value for kind in brief.Kind])
 
     def valid(self) -> dict:
         return {
@@ -574,7 +683,7 @@ class SchemaTests(unittest.TestCase):
         cases.append((flag, "ok must be true or false"))
         kind = self.valid()
         kind["kind"] = "chore"
-        cases.append((kind, "kind must be code or research"))
+        cases.append((kind, "kind must be one of code, research, review"))
         version = self.valid()
         version["v"] = 2
         cases.append((version, "v must be 1"))

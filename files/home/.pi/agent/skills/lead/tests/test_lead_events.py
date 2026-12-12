@@ -21,6 +21,8 @@ SCRIPTS = HERE.parent / 'scripts'
 SCHEMA = HERE.parent / 'schemas' / 'inbox-event.v1.json'
 sys.path.insert(0, str(LIB))
 import events  # noqa: E402
+import report  # noqa: E402
+import verify  # noqa: E402
 
 
 def good(**over):
@@ -160,6 +162,16 @@ class SchemaAgreementTests(unittest.TestCase):
         self.assertEqual(p['id']['pattern'], events.UUID_RE.pattern)
 
 
+class WrapperTimeoutTests(unittest.TestCase):
+    def test_wrapper_covers_a_rerun_pass(self):
+        os.environ.pop('LEAD_VERIFY_TIMEOUT', None)
+        self.assertEqual(report.wrapper_timeout(),
+                         report.RERUN_PASSES * verify.DEFAULT_TIMEOUT + report.WRAPPER_GRACE)
+        os.environ['LEAD_VERIFY_TIMEOUT'] = '1800.5'
+        self.addCleanup(os.environ.pop, 'LEAD_VERIFY_TIMEOUT', None)
+        self.assertEqual(report.wrapper_timeout(), 3661)  # ceil(2 x 1800.5 + 60)
+
+
 class ReportTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -275,6 +287,26 @@ class ReportTests(unittest.TestCase):
         out = self.report('done', 'x', cwd=self.tmp.name)
         self.assertEqual(out.stderr, 'error: this directory is not a lead worker worktree; pass --slug S\n')
         self.assertEqual(self.report('done', 'x', '--slug', 'api', cwd=self.tmp.name).returncode, 0)
+
+    def test_short_sha_is_stored_as_the_full_sha(self):
+        head = subprocess.run(['git', '-C', str(self.wt), 'rev-parse', 'HEAD'], capture_output=True,
+                              text=True, check=True, timeout=30).stdout.strip()
+        out = self.report('done', 'shipped the api', '--sha', head[:8])
+        self.assertEqual((out.returncode, out.stdout, out.stderr),
+                         (0, 'ok: lead notified (done)\n', ''))
+        self.assertEqual(self.inbox()[0]['sha'], head)
+        self.assertEqual(json.loads((self.root / 'done' / 'api.json').read_text())['sha'], head)
+
+    def test_unknown_sha_is_one_line_that_names_the_fix(self):
+        out = self.report('done', 'shipped', '--sha', 'deadbeef')
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, '')
+        lines = out.stderr.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("unknown sha 'deadbeef'", lines[0])
+        self.assertIn('rev-parse --verify deadbeef^{commit}', lines[0])
+        self.assertEqual(self.inbox(), [])
+        self.assertFalse((self.root / 'done' / 'api.json').exists())
 
     def test_report_done_shim(self):
         out = self.report('--slug', 'api', '--note', 'all good', script='report-done.sh', cwd=self.tmp.name)

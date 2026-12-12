@@ -126,6 +126,13 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(header.files, ())
         self.assertEqual(header.check, "")
 
+    def test_review_kind_may_leave_files_and_check_empty(self):
+        header, _ = brief.parse(with_fields(kind="review", files="[]", check='""'))
+        assert header is not None
+        self.assertIs(header.kind, brief.Kind.REVIEW)
+        self.assertEqual(header.files, ())
+        self.assertEqual(header.check, "")
+
     def test_a_brief_without_front_matter_is_returned_unchanged(self):
         text = "# Work order\n\nRead this.\n"
         self.assertEqual(brief.parse(text), (None, text))
@@ -210,14 +217,21 @@ class ValidationTests(unittest.TestCase):
         assert header is not None
         self.assertEqual(header.base, PINNED_SHA)
 
-    def test_kind_must_be_code_or_research(self):
-        self.assertIn("is not code or research", parse_error(with_fields(kind="docs")))
+    def test_kind_must_be_one_of_the_known_kinds(self):
+        self.assertIn("is not one of code, research, review", parse_error(with_fields(kind="docs")))
 
     def test_code_needs_files(self):
         self.assertEqual(
             parse_error(with_fields(files="[]")),
             "brief header: files is empty; list the globs this worker may touch (files: [src/x/**])",
         )
+
+    def test_research_and_review_need_no_files(self):
+        for kind in ("research", "review"):
+            with self.subTest(kind=kind):
+                header, _ = brief.parse(with_fields(kind=kind, files="[]", check='""'))
+                assert header is not None
+                self.assertEqual(header.files, ())
 
     def test_code_needs_check(self):
         self.assertIn("check is empty", parse_error(with_fields(check='""')))
@@ -362,6 +376,15 @@ class SchemaTests(unittest.TestCase):
     def test_schema_closes_the_object(self):
         self.assertIs(self.schema["additionalProperties"], False)
         self.assertEqual(self.schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+
+    def test_kind_enum_matches_the_dataclass(self):
+        self.assertEqual(self.schema["properties"]["kind"]["enum"], [kind.value for kind in brief.Kind])
+        self.assertIn("review", self.schema["properties"]["kind"]["enum"])
+
+    def test_only_code_requires_files_and_check(self):
+        required = self.schema["allOf"][0]
+        self.assertEqual(required["if"], {"properties": {"kind": {"const": "code"}}})
+        self.assertEqual(sorted(required["then"]["properties"]), ["check", "files"])
 
     def test_files_item_pattern_agrees_with_the_code(self):
         pattern = self.schema["properties"]["files"]["items"]["pattern"]

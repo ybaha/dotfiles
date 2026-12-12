@@ -12,7 +12,11 @@ plan sets ``merge_required``).
 Statuses are derived, never typed by hand: ``pending running done verified merged
 failed``. ``verified`` and ``merged`` are sticky — a task the lead marked done by hand
 (``plan.sh done``) or one whose branch was merged stays that way after a refresh, even
-when its state file and branch are gone (``close.sh`` removes both).
+when its state file and branch are gone (``close.sh`` removes both). A spawn that failed
+after it had already created ``worktree/<slug>`` is recorded as ``failed`` with a
+``reason``, and stays failed: the branch it left at the base sha would otherwise read as a
+fresh worker or as merged, and its dependents would start on stale work. For the same
+reason ``add`` refuses a slug whose ``worktree/<slug>`` branch already exists.
 
 Every mutating command (``add``, ``next``, ``done``) holds a ``flock`` on
 ``<plan>.json.lock`` and saves atomically (tempfile + ``os.replace``), so two
@@ -96,6 +100,7 @@ class Task:
     group: str | None
     blocked_by: tuple[str, ...]
     status: Status
+    reason: str | None = None
 
 
 @dataclasses.dataclass
@@ -125,6 +130,7 @@ def task_to_dict(task: Task) -> dict[str, object]:
         "group": task.group,
         "blocked_by": list(task.blocked_by),
         "status": task.status.value,
+        "reason": task.reason,
     }
 
 
@@ -141,13 +147,15 @@ def to_dict(plan: Plan) -> dict[str, object]:
     }
 
 
-def _strict(raw: object, fields: tuple[str, ...], what: str) -> Mapping[str, object]:
+def _strict(
+    raw: object, fields: tuple[str, ...], what: str, optional: tuple[str, ...] = ()
+) -> Mapping[str, object]:
     if not isinstance(raw, Mapping):
         raise PlanError(f"plan: {what} must be a JSON object; rewrite the file with plan.sh add")
     unknown = sorted(str(key) for key in raw if key not in fields)
     if unknown:
         raise PlanError(f"plan: {what} has unknown field(s) {', '.join(unknown)}; allowed: {', '.join(fields)}")
-    missing = [name for name in fields if name not in raw]
+    missing = [name for name in fields if name not in raw and name not in optional]
     if missing:
         raise PlanError(f"plan: {what} is missing field(s) {', '.join(missing)}; rewrite the file with plan.sh add")
     return raw
@@ -176,10 +184,14 @@ def _strings(raw: Mapping[str, object], name: str, what: str) -> tuple[str, ...]
 
 def task_from_dict(raw: object) -> Task:
     """Strict task reader: unknown, missing or wrongly typed fields raise ``PlanError``."""
-    data = _strict(raw, TASK_FIELDS, "task")
+    # ``reason`` is optional: plans written before it existed still load, and ``save`` adds it.
+    data = _strict(raw, TASK_FIELDS, "task", optional=("reason",))
     group = data["group"]
     if group is not None and not isinstance(group, str):
         raise PlanError("plan: task.group must be a string or null; use --group G or leave it out")
+    reason = data.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        raise PlanError("plan: task.reason must be a string or null; fix the plan file")
     status_text = _text(data, "status", "task")
     try:
         status = Status(status_text)
@@ -193,6 +205,7 @@ def task_from_dict(raw: object) -> Task:
         group=group,
         blocked_by=_strings(data, "blocked_by", "task"),
         status=status,
+        reason=reason,
     )
 
 
@@ -445,6 +458,10 @@ def _derive(
     if task.status in SETTLED:
         # A hand-verified task that is now merged becomes merged: merge_required plans need it.
         return Status.MERGED if merged else task.status
+    if task.status is Status.FAILED and task.reason:
+        # A recorded spawn failure beats the world: the branch that spawn left behind sits on the
+        # base sha, so it would read as merged (or as a running worker) on every later refresh.
+        return Status.FAILED
     if merged:
         return Status.MERGED
     if is_parked(state):
@@ -619,6 +636,13 @@ def cmd_add(args: argparse.Namespace) -> int:
                 merge_required=bool(args.merge_required),
                 tasks=[],
             )
+        # The same rule spawn.sh enforces, checked before the task exists: a leftover
+        # ``worktree/<slug>`` would be reused by the worker and its branch would read as done.
+        if branch_head(plan.repo, args.slug) is not None:
+            raise PlanError(
+                f"error: branch {branch_of(args.slug)} already exists in {plan.repo};"
+                " pick a new slug or delete the old branch"
+            )
         plan.tasks.append(
             Task(
                 slug=args.slug,
@@ -638,7 +662,10 @@ def cmd_add(args: argparse.Namespace) -> int:
 def _task_line(task: Task) -> str:
     group = task.group if task.group else "-"
     after = ",".join(task.blocked_by) if task.blocked_by else "-"
-    return f"{task.slug}  {task.status.value}  role={task.role} group={group} after={after}"
+    line = f"{task.slug}  {task.status.value}  role={task.role} group={group} after={after}"
+    if task.reason:
+        line += f"  reason={task.reason}"
+    return line
 
 
 def _loaded(path: Path) -> Plan:
@@ -724,6 +751,21 @@ def _started_label(task: Task) -> str:
     return f"{task.role}, {task.group}" if task.group else task.role
 
 
+def _spawn_failure(done: subprocess.CompletedProcess[str] | None, limit: float) -> str | None:
+    """Why one spawn call failed, or None when it succeeded (``None`` done means it timed out)."""
+    if done is None:
+        return f"timed out after {_seconds(limit)} s"
+    return f"rc {done.returncode}" if done.returncode != 0 else None
+
+
+def _failed_reason(name: str, task: Task, failure: str) -> str:
+    """The one line ``ls`` shows for a spawn that failed after it created the branch."""
+    return (
+        f"spawn failed ({failure}) after creating {branch_of(task.slug)};"
+        f" delete the branch or run plan.sh done {name} {task.slug}"
+    )
+
+
 def cmd_next(args: argparse.Namespace) -> int:
     _project, name, path = resolve_plan(args.plan)
     if not path.is_file():
@@ -746,16 +788,23 @@ def cmd_next(args: argparse.Namespace) -> int:
                 try:
                     done = subprocess.run(_spawn_cmd(plan, task, task.slug in dependents), timeout=limit)
                 except subprocess.TimeoutExpired:
-                    print(f"spawn failed: {task.slug} (timed out after {_seconds(limit)} s)")
-                    rc = 1
+                    done = None
+                failure = _spawn_failure(done, limit)
+                if failure is None:
+                    task.status = Status.RUNNING
+                    save(path, plan)
+                    print(f"started {task.slug} ({_started_label(task)})")
                     continue
-                if done.returncode != 0:
-                    print(f"spawn failed: {task.slug} (rc {done.returncode}); see output above")
-                    rc = 1
-                    continue
-                task.status = Status.RUNNING
+                rc = 1
+                # The pinned one-line failure, unchanged for a spawn that changed nothing.
+                suffix = "; see output above" if done is not None else ""
+                print(f"spawn failed: {task.slug} ({failure}){suffix}")
+                if branch_head(plan.repo, task.slug) is None:
+                    continue  # nothing left behind: the task stays pending and can be retried
+                task.status = Status.FAILED
+                task.reason = _failed_reason(name, task, failure)
                 save(path, plan)
-                print(f"started {task.slug} ({_started_label(task)})")
+                print(f"marked {task.slug} failed: {task.reason}")
             elif task.status is Status.PENDING:
                 failed = [dep for dep in task.blocked_by if dep in by_slug and by_slug[dep].status is Status.FAILED]
                 if failed:
@@ -784,6 +833,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         if task is None:
             raise UsageError(f"no task '{args.slug}' in plan {name}; plan.sh ls {name}")
         task.status = Status.VERIFIED
+        task.reason = None  # the hand verification replaces the recorded spawn failure
         validate(plan)
         save(path, plan)
     print(summary_line(name, plan))

@@ -15,8 +15,8 @@
     "base": { "type": "string", "pattern": "^[0-9a-f]{7,40}$", "description": "the pinned baseSha, or the merge base of the state base and HEAD" },
     "ahead": { "type": "integer", "minimum": 0 },
     "dirty": { "type": "integer", "minimum": 0, "description": "uncommitted paths, excluding .herdr-* and .changelog/pending.md" },
-    "kind": { "enum": ["code", "research"], "description": "from the brief header; code when the brief has no header" },
-    "limited": { "type": "boolean", "description": "true when the brief has no header, so only commits and a clean tree were checked" },
+    "kind": { "enum": ["code", "research", "review"], "description": "from the brief header; code when the brief has no header" },
+    "limited": { "type": "boolean", "description": "true when the brief has no header: the commit, files and check gates are skipped, so the worker is unverified (ok false with one reason saying so)" },
     "outside": {
       "type": "array",
       "maxItems": 50,

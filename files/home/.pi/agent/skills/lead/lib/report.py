@@ -32,7 +32,8 @@ HELP = """usage: report.sh KIND "one line" [--slug S]   (run exactly one of done
 KINDS = ("done", "need", "failed", "progress")
 LEDGER_PY = Path(__file__).resolve().parent / "ledger.py"
 VERIFY_SH = Path(__file__).resolve().parent.parent / "scripts" / "verify.sh"
-WRAPPER_GRACE = 30
+RERUN_PASSES = 2  # a queued rerun makes verify.sh run the check once more
+WRAPPER_GRACE = 60
 
 
 class UsageError(Exception):
@@ -145,6 +146,22 @@ def write_marker(root: Path, slug: str, raw: dict[str, object]) -> None:
     os.replace(tmp, target)
 
 
+def full_sha(worktree: str | None, sha: str) -> str:
+    """``--sha`` as the full commit id: the done marker is compared to verify's full ``head``."""
+    where = worktree or str(Path.cwd())
+    rev = f"{sha}^{{commit}}"
+    try:
+        out = subprocess.run(["git", "-C", where, "rev-parse", "--verify", rev],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as err:
+        raise UsageError(f"cannot run git in {where} to resolve sha '{sha}': {err}") from None
+    resolved = out.stdout.strip()
+    if out.returncode != 0 or not events.SHA_RE.fullmatch(resolved):
+        raise UsageError(f"unknown sha '{sha}' in {where}; pass a commit of the worker's worktree "
+                         f"(git -C {where} rev-parse --verify {rev})")
+    return resolved
+
+
 def ledger_project(state: dict[str, object]) -> str | None:
     project = state.get("ledgerProject")
     if isinstance(project, str) and project:
@@ -173,8 +190,8 @@ def clip(text: str, limit: int) -> str:
 
 
 def wrapper_timeout() -> int:
-    """Seconds for the detached wrapper: the check's own timeout plus room to start and report."""
-    return math.ceil(verify.default_timeout()) + WRAPPER_GRACE
+    """Seconds for the detached wrapper: every pass of the check plus room to start and report."""
+    return math.ceil(RERUN_PASSES * verify.default_timeout() + WRAPPER_GRACE)
 
 
 def start_verify(root: Path, slug: str, worktree: str | None) -> bool:
@@ -215,6 +232,9 @@ def run(argv: Sequence[str]) -> str:
     if not state:
         raise UsageError(f"no worker state for '{slug}'; check the slug (status.sh --all)")
     text = " ".join((opts.text or "").split())
+    if opts.sha:
+        worktree = state.get("worktreePath")
+        opts.sha = full_sha(worktree if isinstance(worktree, str) else None, opts.sha)
     need: dict[str, object] = {}
     if kind == "need":
         summary = clip(text, events.LIMITS["summary"])

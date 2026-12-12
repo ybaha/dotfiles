@@ -21,7 +21,7 @@
     },
     "group": { "type": "string", "pattern": "^(|[a-z0-9][a-z0-9_-]*)$", "maxLength": 32 },
     "role": { "type": "string", "description": "a role from roles.conf; empty means impl" },
-    "kind": { "enum": ["code", "research"] }
+    "kind": { "enum": ["code", "research", "review"], "description": "code needs commits and a check; research and review need neither" }
   },
   "allOf": [
     {

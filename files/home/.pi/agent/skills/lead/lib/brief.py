@@ -56,6 +56,7 @@ KEY_HINTS: Final[dict[str, str]] = {
 class Kind(str, enum.Enum):
     CODE = "code"
     RESEARCH = "research"
+    REVIEW = "review"
 
 
 class BriefError(ValueError):
@@ -244,9 +245,11 @@ def parse(text: str) -> tuple[BriefHeader | None, str]:
     try:
         kind = Kind(kind_text)
     except ValueError:
+        kinds = ", ".join(item.value for item in Kind)
         raise BriefError(
-            f"brief header: kind '{kind_text}' is not code or research;"
-            " use kind: code (commits and a check, both required) or kind: research (neither)"
+            f"brief header: kind '{kind_text}' is not one of {kinds};"
+            " use kind: code (commits and a check, both required) or kind: research / kind: review"
+            " (neither is required)"
         ) from None
     header = BriefHeader(
         slug=_parse_scalar(entries["slug"], "slug", line_of["slug"]),

@@ -89,12 +89,12 @@ class WhereTests(unittest.TestCase):
             {'slug': slug, 'sha': '', 'ahead': 0, 'dirty': 0, 'note': '',
              'at': at.strftime('%Y-%m-%dT%H:%M:%SZ')}))
 
-    def write_verify(self, slug, head='', ok=True, reasons=(), at=0.0):
+    def write_verify(self, slug, head='', ok=True, reasons=(), at=0.0, limited=False):
         directory = self.root / 'verify'
         directory.mkdir(exist_ok=True)
         result = verify.VerifyResult(
             v=verify.VERSION, slug=slug, ok=ok, at=at, head=head, base='b' * 40, ahead=1, dirty=0,
-            kind='code', limited=False, outside=(), check=None, reasons=tuple(reasons))
+            kind='code', limited=limited, outside=(), check=None, reasons=tuple(reasons))
         (directory / f'{slug}.json').write_text(json.dumps(verify.to_dict(result)))
 
     def write_verifying(self, slug):
@@ -215,6 +215,18 @@ class WhereTests(unittest.TestCase):
         out = self.run_where().stdout
         self.assertIn('DONE, UNVERIFIED: bad (verify failed: ' + reason[:49] + '…, 40m)', out)
         self.assertNotIn('second', out)
+
+    def test_done_unverified_limited_verify_says_no_brief_header(self):
+        """A worker with no brief header cannot be checked: the entry says why, not "verify failed"."""
+        wt = self.make_wt('nh', ahead=1)
+        self.worker('nh', 't2', status='done', wt=wt)
+        self.write_done('nh', age_s=10 * 60)
+        self.write_verify('nh', head=self.branch_head('nh'), ok=False, limited=True,
+                          reasons=('no brief header',))
+        out = self.run_where().stdout
+        self.assertIn('DONE, UNVERIFIED: nh (no brief header, 10m)', out)
+        self.assertNotIn('verify failed', out)
+        self.assertNotIn('VERIFIED, WAITING FOR MERGE', out)
 
     def test_done_unverified_verifying(self):
         wt = self.make_wt('ver', ahead=1)

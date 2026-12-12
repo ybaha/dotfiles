@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Verify a worker's worktree before its "done" is trusted: ``verify.sh SLUG``.
 
-Four checks, each one line of reason when it fails: commits ahead of the pinned base
-(research must have none), a clean tree, every changed path inside the brief's ``files``
-globs, and the brief's ``check`` command run once in the worktree under a timeout. A brief
-without front matter is ``limited``: only commits and the clean tree are checked.
+Four checks, each one line of reason when it fails: commits ahead of the pinned base (only
+``code`` work needs them; ``research`` and ``review`` may commit and may skip the check), a
+clean tree, every changed path inside the brief's ``files`` globs, and the brief's ``check``
+command run once in the worktree under a timeout. A worker whose state carries no brief
+header (spawned before headers existed) is never verified: the commit, files and check gates
+do not apply to it, its result says ``limited`` with one reason, and the run exits 0 without
+a ``failed`` event.
 
-Exit 0 verified, 1 failed, 2 usage or state error. The result lands atomically in
-``W/verify/<slug>.json`` (schema ``../schemas/verify-result.v1.json``) with the check
+Exit 0 verified or unverified, 1 failed, 2 usage or state error. The result lands atomically
+in ``W/verify/<slug>.json`` (schema ``../schemas/verify-result.v1.json``) with the check
 output tail in ``W/verify/<slug>.log``; a ``progress`` event confirms it and a
 ``failed`` event wakes the lead. Runs are serialised per slug by a flock, so the
 detached run that ``report.sh done`` starts and a lead's manual run never overlap; a
-``--bg`` run that finds the lock busy drops ``W/verify/<slug>.rerun``, and the live run
-repeats the checks once when the head moved in the meantime.
+``--bg`` run that finds the lock busy drops ``W/verify/<slug>.rerun``, and the run holding
+the lock reads that flag again after releasing it, repeating the checks when the head moved
+in the meantime.
 
 CLI: ``verify.py SLUG [--timeout SEC] [--bg]``
 """
@@ -46,6 +50,9 @@ KILL_GRACE: Final = 5
 RUNNING_SUFFIX: Final = ".running"
 RERUN_SUFFIX: Final = ".rerun"
 SIGTERM_EXIT: Final = 143
+NO_HEADER_REASON: Final = "no brief header: not verified"
+MAX_PASSES: Final = 2  # checks per run: the first pass plus the one a queued rerun can add
+KINDS: Final[tuple[str, ...]] = tuple(item.value for item in brief.Kind)
 
 
 class VerifyError(ValueError):
@@ -185,8 +192,8 @@ def from_dict(raw: object) -> VerifyResult:
     if not _is_int(version) or version != VERSION:
         raise ValueError(f"v must be {VERSION}")
     kind = _text(raw, "kind")
-    if kind not in tuple(item.value for item in brief.Kind):
-        raise ValueError("kind must be code or research")
+    if kind not in KINDS:
+        raise ValueError(f"kind must be one of {', '.join(KINDS)}")
     return VerifyResult(
         v=VERSION,
         slug=_text(raw, "slug"),
@@ -283,17 +290,25 @@ def resolve_base(state: Mapping[str, object], worktree: str, slug: str) -> str:
 def dirty_paths(worktree: str) -> list[str]:
     """Changed paths, minus the ``.herdr-*`` labels and ``.changelog/pending.md`` (as lib.sh does).
 
-    Read raw: a porcelain line starts with two status columns, so the first line's leading
-    space is part of the answer (`` M src/a.py``) and stripping it would clip the path.
+    ``-z`` gives NUL-separated entries, so a path with a space, a quote or non-ASCII characters
+    arrives verbatim instead of quoted and split. Each entry opens with the two status columns
+    and a space (``XY path``), and a rename or copy carries its original path as the next field:
+    the entry's own path is the one recorded.
     """
-    out = _git_raw(worktree, "status", "--porcelain")
-    if out is None:
+    raw = _git_raw(worktree, "status", "--porcelain", "-z")
+    if raw is None:
         raise VerifyError(f"cannot read git status in {worktree}; check the worktree")
+    fields = raw.split("\0")
     paths: list[str] = []
-    for line in out.split("\n"):
-        if not line.strip():
-            continue
-        path = line[3:].split(" ", 1)[0]
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4:
+            continue  # the empty tail, not an entry with a path
+        if "R" in entry[:2] or "C" in entry[:2]:
+            index += 1  # the original path of the rename or copy follows as its own field
+        path = entry[3:]
         if path.startswith(".herdr-") or path == ".changelog/pending.md":
             continue
         paths.append(path)
@@ -424,15 +439,17 @@ def run_check(cmd: str, worktree: str, timeout: float, log: Path) -> tuple[Check
 
 
 def _commit_reasons(kind: brief.Kind, ahead: int, base: str, reasons: list[str]) -> None:
-    if kind is brief.Kind.RESEARCH:
-        if ahead > 0:
-            reasons.append(clip(f"research task has {ahead} commits; research must not commit", REASON_MAX))
-    elif ahead <= 0:
+    """Only ``code`` work owes commits; research and review neither require nor forbid them."""
+    if kind is brief.Kind.CODE and ahead <= 0:
         reasons.append(f"no commits ahead of base {base[:7]}; commit your work")
 
 
 def inspect(root: Path, slug: str, state: Mapping[str, object], worktree: str, timeout: float) -> VerifyResult:
-    """Collect every failing reason into one result; nothing raises for a failed check."""
+    """Collect every failing reason into one result; nothing raises for a failed check.
+
+    A state without a brief header is not failed either: the commit, files and check gates are
+    skipped, the dirty count is still recorded, and one reason says the worker is unverified.
+    """
     header = header_of(state)
     kind = header.kind if header is not None else brief.Kind.CODE
     base = resolve_base(state, worktree, slug)
@@ -444,26 +461,40 @@ def inspect(root: Path, slug: str, state: Mapping[str, object], worktree: str, t
         raise VerifyError(f"cannot count the commits after {base[:7]} in {worktree}; check the worktree")
     ahead = int(ahead_text)
     dirty = dirty_paths(worktree)
+    if header is None:
+        return VerifyResult(
+            v=VERSION,
+            slug=slug,
+            ok=False,
+            at=round(time.time(), 3),
+            head=head,
+            base=base,
+            ahead=ahead,
+            dirty=len(dirty),
+            kind=kind.value,
+            limited=True,
+            outside=(),
+            check=None,
+            reasons=(NO_HEADER_REASON,),
+        )
     reasons: list[str] = []
     _commit_reasons(kind, ahead, base, reasons)
     if dirty:
         reasons.append(
             clip(f"{len(dirty)} uncommitted files (e.g. {dirty[0]}); commit or remove them", REASON_MAX)
         )
-    outside: tuple[str, ...] = ()
-    if header is not None:
-        changed = changed_paths(worktree, base)
-        unmatched = [path for path in changed if not any(brief.glob_match(path, glob) for glob in header.files)]
-        outside = tuple(unmatched[:OUTSIDE_MAX])
-        if unmatched:
-            reasons.append(
-                clip(
-                    f"{len(unmatched)} files outside the brief's files (e.g. {', '.join(unmatched[:2])})",
-                    REASON_MAX,
-                )
+    changed = changed_paths(worktree, base)
+    unmatched = [path for path in changed if not any(brief.glob_match(path, glob) for glob in header.files)]
+    outside = tuple(unmatched[:OUTSIDE_MAX])
+    if unmatched:
+        reasons.append(
+            clip(
+                f"{len(unmatched)} files outside the brief's files (e.g. {', '.join(unmatched[:2])})",
+                REASON_MAX,
             )
+        )
     check: CheckRun | None = None
-    if header is not None and header.check:
+    if header.check:
         check, output = run_check(header.check, worktree, timeout, log_path(root, slug))
         if check.timed_out:
             reasons.append(f"check timed out after {timeout:g} s")
@@ -537,7 +568,11 @@ def is_running(root: Path, slug: str) -> bool:
 
 
 def status(root: Path, slug: str, head: str | None = None) -> str:
-    """``running`` | ``none`` | ``stale`` (result for another head) | ``verified`` | ``failed``."""
+    """``running`` | ``none`` | ``stale`` (another head) | ``verified`` | ``unverified`` | ``failed``.
+
+    ``unverified`` is the result of a worker without a brief header: it was never checked, so it
+    is neither verified nor a failure.
+    """
     if is_running(root, slug):
         return "running"
     result = load_result(root, slug)
@@ -545,6 +580,8 @@ def status(root: Path, slug: str, head: str | None = None) -> str:
         return "none"
     if head and result.head != head:
         return "stale"
+    if result.limited:
+        return "unverified"
     return "verified" if result.ok else "failed"
 
 
@@ -585,11 +622,12 @@ def _clear_running(root: Path, slug: str) -> None:
 
 
 def announce(root: Path, result: VerifyResult) -> None:
-    """One watcher event: ``progress`` when verified, ``failed`` (wakes the lead) when not."""
-    if result.ok:
-        if result.limited:
-            detail = "limited: no brief header"
-        elif result.check is not None:
+    """One watcher event: ``progress`` for a skip or a pass, ``failed`` (wakes the lead) otherwise."""
+    if result.limited and result.reasons == (NO_HEADER_REASON,):
+        kind = events.Kind.PROGRESS.value
+        summary = "verify: skipped (no brief header)"
+    elif result.ok:
+        if result.check is not None:
             detail = f"{result.ahead} commits, check {result.check.secs:g}s"
         else:
             detail = f"{result.ahead} commits, no check"
@@ -608,9 +646,38 @@ def announce(root: Path, result: VerifyResult) -> None:
 
 
 def run(root: Path, slug: str, timeout: float, *, bg: bool = False) -> VerifyResult:
-    """Verify one worker under its lock; raises AlreadyRunning when ``--bg`` finds it busy."""
+    """Verify one worker under its lock; raises AlreadyRunning when ``--bg`` finds it busy.
+
+    The queued rerun is read once more after the lock is released, because a ``--bg`` run that
+    finds the lock busy writes its flag while the run before it is between the last check and
+    the unlock.
+    """
     state = _state(root, slug)
     worktree = _worktree(state, slug)
+    result = _one_pass(root, slug, state, worktree, timeout, bg=bg)
+    for _ in range(MAX_PASSES - 1):
+        repeat = _rerun_wanted(root, slug, result, worktree)
+        if not repeat and rerun_path(root, slug).exists():
+            repeat = _rerun_wanted(root, slug, result, worktree)  # the lock is free: look again
+        if not repeat:
+            break
+        try:
+            result = _one_pass(root, slug, state, worktree, timeout, bg=True)
+        except AlreadyRunning:
+            break  # the run that took the lock verifies this head itself
+    return result
+
+
+def _one_pass(
+    root: Path,
+    slug: str,
+    state: Mapping[str, object],
+    worktree: str,
+    timeout: float,
+    *,
+    bg: bool,
+) -> VerifyResult:
+    """One inspect, result and event under the lock; AlreadyRunning when ``bg`` finds it busy."""
     handle = _acquire(root, slug, bg=bg)
     try:
         _write_running(root, slug)
@@ -618,7 +685,7 @@ def run(root: Path, slug: str, timeout: float, *, bg: bool = False) -> VerifyRes
             result = inspect(root, slug, state, worktree, timeout)
             write_result(root, result)
             announce(root, result)
-            return _rerun_if_head_moved(root, slug, state, worktree, timeout, result)
+            return result
         finally:
             _clear_running(root, slug)
     finally:
@@ -630,7 +697,7 @@ def rerun_path(root: Path, slug: str) -> Path:
 
 
 def queue_rerun(root: Path, slug: str) -> None:
-    """Ask the run that holds the lock to check again: it reads this before releasing it."""
+    """Ask the run that holds the lock to check again: it reads this once the lock is free."""
     path = rerun_path(root, slug)
     statepath.guard_write(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -653,23 +720,10 @@ def _consume_rerun(root: Path, slug: str) -> bool:
     return True
 
 
-def _rerun_if_head_moved(
-    root: Path,
-    slug: str,
-    state: Mapping[str, object],
-    worktree: str,
-    timeout: float,
-    first: VerifyResult,
-) -> VerifyResult:
-    """Check once more, still under the lock, when a queued run saw a newer head than ``first``."""
-    if not _consume_rerun(root, slug):
-        return first
-    if not needs_rerun(True, first.head, _git(worktree, "rev-parse", "HEAD")):
-        return first
-    second = inspect(root, slug, state, worktree, timeout)
-    write_result(root, second)
-    announce(root, second)
-    return second
+def _rerun_wanted(root: Path, slug: str, result: VerifyResult, worktree: str) -> bool:
+    """Consume a queued rerun; True when it asks for another pass because the head moved."""
+    queued = _consume_rerun(root, slug)
+    return needs_rerun(queued, result.head, _git(worktree, "rev-parse", "HEAD"))
 
 
 # --- CLI ----------------------------------------------------------------------
@@ -685,13 +739,9 @@ def default_timeout() -> float:
 
 
 def _describe(result: VerifyResult) -> str:
-    if result.limited:
-        detail = "limited: no brief header"
-    elif result.check is not None:
-        detail = f"{result.ahead} ahead of {result.base[:7]}, check {result.check.secs:g}s"
-    else:
-        detail = f"{result.ahead} ahead of {result.base[:7]}, no check"
-    return detail
+    if result.check is not None:
+        return f"{result.ahead} ahead of {result.base[:7]}, check {result.check.secs:g}s"
+    return f"{result.ahead} ahead of {result.base[:7]}, no check"
 
 
 def _slug_ok(slug: str) -> bool:
@@ -768,6 +818,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return report_failure(root, args.slug, str(err))
         print(f"error: {err}", file=sys.stderr)
         return 2
+    if result.limited:
+        print(f"unverified: {result.slug} (no brief header)")
+        return 0
     if result.ok:
         print(f"verified: {result.slug} ({_describe(result)})")
         return 0

@@ -36,7 +36,12 @@ DONE_AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 MINUTE = 60
 HOUR = 60 * MINUTE
 DAY = 24 * HOUR
-VERIFY_PART = {"running": "verifying", "none": "not verified", "stale": "stale verify"}
+VERIFY_PART = {
+    "running": "verifying",
+    "none": "not verified",
+    "stale": "stale verify",
+    "unverified": "no brief header",
+}
 SECTION_ENTRY_MAX = 6
 GIT_TIMEOUT = 10
 WORKER_HINT = "where.sh --max-lines 40"
@@ -145,8 +150,14 @@ def finished_entry(
 
 def verify_part(root: Path, slug: str, vstatus: str) -> str:
     """The one word that says why a finished worker does not count as verified."""
+    if vstatus == "unverified":
+        return VERIFY_PART["unverified"]
     if vstatus == "failed":
         result = verify.load_result(root, slug)
+        if result is not None and result.limited:
+            # A result the verifier could not complete: no brief header to check the work against,
+            # so the missing header is the reason, not the checks it could not run.
+            return VERIFY_PART["unverified"]
         if result is not None and result.reasons:
             return f"verify failed: {trim50(result.reasons[0])}"
         return "verify failed"

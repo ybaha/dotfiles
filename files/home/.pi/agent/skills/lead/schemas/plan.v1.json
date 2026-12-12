@@ -32,6 +32,11 @@
           "status": {
             "enum": ["pending", "running", "done", "verified", "merged", "failed"],
             "description": "derived from the world; verified and merged are sticky"
+          },
+          "reason": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "description": "why a failed spawn left this task failed (plan.sh next), or null; optional, so plans written before it existed still load"
           }
         }
       }
