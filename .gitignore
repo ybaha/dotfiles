@@ -23,6 +23,7 @@ files/home/.pi/agent/skills/omarchy-app
 **/.DS_Store
 **/.venv/
 **/__pycache__/
+**/.ruff_cache/
 **/*.pyc
 **/*.log
 **/*.sqlite

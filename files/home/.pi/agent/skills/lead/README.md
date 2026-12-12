@@ -5,7 +5,7 @@ Rules and flow live in `SKILL.md`; the end-to-end reference is `docs/agent-stack
 
 Public paths in `scripts/` never move; `watch.py` stays in `scripts/` because watcher PIDs are
 validated by its exact path. Python modules live in `lib/` and are imported or exec'd by the
-wrappers below; nothing outside this skill calls them by path.
+wrappers below. `scripts/{events,ledger,report,where}.py` are exec shims to `lib/` for old callers (importing them is refused).
 
 ## Commands (`scripts/`, public and stable)
 
