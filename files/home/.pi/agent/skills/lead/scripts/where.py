@@ -8,8 +8,29 @@ import os
 import re
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+HELPER_FRESH_SECONDS = 180
+
+
+def helpers_active(worktree: str, now: float | None = None) -> bool:
+    """True if the worker's Pi background subagents wrote output recently.
+
+    hc reports a Pi chat as done/idle between turns even while its background
+    subagents keep working; their task output files live under
+    /tmp/pi-subagents-<uid>/<cwd with / as ->/<session>/tasks/*.output.
+    """
+    if not worktree:
+        return False
+    base = Path(os.environ.get("PI_SUBAGENTS_TMP") or f"/tmp/pi-subagents-{os.getuid()}")
+    folder = base / worktree.strip("/").replace("/", "-")
+    cutoff = (now if now is not None else time.time()) - HELPER_FRESH_SECONDS
+    try:
+        return any(f.stat().st_mtime >= cutoff for f in folder.glob("*/tasks/*.output"))
+    except OSError:
+        return False
 
 try:
     from typing import Any
@@ -618,7 +639,10 @@ def main() -> None:
             running_worker_slugs.append(slug)
         elif hc_status in ("idle", "done"):
             if not has_done and not merged and ahead > 0:
-                running_idle_slugs.append(f"{slug} (idle, no report)")
+                if helpers_active(row["wt"]):
+                    running_worker_slugs.append(slug)
+                else:
+                    running_idle_slugs.append(f"{slug} (idle, no report)")
 
     worker_need_lines: list[str] = []
     if error_slugs:

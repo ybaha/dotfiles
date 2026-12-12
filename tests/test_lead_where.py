@@ -352,3 +352,30 @@ class WhereTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HelpersActiveTests(unittest.TestCase):
+    """A Pi worker shows done between turns while its background subagents still run."""
+
+    def test_recent_subagent_output_counts_as_working(self):
+        import importlib.util, time
+        script = Path(__file__).resolve().parents[1] / "files/home/.pi/agent/skills/lead/scripts/where.py"
+        spec = importlib.util.spec_from_file_location("where_mod", script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["PI_SUBAGENTS_TMP"] = tmp
+            try:
+                wt = "/home/x/.herdr/worktrees/repo/slug"
+                self.assertFalse(mod.helpers_active(wt))
+                tasks = Path(tmp) / "home-x-.herdr-worktrees-repo-slug" / "sess" / "tasks"
+                tasks.mkdir(parents=True)
+                out = tasks / "a.output"
+                out.write_text("x")
+                self.assertTrue(mod.helpers_active(wt))
+                old = time.time() - 600
+                os.utime(out, (old, old))
+                self.assertFalse(mod.helpers_active(wt))
+                self.assertFalse(mod.helpers_active(""))
+            finally:
+                del os.environ["PI_SUBAGENTS_TMP"]
