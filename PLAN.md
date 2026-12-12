@@ -172,6 +172,24 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 - std: accept | P2 | spawn.sh:196 | stored header has base "" | store the pinned header (base = sha).
 - std: accept | P2 | brief.py pin | CRLF line loses `\r` | keep it.
 
+### S2 verify
+- spec+std: accept | P1 | verify.py dirty_paths | `.strip()` eats the first porcelain line's leading space → exclusions miss, path clipped | read raw output; test tracked ` M` files incl. `.changelog/pending.md`.
+- spec: accept | P2 | report.py:191 | a second done while an old verify runs → `--bg` exits, old head's result wins, new head never verified | `--bg` on a busy lock leaves a `.rerun` flag; the running verify re-runs once at the end when HEAD moved.
+- spec: accept | P2 | verify.py:4 | docstring says six checks | fix.
+- std: accept | P2 | report.py:179 | wrapper timeout parsing differs from verify.py (+60 vs +30, ints only) | reuse `verify.default_timeout`, +30; `.out` log kept and documented.
+- std: accept | P2 | report.py:187 / verify.py run_check | SIGTERM from `timeout` orphans the check's process group | trap SIGTERM and kill the group.
+- std: accept | P2 | verify.py:316 | `communicate()` after kill has no timeout | 5 s, then close.
+- std: accept | P2 | verify.py:549 | VerifyError in the auto run leaves no result and no event | in `--bg` mode write a not-ok result + `failed` event.
+- std: accept | P2 | test_verify.py | report hook failure path untested | `report.sh done` with a failing check → `failed` event; unit test for the timeout parser.
+
+### S4 review package
+- spec+std: accept | P1 | review.py:117 | strict decoding: non-UTF-8 diff → traceback | decode bytes with "replace" (git + brief read); test with \xff bytes.
+- spec: accept | P2 | review.py:223 | one over-cap file empties the Diff; `break` drops later small files | truncate a lone big file at a line boundary; `continue` past big ones.
+- std: accept | P2 | review.py:329 | pack-number race overwrites | exclusive create, retry n+1.
+- std: accept | P2 | review-pack.sh | no `set -euo pipefail` | add.
+- std: accept | P2 | review.py brief_of | unreadable pinned brief shown as "no pinned brief" | say unreadable + path.
+- std: accept | P2 | test_review_pack.py | rename, `--since` beats fix history, short fromHead untested | add tests.
+
 ## Subagent runs
 
 | Model | Runs |

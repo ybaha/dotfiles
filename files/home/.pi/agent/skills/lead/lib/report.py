@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import events  # noqa: E402
 import statepath  # noqa: E402
+import verify  # noqa: E402
 
 HELP = """usage: report.sh KIND "one line" [--slug S]   (run exactly one of done/need/failed last)
   done "what you finished"                          lead is told; you are finished
@@ -30,7 +32,7 @@ HELP = """usage: report.sh KIND "one line" [--slug S]   (run exactly one of done
 KINDS = ("done", "need", "failed", "progress")
 LEDGER_PY = Path(__file__).resolve().parent / "ledger.py"
 VERIFY_SH = Path(__file__).resolve().parent.parent / "scripts" / "verify.sh"
-VERIFY_TIMEOUT_DEFAULT = 900
+WRAPPER_GRACE = 30
 
 
 class UsageError(Exception):
@@ -170,10 +172,9 @@ def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def verify_timeout() -> int:
-    """The check timeout in seconds: ``LEAD_VERIFY_TIMEOUT`` or 900."""
-    raw = os.environ.get("LEAD_VERIFY_TIMEOUT", "")
-    return int(raw) if raw.isdigit() and int(raw) > 0 else VERIFY_TIMEOUT_DEFAULT
+def wrapper_timeout() -> int:
+    """Seconds for the detached wrapper: the check's own timeout plus room to start and report."""
+    return math.ceil(verify.default_timeout()) + WRAPPER_GRACE
 
 
 def start_verify(root: Path, slug: str, worktree: str | None) -> bool:
@@ -191,7 +192,7 @@ def start_verify(root: Path, slug: str, worktree: str | None) -> bool:
         result.unlink(missing_ok=True)
         with open(log, "ab") as handle:
             subprocess.Popen(
-                ["timeout", str(verify_timeout() + 60), str(VERIFY_SH), slug, "--bg"],
+                ["timeout", str(wrapper_timeout()), str(VERIFY_SH), slug, "--bg"],
                 cwd=worktree or str(Path.cwd()),
                 stdin=subprocess.DEVNULL,
                 stdout=handle,

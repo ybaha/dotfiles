@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ SCHEMAS = SKILL / "schemas"
 
 sys.path.insert(0, str(LIB))
 import events  # noqa: E402
+import report  # noqa: E402
 import verify  # noqa: E402
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -255,18 +257,147 @@ class StatusTests(VerifyCase):
         self.assertEqual(verify.load_result(self.root, "other"), None)
 
 
-class LockTests(VerifyCase):
-    def test_bg_exits_zero_when_a_run_holds_the_lock(self):
+class DirtyTests(VerifyCase):
+    def test_the_first_porcelain_line_keeps_its_leading_space(self):
+        (self.wt / "src" / "a.py").write_text("a = 2\n")
+        self.assertEqual(verify.dirty_paths(str(self.wt)), ["src/a.py"])
+        (self.wt / "src" / "z.py").write_text("z = 1\n")
+        self.assertEqual(verify.dirty_paths(str(self.wt)), ["src/a.py", "src/z.py"])
         self.commit("src/a.py")
+        (self.wt / "src" / "a.py").write_text("a = 3\n")
         self.write_state()
+        self.assertEqual(self.verify().returncode, 1)
+        data = self.result()
+        self.assertEqual(data["dirty"], 1)
+        self.assertEqual(data["reasons"], ["1 uncommitted files (e.g. src/a.py); commit or remove them"])
+
+    def test_tracked_herdr_labels_and_the_changelog_file_are_not_dirt(self):
+        self.commit(".herdr-pane", "pane-a\n")
+        self.commit(".changelog/pending.md", "one\n")
+        (self.wt / ".herdr-pane").write_text("pane-b\n")
+        (self.wt / ".changelog" / "pending.md").write_text("two\n")
+        self.assertEqual(verify.dirty_paths(str(self.wt)), [])
+        self.write_state(header=False)
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.result()["dirty"], 0)
+
+
+class LockTests(VerifyCase):
+    def hold_lock(self) -> int:
         directory = self.root / "verify"
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, exist_ok=True)
         handle = os.open(directory / "api.lock", os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, handle)
         fcntl.flock(handle, fcntl.LOCK_EX)
+        return handle
+
+    def test_bg_exits_zero_and_queues_a_rerun_when_a_run_holds_the_lock(self):
+        self.commit("src/a.py")
+        self.write_state()
+        self.hold_lock()
         out = self.verify("--bg")
-        self.assertEqual((out.returncode, out.stdout), (0, "verify already running for api\n"))
-        self.assertFalse((directory / "api.json").exists())
+        self.assertEqual((out.returncode, out.stdout), (0, "verify already running for api; rerun queued\n"))
+        self.assertFalse((self.root / "verify" / "api.json").exists())
+        self.assertTrue((self.root / "verify" / "api.rerun").exists())
+
+
+class RerunTests(VerifyCase):
+    def test_needs_rerun_only_when_the_head_moved(self):
+        self.assertTrue(verify.needs_rerun(True, "a" * 40, "b" * 40))
+        self.assertFalse(verify.needs_rerun(True, "a" * 40, "a" * 40))
+        self.assertFalse(verify.needs_rerun(False, "a" * 40, "b" * 40))
+        self.assertFalse(verify.needs_rerun(True, "a" * 40, None))
+
+    def test_the_flag_is_consumed_without_a_second_pass_when_the_head_stood_still(self):
+        head = self.commit("src/a.py")
+        self.write_state()
+        flag = self.root / "verify" / "api.rerun"
+        flag.parent.mkdir(parents=True)
+        flag.write_text("1\n")
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(flag.exists())
+        self.assertEqual(self.result()["head"], head)
+        self.assertEqual(len(self.inbox()), 1)
+
+    def test_a_queued_rerun_repeats_once_when_the_head_moved(self):
+        first = self.commit("src/a.py")
+        once = Path(self.tmp.name) / "once"
+        flag = self.root / "verify" / "api.rerun"
+        flag.parent.mkdir(parents=True)
+        check = f"if [ ! -e {once} ]; then touch {once}; echo 1 > {flag}; git commit -q --allow-empty -m more; fi"
+        self.write_state(check=check)
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        moved = git(self.wt, "rev-parse", "HEAD")
+        self.assertNotEqual(moved, first)
+        self.assertEqual(self.result()["head"], moved)
+        self.assertFalse(flag.exists())
+        self.assertEqual(len(self.inbox()), 2)
+
+
+class SigtermTests(VerifyCase):
+    def test_sigterm_takes_the_check_down_with_it(self):
+        self.commit("src/a.py")
+        pidfile = Path(self.tmp.name) / "check.pid"
+        self.write_state(check=f"echo $$ > {pidfile}; sleep 30")
+        proc = subprocess.Popen(
+            [str(SCRIPTS / "verify.sh"), self.slug, "--timeout", "60"], env=self.env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(proc.kill if proc.poll() is None else proc.poll)
+        deadline = time.monotonic() + 10
+        pid = 0
+        while time.monotonic() < deadline:
+            try:
+                pid = int(pidfile.read_text().strip())
+                break
+            except (OSError, ValueError):
+                time.sleep(0.05)
+        self.assertNotEqual(pid, 0, "the check never started")
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=15), verify.SIGTERM_EXIT)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and verify._pid_alive(pid):
+            time.sleep(0.05)
+        self.assertFalse(verify._pid_alive(pid), f"the check (pid {pid}) survived verify.py")
+        self.assertFalse((self.root / "verify" / "api.running").exists())
+
+
+class BgFailureTests(VerifyCase):
+    def test_a_bg_run_that_cannot_inspect_records_a_failure(self):
+        plain = Path(self.tmp.name) / "plain"
+        plain.mkdir()
+        (self.root / f"{self.slug}.json").write_text(json.dumps({
+            "slug": self.slug, "terminal": "t9", "worktreePath": str(plain), "base": "master",
+            "repoRoot": str(plain), "lead": {"terminal": "t1", "cwd": str(plain)},
+            "group": None, "next": False, "baseSha": None, "brief": None, "header": None,
+        }))
+        out = self.verify("--bg")
+        self.assertEqual((out.returncode, out.stderr), (1, ""))
+        self.assertTrue(out.stdout.startswith("verify failed: api: cannot find the merge base of master"), out.stdout)
+        data = self.result()
+        self.assertFalse(data["ok"])
+        self.assertEqual(len(data["reasons"]), 1)
+        self.assertTrue(data["reasons"][0].startswith("cannot find the merge base of master"))
+        self.assertEqual((data["head"], data["base"], data["check"]), ("", "", None))
+        [event] = self.inbox()
+        self.assertEqual((event["kind"], event["source"]), ("failed", "watcher"))
+        self.assertTrue(event["summary"].startswith("verify: cannot find the merge base of master"), event["summary"])
+
+    def test_the_same_failure_without_bg_stays_an_error(self):
+        plain = Path(self.tmp.name) / "plain"
+        plain.mkdir()
+        (self.root / f"{self.slug}.json").write_text(json.dumps({
+            "slug": self.slug, "terminal": "t9", "worktreePath": str(plain), "base": "master",
+            "repoRoot": str(plain), "lead": {"terminal": "t1", "cwd": str(plain)},
+            "group": None, "next": False, "baseSha": None, "brief": None, "header": None,
+        }))
+        out = self.verify()
+        self.assertEqual((out.returncode, out.stdout), (2, ""))
+        self.assertTrue(out.stderr.startswith("error: cannot find the merge base of master"), out.stderr)
+        self.assertFalse((self.root / "verify" / "api.json").exists())
 
 
 class ErrorTests(VerifyCase):
@@ -341,6 +472,22 @@ class ReportHookTests(VerifyCase):
         data = self.wait_for_result(lambda item: item.get("head") == head)
         self.assertTrue(data["ok"])
 
+    def test_a_failing_check_reaches_the_inbox_as_a_failed_verify_event(self):
+        self.commit("src/a.py")
+        self.write_state(check="exit 3")
+        out = self.report("1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        deadline = time.monotonic() + 10
+        event = None
+        while time.monotonic() < deadline and event is None:
+            event = next((item for item in self.inbox()
+                          if item["kind"] == "failed" and str(item["summary"]).startswith("verify:")), None)
+            time.sleep(0.1)
+        self.assertIsNotNone(event, f"no failed verify event; inbox: {self.inbox()!r}")
+        assert event is not None
+        self.assertEqual(event["source"], "watcher")
+        self.assertIn("check failed (rc 3)", event["summary"])
+
 
 class ClipTests(unittest.TestCase):
     def test_clip_keeps_reasons_short(self):
@@ -356,6 +503,14 @@ class ClipTests(unittest.TestCase):
         self.assertEqual(verify.default_timeout(), 42)
         os.environ["LEAD_VERIFY_TIMEOUT"] = "nope"
         self.assertEqual(verify.default_timeout(), verify.DEFAULT_TIMEOUT)
+
+
+class ReportTimeoutTests(unittest.TestCase):
+    def test_wrapper_timeout_is_the_check_timeout_plus_grace(self):
+        self.assertEqual(report.wrapper_timeout(), verify.DEFAULT_TIMEOUT + report.WRAPPER_GRACE)
+        os.environ["LEAD_VERIFY_TIMEOUT"] = "1800.5"
+        self.addCleanup(os.environ.pop, "LEAD_VERIFY_TIMEOUT", None)
+        self.assertEqual(report.wrapper_timeout(), 1831)
 
 
 class SchemaTests(unittest.TestCase):

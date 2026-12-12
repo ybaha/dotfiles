@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Verify a worker's worktree before its "done" is trusted: ``verify.sh SLUG``.
 
-Six checks, each one line of reason when it fails: commits ahead of the pinned base,
-a clean tree, every changed path inside the brief's ``files`` globs, and the brief's
-``check`` command run once in the worktree under a timeout. A brief without front
-matter is ``limited``: only commits and the clean tree are checked.
+Four checks, each one line of reason when it fails: commits ahead of the pinned base
+(research must have none), a clean tree, every changed path inside the brief's ``files``
+globs, and the brief's ``check`` command run once in the worktree under a timeout. A brief
+without front matter is ``limited``: only commits and the clean tree are checked.
 
 Exit 0 verified, 1 failed, 2 usage or state error. The result lands atomically in
 ``W/verify/<slug>.json`` (schema ``../schemas/verify-result.v1.json``) with the check
 output tail in ``W/verify/<slug>.log``; a ``progress`` event confirms it and a
 ``failed`` event wakes the lead. Runs are serialised per slug by a flock, so the
-detached run that ``report.sh done`` starts and a lead's manual run never overlap.
+detached run that ``report.sh done`` starts and a lead's manual run never overlap; a
+``--bg`` run that finds the lock busy drops ``W/verify/<slug>.rerun``, and the live run
+repeats the checks once when the head moved in the meantime.
 
 CLI: ``verify.py SLUG [--timeout SEC] [--bg]``
 """
@@ -40,7 +42,10 @@ DEFAULT_TIMEOUT: Final = 900
 REASON_MAX: Final = 160
 OUTSIDE_MAX: Final = 50
 LOG_TAIL: Final = 60
+KILL_GRACE: Final = 5
 RUNNING_SUFFIX: Final = ".running"
+RERUN_SUFFIX: Final = ".rerun"
+SIGTERM_EXIT: Final = 143
 
 
 class VerifyError(ValueError):
@@ -276,12 +281,16 @@ def resolve_base(state: Mapping[str, object], worktree: str, slug: str) -> str:
 
 
 def dirty_paths(worktree: str) -> list[str]:
-    """Changed paths, minus the ``.herdr-*`` labels and ``.changelog/pending.md`` (as lib.sh does)."""
-    out = _git(worktree, "status", "--porcelain")
+    """Changed paths, minus the ``.herdr-*`` labels and ``.changelog/pending.md`` (as lib.sh does).
+
+    Read raw: a porcelain line starts with two status columns, so the first line's leading
+    space is part of the answer (`` M src/a.py``) and stripping it would clip the path.
+    """
+    out = _git_raw(worktree, "status", "--porcelain")
     if out is None:
         raise VerifyError(f"cannot read git status in {worktree}; check the worktree")
     paths: list[str] = []
-    for line in out.splitlines():
+    for line in out.split("\n"):
         if not line.strip():
             continue
         path = line[3:].split(" ", 1)[0]
@@ -353,8 +362,22 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def _close_pipes(proc: subprocess.Popen[bytes]) -> None:
+    """Give up on the pipes of a check that would not die; the result still gets what was read."""
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def run_check(cmd: str, worktree: str, timeout: float, log: Path) -> tuple[CheckRun, str]:
-    """Run the brief's check in the worktree; on timeout the whole process group dies."""
+    """Run the brief's check in the worktree; on timeout the whole process group dies.
+
+    While it runs, SIGTERM (``timeout`` killing verify.py) takes the check's group down too,
+    so no orphaned check keeps running after its verifier is gone.
+    """
     started = time.monotonic()
     try:
         proc = subprocess.Popen(
@@ -367,13 +390,29 @@ def run_check(cmd: str, worktree: str, timeout: float, log: Path) -> tuple[Check
         )
     except OSError as err:
         raise VerifyError(f"cannot run the check '{cmd}': {err.strerror}") from err
+
+    def _on_term(signum: int, frame: object) -> None:
+        _kill_group(proc)
+        raise SystemExit(SIGTERM_EXIT)
+
+    previous = signal.signal(signal.SIGTERM, _on_term)
     timed_out = False
     try:
         output, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
         _kill_group(proc)
-        output, _ = proc.communicate()
+        try:
+            output, _ = proc.communicate(timeout=KILL_GRACE)
+        except subprocess.TimeoutExpired as stuck:
+            output = stuck.output or b""
+            _close_pipes(proc)
+            try:
+                proc.wait(timeout=KILL_GRACE)
+            except subprocess.SubprocessError:
+                pass
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     secs = round(time.monotonic() - started, 3)
     text = output.decode("utf-8", "replace")
     write_log(log, text)
@@ -579,11 +618,58 @@ def run(root: Path, slug: str, timeout: float, *, bg: bool = False) -> VerifyRes
             result = inspect(root, slug, state, worktree, timeout)
             write_result(root, result)
             announce(root, result)
-            return result
+            return _rerun_if_head_moved(root, slug, state, worktree, timeout, result)
         finally:
             _clear_running(root, slug)
     finally:
         os.close(handle)
+
+
+def rerun_path(root: Path, slug: str) -> Path:
+    return _verify_dir(root) / f"{slug}{RERUN_SUFFIX}"
+
+
+def queue_rerun(root: Path, slug: str) -> None:
+    """Ask the run that holds the lock to check again: it reads this before releasing it."""
+    path = rerun_path(root, slug)
+    statepath.guard_write(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+
+def needs_rerun(queued: bool, verified_head: str, current_head: str | None) -> bool:
+    """A queued rerun is only worth a second pass when the head moved since the result."""
+    return queued and bool(current_head) and current_head != verified_head
+
+
+def _consume_rerun(root: Path, slug: str) -> bool:
+    path = rerun_path(root, slug)
+    if not path.exists():
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        pass  # a flag that will not go away must not fail the run
+    return True
+
+
+def _rerun_if_head_moved(
+    root: Path,
+    slug: str,
+    state: Mapping[str, object],
+    worktree: str,
+    timeout: float,
+    first: VerifyResult,
+) -> VerifyResult:
+    """Check once more, still under the lock, when a queued run saw a newer head than ``first``."""
+    if not _consume_rerun(root, slug):
+        return first
+    if not needs_rerun(True, first.head, _git(worktree, "rev-parse", "HEAD")):
+        return first
+    second = inspect(root, slug, state, worktree, timeout)
+    write_result(root, second)
+    announce(root, second)
+    return second
 
 
 # --- CLI ----------------------------------------------------------------------
@@ -608,6 +694,54 @@ def _describe(result: VerifyResult) -> str:
     return detail
 
 
+def _slug_ok(slug: str) -> bool:
+    return bool(events.SLUG_RE.match(slug)) and len(slug) <= events.LIMITS["slug"]
+
+
+def failed_result(root: Path, slug: str, reason: str) -> VerifyResult:
+    """A not-ok result for a run that could not inspect: the error line becomes the reason."""
+    state = events.load_state(root, slug)
+    header = header_of(state) if state else None
+    kind = header.kind if header is not None else brief.Kind.CODE
+    head = base = ""
+    raw = state.get("worktreePath")
+    worktree = raw if isinstance(raw, str) and raw else ""
+    if worktree and Path(worktree).is_dir():
+        head = _git(worktree, "rev-parse", "HEAD") or ""
+        try:
+            base = resolve_base(state, worktree, slug)
+        except VerifyError:
+            base = ""
+    return VerifyResult(
+        v=VERSION,
+        slug=slug,
+        ok=False,
+        at=round(time.time(), 3),
+        head=head,
+        base=base,
+        ahead=0,
+        dirty=0,
+        kind=kind.value,
+        limited=header is None,
+        outside=(),
+        check=None,
+        reasons=(clip(reason, REASON_MAX),),
+    )
+
+
+def report_failure(root: Path, slug: str, reason: str) -> int:
+    """A detached run cannot print into a terminal: leave the failure as a result and an event."""
+    result = failed_result(root, slug, reason)
+    try:
+        write_result(root, result)
+    except OSError as err:
+        print(f"error: {reason}; cannot write {result_path(root, slug)}: {err.strerror}", file=sys.stderr)
+        return 2
+    announce(root, result)
+    print(f"verify failed: {slug}: {result.reasons[0]}")
+    return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="verify.py", description="verify a worker's worktree before trusting done")
     parser.add_argument("slug")
@@ -622,9 +756,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result = run(root, args.slug, timeout, bg=args.bg)
     except AlreadyRunning:
-        print(f"verify already running for {args.slug}")
+        try:
+            queue_rerun(root, args.slug)
+        except OSError:
+            print(f"verify already running for {args.slug}")
+            return 0
+        print(f"verify already running for {args.slug}; rerun queued")
         return 0
     except (VerifyError, OSError) as err:
+        if args.bg and _slug_ok(args.slug):
+            return report_failure(root, args.slug, str(err))
         print(f"error: {err}", file=sys.stderr)
         return 2
     if result.ok:

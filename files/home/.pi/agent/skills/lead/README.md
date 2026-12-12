@@ -15,7 +15,7 @@ wrappers below; nothing outside this skill calls them by path.
 - `where.sh` — catch-up view: workers, ledger sections and next actions (thin wrapper for `lib/where.py`).
 - `ledger.sh` — per-project decision ledger: `add`, `answer`, `park`, `undo`, `done`, `ls` (thin wrapper for `lib/ledger.py`).
 - `report.sh` — worker → lead report, one validated inbox event: `done | need | failed | progress` (wrapper for `lib/report.py`). A `done` also starts `verify.sh --bg` detached (`LEAD_VERIFY_AUTO=0` turns that off).
-- `verify.sh` — check a worker's worktree before trusting `done`: commits ahead of the pinned base, a clean tree, every changed path inside the brief's `files`, and the brief's `check` in the worktree (`SLUG [--timeout SEC] [--bg]`; exit 0 verified, 1 failed, 2 usage).
+- `verify.sh` — check a worker's worktree before trusting `done`: commits ahead of the pinned base, a clean tree, every changed path inside the brief's `files`, and the brief's `check` in the worktree (`SLUG [--timeout SEC] [--bg]`; exit 0 verified, 1 failed, 2 usage). `W/verify/<slug>.out` holds the background run's own output, `W/verify/<slug>.log` the check output.
 - `report-done.sh` — deprecated shim: `--slug S [--sha X] [--note TEXT]` becomes `report.sh done`.
 - `close.sh` — close an approved worker with checks; keeps worktree and branch (`--force`, `--remove-worktree`).
 - `stop.sh` — stop a worker's Pi process without removing the registration (`SLUG [--grace S]`).
@@ -34,7 +34,7 @@ wrappers below; nothing outside this skill calls them by path.
 - `brief.py` — the brief's front matter: `parse`, `validate_for_spawn`, `pin` (base sha), `to_dict`, `glob_match` for `files`, and the `check`/`pin` CLI that `spawn.sh` calls.
 - `ledger.py` — per-project ledger document: flocked atomic JSON, numeric ids, `ls --json` for other tools.
 - `report.py` — worker report CLI behind `report.sh`: detects slug/lead/git counts and writes the done marker.
-- `verify.py` — verifier behind `verify.sh`: base/head, ahead, dirty, files-outside-the-brief and the `check` run under a timeout; writes `W/verify/<slug>.json` + `.log` atomically under a per-slug flock, emits the `progress`/`failed` watcher event, and exposes `status(root, slug, head)` for other tools.
+- `verify.py` — verifier behind `verify.sh`: base/head, ahead, dirty, files-outside-the-brief and the `check` run under a timeout; writes `W/verify/<slug>.json` + `.log` atomically under a per-slug flock (a `--bg` run that finds the lock busy queues `<slug>.rerun`, which the live run turns into one more pass when the head moved), emits the `progress`/`failed` watcher event, and exposes `status(root, slug, head)` for other tools.
 - `where.py` — catch-up view behind `where.sh`: workers, ledger, unread events, next actions.
 - `statepath.py` — the state guard: `guard_write` raises `StateGuardError` when a test run (`PI_LEAD_TEST=1`) would write the real `~/.pi/agent/state`; `real_state_root()` comes from passwd, not `$HOME`.
 
@@ -64,5 +64,5 @@ wrappers below; nothing outside this skill calls them by path.
 - `snapshot_state.py` — writes/compares path+mtime+size of the real `ledger/ plans/ reviews/ lessons/` and `worktree-watchers/*.json`; proves no suite touched them.
 - `test_state_guard.py` — the guard refuses the real state dir from python, `lib.sh` and the `events.py emit` CLI, and permits temp paths.
 - `test_brief.py` — brief header parse/validate/pin, `glob_match`, the schema/field agreement and the `brief.py` CLI.
-- `test_verify.py` — verify ok/failed cases (no commits, dirty, outside globs, check rc, timeout, research, no header limited), `--bg` lock, `status`, the schema agreement, and `report.sh done` starting or skipping verify.
+- `test_verify.py` — verify ok/failed cases (no commits, dirty, outside globs, check rc, timeout, research, no header limited), `--bg` lock and its rerun queue, SIGTERM taking the check down, `--bg` recording a failure instead of staying silent, `status`, the schema agreement, the report wrapper timeout, and `report.sh done` starting or skipping verify.
 - `test_spawn_roles.sh` — dry-run role/model map, header-provided role and group, conflicting flags, invalid-header error.
