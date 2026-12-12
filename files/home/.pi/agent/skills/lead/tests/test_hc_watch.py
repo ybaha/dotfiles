@@ -1,5 +1,6 @@
 """Exercise the lead completion watcher against a fake hc event stream; never contact a running terminal."""
 import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -200,12 +201,21 @@ class WatchTests(unittest.TestCase):
             os.utime(path, (stamp, stamp))
         return path
 
-    def idle_events(self):
+    def inbox_events(self, kind):
         inbox = self.state_dir / 'inbox' / 'fix.jsonl'
         if not inbox.exists():
             return []
         return [e for e in (json.loads(line) for line in inbox.read_text().splitlines() if line.strip())
-                if e.get('kind') == 'idle']
+                if e.get('kind') == kind]
+
+    def idle_events(self):
+        return self.inbox_events('idle')
+
+    def load_watch(self):
+        spec = importlib.util.spec_from_file_location('lead_watch_ww', WATCH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
 
     def test_no_done_notice_while_background_agents_still_run(self):
         self.helper_output()
@@ -227,6 +237,36 @@ class WatchTests(unittest.TestCase):
         pending = {'sleep': 0.7}
         self.run_watch([snapshot('idle'), status('working'), status('done'), pending], settle='0.2')
         self.assertEqual(len(self.idle_events()), 1)
+
+    def test_idle_heuristic_waits_for_fresh_background_agent_output(self):
+        """No done/settle path: the idle timer itself asks the helper check first."""
+        output = self.helper_output()
+        pause = {'sleep': 0.7}
+        fresh = self.run_watch([snapshot('idle'), pause], settle='0.2', quiet='0.25')
+        self.assertEqual(fresh.returncode, 1, fresh.stderr)
+        self.assertNotIn('background agents still running', fresh.stderr)
+        self.assertEqual(self.idle_events(), [])
+        stamp = time.time() - 600
+        os.utime(output, (stamp, stamp))
+        stale = self.run_watch([snapshot('idle'), pause], settle='0.2', quiet='0.25')
+        self.assertEqual(stale.returncode, 1, stale.stderr)
+        self.assertEqual(len(self.idle_events()), 1)
+
+    def test_worker_that_never_resumes_while_helpers_run_still_gets_its_exit_notice(self):
+        self.helper_output()
+        result = self.run_watch(
+            [snapshot('idle'), status('working'), status('done'), {'sleep': 0.6}, finished()], settle='0.2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('background agents still running', result.stderr)
+        self.assertEqual(self.idle_events(), [])
+        self.assertEqual(len(self.inbox_events('exited')), 1)
+
+    def test_worker_worktree_falls_back_to_the_startup_state(self):
+        watch_module = self.load_watch()
+        self.assertEqual(watch_module.worker_worktree({'worktreePath': '/now'}, '/startup'), '/now')
+        self.assertEqual(watch_module.worker_worktree({}, '/startup'), '/startup')
+        self.assertEqual(watch_module.worker_worktree({'worktreePath': ''}, '/startup'), '/startup')
+        self.assertEqual(watch_module.worker_worktree({}, ''), '')
 
     def test_two_marker_versions_each_notify_once(self):
         pause = {'sleep': 0.7}

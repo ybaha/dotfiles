@@ -162,6 +162,16 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 - spec: reject | P2 | test_lead_where.py:352 | edit outside the file list | the lead authorized it in the brief (env restore + move above __main__).
 - std: accept | P2 | watch.py:530,582 | unreadable state → worktreePath '' → premature idle notice | fall back to the worktree path read at startup.
 
+### S1 brief header + pinned base
+- spec+std: accept | P2 | spawn.sh:151-165 | pinned brief written before `git worktree add` (orphan on failure) | pin after the add.
+- spec+std: accept | P1 | spawn.sh / lib.sh write_worker_state | non-dry-run path and new state fields untested | add write_worker_state jq test + a fake-hc spawn test asserting the pinned file is sent.
+- spec: accept | P2 | brief-header.v1.json:15 | schema allows leading `~`, code rejects it | align the pattern.
+- spec: reject | P2 | PLAN.md | lead bookkeeping inside the slice commit | intentional; PLAN.md is the lead's log.
+- std: accept | P2 | spawn.sh:62 | jq used before the dependency check | move the check up.
+- std: accept | P2 | brief.py main | non-UTF-8 brief → traceback | one-line error, exit 2.
+- std: accept | P2 | spawn.sh:196 | stored header has base "" | store the pinned header (base = sha).
+- std: accept | P2 | brief.py pin | CRLF line loses `\r` | keep it.
+
 ## Subagent runs
 
 | Model | Runs |

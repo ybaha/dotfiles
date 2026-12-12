@@ -383,6 +383,11 @@ def lead_of(state_file):
         return {}, ''
 
 
+def worker_worktree(state, startup_worktree):
+    """The worker worktree from the freshly read state, else the one read at startup."""
+    return state.get('worktreePath') or startup_worktree or ''
+
+
 def founder_notify_text(slug, kind, project):
     verbs = {'blocked': 'is blocked', 'error': 'hit an error', 'exited': 'exited without a report'}
     verb = verbs.get(kind, kind)
@@ -490,6 +495,10 @@ def main():
     root = Path(args.state).parent
     marker_path, pid_path = marker_paths(args.state, args.slug)
     install_pid_file(pid_path, args.slug)
+    # The state file may become unreadable later; the path read now still tells us where
+    # this worker's background subagents write their task output.
+    startup_worktree = str(lead_of(args.state)[0].get('worktreePath') or '')
+    no_worktree_logged = False
 
     last_marker_body = None
     heuristic_sent = set()
@@ -511,6 +520,20 @@ def main():
         notify_founder(root, args.slug, kind, project)
         return False
 
+    def helpers_active():
+        """True while this worker's Pi background subagents still write output.
+
+        An unknown worktree path cannot be checked, so it counts as not active.
+        """
+        nonlocal no_worktree_logged
+        worktree = worker_worktree(lead_of(args.state)[0], startup_worktree)
+        if not worktree:
+            if not no_worktree_logged:
+                no_worktree_logged = True
+                log('no worktreePath; helper check skipped')
+            return False
+        return activity.helpers_active(worktree)
+
     def maybe_marker_notice():
         """A new marker is only activity: report.sh already wrote the inbox event."""
         nonlocal last_marker_body
@@ -527,11 +550,11 @@ def main():
             return False
         if time.monotonic() - idle_since < args.quiet:
             return False
-        state, _ = lead_of(args.state)
         # Its background subagents keep working after the turn ends: not idle yet.
-        if activity.helpers_active(state.get('worktreePath') or ''):
+        if helpers_active():
             idle_since = time.monotonic()
             return False
+        state, _ = lead_of(args.state)
         fp = idle_fingerprint(state, address)
         if fp in heuristic_sent:
             return False
@@ -579,8 +602,7 @@ def main():
 
             if event is None:
                 if pending is not None and time.monotonic() >= pending[1]:
-                    state, _ = lead_of(args.state)
-                    if activity.helpers_active(state.get('worktreePath') or ''):
+                    if helpers_active():
                         log('turn ended with background agents still running; waiting for the next done')
                         pending = None
                         continue
