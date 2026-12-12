@@ -14,8 +14,12 @@ failed``. ``verified`` and ``merged`` are sticky — a task the lead marked done
 (``plan.sh done``) or one whose branch was merged stays that way after a refresh, even
 when its state file and branch are gone (``close.sh`` removes both).
 
-Every mutating command holds a ``flock`` on ``<plan>.json.lock`` and saves atomically
-(tempfile + ``os.replace``), so two ``plan.sh next`` runs never start a task twice.
+Every mutating command (``add``, ``next``, ``done``) holds a ``flock`` on
+``<plan>.json.lock`` and saves atomically (tempfile + ``os.replace``), so two
+``plan.sh next`` runs never start a task twice. ``ls`` only reads: it recomputes the
+statuses in memory and writes nothing, so looking at a plan never changes it.
+``next`` spawns under the plan lock, so every spawn is bounded by
+``LEAD_PLAN_SPAWN_TIMEOUT`` seconds (default 600): a spawn that hangs is a failed spawn.
 
 CLI: ``plan.py add PLAN --slug S --brief FILE [--role R] [--group G] [--blocked-by a,b]
 [--repo ROOT] [--base BRANCH] [--merge-required] | ls [PLAN] [--json] |
@@ -53,6 +57,7 @@ NAME_RE: Final = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 PROJECT_RE: Final = re.compile(r"[^A-Za-z0-9_.-]")
 ROLE_MAX: Final = 32
 SPAWN_SH: Final = Path(__file__).resolve().parent.parent / "scripts" / "spawn.sh"
+SPAWN_TIMEOUT: Final = 600.0
 HELP: Final = """usage: plan.sh <command> ...
 
 Commands:
@@ -399,16 +404,34 @@ def is_parked(state: Mapping[str, object]) -> bool:
     return isinstance(fix, Mapping) and fix.get("parked") is True
 
 
+def _branch_moved(root: Path, task: Task, head: str, state: Mapping[str, object]) -> bool:
+    """True when the branch left the sha it was spawned from, or its worker is finished.
+
+    ``spawn.sh`` creates ``worktree/<slug>`` at the base sha, so a branch that is merely
+    an ancestor of the base is a fresh worker, not a merge; its dependents must wait.
+    A worker counts as finished once the done marker exists, or once ``close.sh`` removed
+    the state file (a merge is only ever reported for a branch that has no state left).
+    """
+    if _has_done_marker(root, task.slug) or not state:
+        return True
+    base_sha = state.get("baseSha")
+    return isinstance(base_sha, str) and base_sha != head
+
+
 def _derive(plan: Plan, task: Task, root: Path) -> Status:
     """The status the world reports for one task; settled statuses never go backwards."""
     head = branch_head(plan.repo, task.slug)
-    merged = head is not None and is_merged(plan.repo, task.slug, plan.base)
+    state = events.load_state(root, task.slug)
+    merged = (
+        head is not None
+        and is_merged(plan.repo, task.slug, plan.base)
+        and _branch_moved(root, task, head, state)
+    )
     if task.status in SETTLED:
         # A hand-verified task that is now merged becomes merged: merge_required plans need it.
         return Status.MERGED if merged else task.status
     if merged:
         return Status.MERGED
-    state = events.load_state(root, task.slug)
     if is_parked(state):
         return Status.FAILED
     if _has_done_marker(root, task.slug):
@@ -597,13 +620,9 @@ def _task_line(task: Task) -> str:
     return f"{task.slug}  {task.status.value}  role={task.role} group={group} after={after}"
 
 
-def _refreshed(path: Path) -> Plan:
-    """Load, recompute from the world, save (under the plan lock)."""
-    with locked(path):
-        plan = load(path)
-        refresh(plan, events.state_dir())
-        save(path, plan)
-    return plan
+def _loaded(path: Path) -> Plan:
+    """Read one plan and recompute its statuses in memory (no lock, no save)."""
+    return refresh(load(path), events.state_dir())
 
 
 def cmd_ls(args: argparse.Namespace) -> int:
@@ -611,7 +630,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
         _project, name, path = resolve_plan(args.plan)
         if not path.is_file():
             raise UsageError(f"no plan '{name}'; create it with plan.sh add {name} --slug S --brief FILE")
-        plan = _refreshed(path)
+        plan = _loaded(path)
         if args.json:
             print(json.dumps(to_dict(plan), indent=2, ensure_ascii=False))
         else:
@@ -620,13 +639,42 @@ def cmd_ls(args: argparse.Namespace) -> int:
                 print(_task_line(task))
         return 0
     directory = plans_dir() / project_dir(project_name())
-    refreshed = [_refreshed(path) for path in sorted(directory.glob("*.json"))]
+    refreshed: list[Plan] = []
+    failures: list[str] = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            refreshed.append(_loaded(path))
+        except PlanError as err:
+            failures.append(f"{path}: {err}")
     if args.json:
         print(json.dumps({plan.name: summary(plan) for plan in refreshed}, indent=2, ensure_ascii=False))
-        return 0
-    for plan in refreshed:
-        print(summary_line(plan.name, plan))
-    return 0
+    else:
+        for plan in refreshed:
+            print(summary_line(plan.name, plan))
+    for line in failures:
+        print(line, file=sys.stderr)
+    # A broken plan must not hide the others; exit 1 only when nothing could be listed.
+    return 1 if failures and not refreshed else 0
+
+
+def spawn_timeout() -> float:
+    """Seconds a single spawn may take (``LEAD_PLAN_SPAWN_TIMEOUT``, default 600)."""
+    raw = os.environ.get("LEAD_PLAN_SPAWN_TIMEOUT")
+    if not raw:
+        return SPAWN_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        raise UsageError(
+            f"LEAD_PLAN_SPAWN_TIMEOUT '{raw}' is not a number of seconds; unset it or pass an integer"
+        ) from None
+    if not value > 0:
+        raise UsageError(f"LEAD_PLAN_SPAWN_TIMEOUT must be greater than 0; got '{raw}'")
+    return value
+
+
+def _seconds(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else str(value)
 
 
 def _spawn_cmd(plan: Plan, task: Task, wakes_lead: bool) -> list[str]:
@@ -667,12 +715,19 @@ def cmd_next(args: argparse.Namespace) -> int:
             save(path, plan)
         started = {task.slug for task in ready(plan)}
         dependents = {dep for task in plan.tasks for dep in task.blocked_by}
+        by_slug = {task.slug: task for task in plan.tasks}
+        limit = spawn_timeout()
         for task in plan.tasks:
             if task.slug in started:
                 if args.dry_run:
                     print(f"would start {task.slug}")
                     continue
-                done = subprocess.run(_spawn_cmd(plan, task, task.slug in dependents))
+                try:
+                    done = subprocess.run(_spawn_cmd(plan, task, task.slug in dependents), timeout=limit)
+                except subprocess.TimeoutExpired:
+                    print(f"spawn failed: {task.slug} (timed out after {_seconds(limit)} s)")
+                    rc = 1
+                    continue
                 if done.returncode != 0:
                     print(f"spawn failed: {task.slug} (rc {done.returncode}); see output above")
                     rc = 1
@@ -681,7 +736,14 @@ def cmd_next(args: argparse.Namespace) -> int:
                 save(path, plan)
                 print(f"started {task.slug} ({_started_label(task)})")
             elif task.status is Status.PENDING:
-                print(f"waiting {task.slug} (after {', '.join(task.blocked_by)})")
+                failed = [dep for dep in task.blocked_by if dep in by_slug and by_slug[dep].status is Status.FAILED]
+                if failed:
+                    print(
+                        f"blocked: {task.slug} waits on {failed[0]}, which failed;"
+                        f" fix it or run plan.sh done {name} {failed[0]}"
+                    )
+                else:
+                    print(f"waiting {task.slug} (after {', '.join(task.blocked_by)})")
         counts = summary(plan)
         if counts["total"] and counts["verified"] == counts["total"]:
             print(f"plan complete: {name}")

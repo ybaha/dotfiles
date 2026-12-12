@@ -30,18 +30,29 @@ import verify  # noqa: E402
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
 
 FAKE_SPAWN = '''#!/usr/bin/env python3
-"""Fake spawn.sh: refuse when told to, else log argv and register the worker as running."""
-import json, os, sys
+"""Fake spawn.sh: refuse when told to, else log argv and register the worker as running.
+
+Like the real spawn.sh it creates ``worktree/<slug>`` at the base sha, so a fresh worker
+already has a branch that is an ancestor of the base.
+"""
+import json, os, subprocess, sys, time
 
 argv = sys.argv[1:]
 slug = argv[argv.index("--slug") + 1]
 if os.environ.get("LEAD_SPAWN_FAIL") == slug:
     sys.exit(3)
+if os.environ.get("LEAD_SPAWN_SLEEP") == slug:
+    time.sleep(30)
 with open(os.environ["LEAD_SPAWN_LOG"], "a", encoding="utf-8") as handle:
     handle.write(json.dumps(argv) + "\\n")
+repo = argv[argv.index("--repo") + 1]
+base = argv[argv.index("--base") + 1]
+base_sha = subprocess.run(["git", "-C", repo, "rev-parse", base], capture_output=True, text=True).stdout.strip()
+subprocess.run(["git", "-C", repo, "branch", "worktree/" + slug, base_sha], capture_output=True, text=True)
 root = os.environ["WORKTREE_WATCHERS_DIR"]
 with open(os.path.join(root, slug + ".json"), "w", encoding="utf-8") as handle:
-    json.dump({"slug": slug, "terminal": "t-" + slug, "worktreePath": os.environ["LEAD_REPO"]}, handle)
+    json.dump({"slug": slug, "terminal": "t-" + slug, "worktreePath": os.environ["LEAD_REPO"],
+               "base": base, "baseSha": base_sha}, handle)
 '''
 
 
@@ -82,6 +93,8 @@ class PlanCase(unittest.TestCase):
             LEAD_REPO=str(self.repo),
         )
         self.env.pop("LEAD_SPAWN_FAIL", None)
+        self.env.pop("LEAD_SPAWN_SLEEP", None)
+        self.env.pop("LEAD_PLAN_SPAWN_TIMEOUT", None)
 
     # --- helpers --------------------------------------------------------------
 
@@ -114,8 +127,8 @@ class PlanCase(unittest.TestCase):
         return [json.loads(line) for line in self.spawn_log.read_text().splitlines() if line.strip()]
 
     def add_branch(self, slug: str) -> str:
-        """Creates ``worktree/<slug>`` with one commit; leaves ``master`` checked out."""
-        git(self.repo, "checkout", "-q", "-b", f"worktree/{slug}", "master")
+        """Puts one commit on ``worktree/<slug>`` (it may already exist at the base sha)."""
+        git(self.repo, "checkout", "-q", "-B", f"worktree/{slug}", "master")
         (self.repo / f"{slug}.txt").write_text(f"{slug}\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", f"work {slug}")
@@ -160,6 +173,17 @@ class PlanCase(unittest.TestCase):
         self.write_done(slug, head)
         self.write_verify(slug, head)
         return head
+
+    def add_base_tip_branch(self, slug: str) -> str:
+        """What spawn.sh leaves behind: ``worktree/<slug>`` at the base sha, nothing committed."""
+        git(self.repo, "branch", f"worktree/{slug}", "master")
+        return git(self.repo, "rev-parse", "master")
+
+    def plan_file(self, name: str = "demo") -> Path:
+        return self.plans / self.repo.name / f"{name}.json"
+
+    def plan_dir(self) -> Path:
+        return self.plans / self.repo.name
 
 
 class AddTests(PlanCase):
@@ -363,6 +387,23 @@ class RefreshTests(PlanCase):
         self.assertIs(plan_obj.tasks[0].status, plan.Status.MERGED)
         self.assertEqual([task.slug for task in plan.ready(plan_obj)], ["b"])
 
+    def test_a_branch_sitting_at_its_spawn_base_is_running_not_merged(self):
+        """A fresh worker's branch is an ancestor of the base; that is not a merge."""
+        base_sha = self.add_base_tip_branch("a")
+        self.write_state("a", base="master", baseSha=base_sha)
+        plan_obj = self.build(self.task("a"), self.task("b", blocked_by=("a",)))
+        plan.refresh(plan_obj, self.root)
+        self.assertIs(plan_obj.tasks[0].status, plan.Status.RUNNING)
+        self.assertEqual(plan.ready(plan_obj), [])
+
+    def test_a_merged_branch_whose_state_is_gone_is_merged(self):
+        self.add_base_tip_branch("a")
+        self.merge_branch("a")
+        plan_obj = self.build(self.task("a"), self.task("b", blocked_by=("a",)))
+        plan.refresh(plan_obj, self.root)
+        self.assertIs(plan_obj.tasks[0].status, plan.Status.MERGED)
+        self.assertEqual([task.slug for task in plan.ready(plan_obj)], ["b"])
+
 
 class NextTests(PlanCase):
     def test_starts_only_a_then_b_and_c_once_a_is_verified(self):
@@ -429,6 +470,56 @@ class NextTests(PlanCase):
         self.assertEqual(self.statuses(), {"a": "pending"})
         self.assertEqual(self.spawns(), [])
 
+    def test_a_fresh_spawn_is_running_and_its_dependents_stay_pending(self):
+        """Regression: spawn.sh already creates ``worktree/a`` at the base sha, which is
+        an ancestor of the base — a spawned worker must not read as merged."""
+        self.add_task("a")
+        self.add_task("b", "--blocked-by", "a")
+        self.add_task("c", "--blocked-by", "a")
+
+        first = self.run_plan("next", "demo")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(self.statuses(), {"a": "running", "b": "pending", "c": "pending"})
+
+        second = self.run_plan("next", "demo")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(second.stdout, "waiting b (after a)\nwaiting c (after a)\nnothing ready; running: a\n")
+        self.assertEqual(self.statuses(), {"a": "running", "b": "pending", "c": "pending"})
+        self.assertEqual([argv[1] for argv in self.spawns()], ["a"])
+
+    def test_a_really_merged_task_whose_state_is_gone_counts_as_merged(self):
+        self.add_task("a")
+        self.add_task("b", "--blocked-by", "a")
+        self.assertEqual(self.run_plan("next", "demo").returncode, 0)
+        self.add_branch("a")
+        self.merge_branch("a")
+        (self.root / "a.json").unlink()  # close.sh removed the state of the merged worker
+
+        out = self.run_plan("next", "demo")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, "started b (impl)\n")
+        self.assertEqual(self.statuses(), {"a": "merged", "b": "running"})
+
+    def test_a_hanging_spawn_times_out_and_leaves_the_task_pending(self):
+        self.add_task("a")
+        env = dict(self.env, LEAD_SPAWN_SLEEP="a", LEAD_PLAN_SPAWN_TIMEOUT="1")
+        out = self.run_plan("next", "demo", env=env)
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(out.stdout, "spawn failed: a (timed out after 1 s)\n")
+        self.assertEqual(self.statuses(), {"a": "pending"})
+        self.assertEqual(self.spawns(), [])
+
+    def test_a_task_waiting_on_a_failed_dependency_says_so(self):
+        self.add_task("a")
+        self.add_task("b", "--blocked-by", "a")
+        self.write_state("a", fix={"round": 4, "parked": True})
+        out = self.run_plan("next", "demo")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(
+            out.stdout, "blocked: b waits on a, which failed; fix it or run plan.sh done demo a\n"
+        )
+        self.assertEqual(self.statuses(), {"a": "failed", "b": "pending"})
+
     def test_dry_run_starts_and_saves_nothing(self):
         self.add_task("a")
         out = self.run_plan("next", "demo", "--dry-run")
@@ -471,6 +562,47 @@ class LsTests(PlanCase):
     def test_no_plans_yet_is_no_output(self):
         out = self.run_plan("ls")
         self.assertEqual((out.returncode, out.stdout), (0, ""))
+
+    def test_ls_refreshes_in_memory_and_locks_and_saves_nothing(self):
+        self.add_task("a")
+        self.write_state("a")
+        before = self.plan_file().read_bytes()
+        lock = Path(str(self.plan_file()) + ".lock")
+        lock_before = lock.stat().st_mtime_ns
+        out = self.run_plan("ls", "demo")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, "demo: 0/1 verified, 1 running, 0 ready, 0 blocked, 0 failed\na  running  role=impl group=- after=-\n")
+        self.assertEqual(self.statuses(), {"a": "pending"})  # nothing was saved
+        self.assertEqual(self.plan_file().read_bytes(), before)
+        self.assertEqual(lock.stat().st_mtime_ns, lock_before)  # not even locked
+
+    def test_the_summary_line_format_is_pinned(self):
+        self.add_task("a")
+        self.add_task("b", "--blocked-by", "a")
+        self.add_task("c", "--blocked-by", "b")
+        self.run_plan("done", "demo", "a")
+        self.write_state("b")
+        self.assertEqual(
+            self.run_plan("ls").stdout,
+            "demo: 1/3 verified, 1 running, 0 ready, 1 blocked, 0 failed\n",
+        )
+
+    def test_a_broken_plan_file_is_one_line_and_the_others_still_print(self):
+        self.add_task("a")
+        broken = self.plan_dir() / "rotten.json"
+        broken.write_text(json.dumps({"v": 1, "nonsense": True}))
+        out = self.run_plan("ls")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, "demo: 0/1 verified, 0 running, 1 ready, 0 blocked, 0 failed\n")
+        self.assertEqual(len(out.stderr.splitlines()), 1)
+        self.assertTrue(out.stderr.startswith(f"{broken}: "))
+        self.assertIn("unknown field(s) nonsense", out.stderr)
+
+        self.plan_file().unlink()
+        all_bad = self.run_plan("ls")
+        self.assertEqual(all_bad.returncode, 1)
+        self.assertEqual(all_bad.stdout, "")
+        self.assertTrue(all_bad.stderr.startswith(f"{broken}: "))
 
     def test_a_missing_plan_is_one_line(self):
         out = self.run_plan("ls", "nope")
