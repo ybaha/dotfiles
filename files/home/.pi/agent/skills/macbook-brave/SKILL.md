@@ -5,7 +5,7 @@ description: "Use the founder's real, logged-in Brave browser on their MacBook A
 
 # MacBook Brave
 
-The Mac is `yusufs-macbook-air-m1` on the tailnet (SSH works without a password). Brave is the founder's everyday browser: real accounts and personal data. Scripts: `~/.pi/agent/skills/macbook-brave/scripts/`.
+The Mac's tailnet name is in `~/.config/macbook-brave/host` (or `$MACBOOK_HOST`), kept out of the repo (SSH works without a password). Brave is the founder's everyday browser: real accounts and personal data. Scripts: `~/.pi/agent/skills/macbook-brave/scripts/`.
 
 ## Mode 1: JavaScript in a tab (default; bulk data, fast, no AI cost)
 ```bash
