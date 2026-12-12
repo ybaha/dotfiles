@@ -25,8 +25,8 @@ STATE_FILE="$(state_file_for "$SLUG")"
 
 if [[ -n "$LEAD" ]]; then
   [[ "$LEAD" =~ $LOCAL_TERMINAL_RE ]] || usage_die "refuse non-local lead terminal: $LEAD"
-  tmp="${STATE_FILE}.$$"
-  jq --arg lead "$LEAD" '.lead.terminal = $lead' "$STATE_FILE" >"$tmp" && mv "$tmp" "$STATE_FILE"
+  update_worker_state "$SLUG" '.lead.terminal = $lead' --arg lead "$LEAD" \
+    || { echo "could not record lead ${LEAD} in ${STATE_FILE}" >&2; exit 1; }
 fi
 LEAD_TERMINAL="$(jq -r '.lead.terminal // empty' "$STATE_FILE")"
 [[ -n "$LEAD_TERMINAL" ]] || { echo "no lead terminal recorded (spawned outside a terminal); run: watch.sh $SLUG --lead <your \$HC_TERMINAL_ID>" >&2; exit 1; }

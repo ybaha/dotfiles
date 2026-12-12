@@ -157,6 +157,26 @@ write_worker_state() {
   mv "$tmp" "${dir}/${slug}.json"
 }
 
+# update_worker_state SLUG JQ_FILTER [jq args...]: one guarded merge of an existing worker state.
+# The read/filter/write/rename runs under <state>/<slug>.json.lock, the same file fixloop.py holds
+# for a whole round, so a merge never re-reads a copy a concurrent round is rewriting.
+# LEAD_STATE_LOCKED names a lock the caller already holds (fixloop.py around its own
+# spawn.sh --respawn): flocking it again would wait on our own ancestor forever.
+update_worker_state() {
+  local slug="$1" filter="${2:?}"
+  shift 2
+  local file lock tmp
+  file="$(state_file_for "$slug")"
+  lock="${file}.lock"
+  guard_state_write "$file" || return 1
+  [[ -f "$file" && ! -L "$file" ]] || { echo "state missing: $file" >&2; return 1; }
+  tmp="${file}.$$"
+  (
+    [[ "${LEAD_STATE_LOCKED:-}" == "$lock" ]] || flock -x 9 || exit 1
+    jq "$@" "$filter" "$file" >"$tmp" && mv "$tmp" "$file" || { rm -f "$tmp"; exit 1; }
+  ) 9>>"$lock"
+}
+
 validate_group() {
   [[ "$1" =~ ^[a-z0-9][a-z0-9_-]*$ && ${#1} -le 32 ]] || usage_die "invalid group (lowercase a-z0-9_-, max 32): $1"
 }
@@ -175,7 +195,7 @@ pid_start_ticks() {
 }
 
 read_watcher_pid_file() {
-  local slug="$1" file pid line ticks stored ticks_now
+  local slug="$1" file pid line stored ticks_now
   file="$(watcher_pid_file "$slug")"
   [[ -e "$file" ]] || return 1
   if [[ -L "$file" ]]; then
@@ -382,7 +402,7 @@ inbox_append() {
 # lead chat in the same cwd registered, when that terminal is gone or no longer a live Pi chat.
 # Never takes a worker from a live Pi lead or from another machine. Carries the /inbox cursor over.
 adopt_workers() {
-  local lead="$1" cwd="$2" dir want f slug old old_cwd info rc tmp seen_dir old_seen new_seen n
+  local lead="$1" cwd="$2" dir want f slug old old_cwd info rc seen_dir old_seen new_seen n
   [[ "$lead" =~ $LOCAL_TERMINAL_RE && -n "$cwd" ]] || return 0
   dir="$(state_dir)"
   [[ -d "$dir" ]] || return 0
@@ -406,10 +426,9 @@ adopt_workers() {
         continue # hc could not answer: never guess
       fi
     fi
-    tmp="${f}.adopt.$$"
-    jq --arg lead "$lead" --arg old "$old" \
+    update_worker_state "$slug" \
       '.lead.terminal = $lead | .adoptedFrom = (((.adoptedFrom // []) + (if $old == "" then [] else [$old] end)) | unique)' \
-      "$f" >"$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; continue; }
+      --arg lead "$lead" --arg old "$old" || continue
     old_seen="$seen_dir/$(HC_TERMINAL_ID="$old" lead_key).json"
     new_seen="$seen_dir/$(HC_TERMINAL_ID="$lead" lead_key).json"
     if [[ -n "$old" && -f "$old_seen" && ! -L "$old_seen" ]]; then

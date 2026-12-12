@@ -30,7 +30,7 @@ wrappers below. `scripts/{events,ledger,report,where}.py` are exec shims to `lib
 - `qa-slot.sh` — run a command while holding one of N flock slots, so browser/e2e runs never overlap.
 - `pick-model.sh` — print the model for a role from `roles.conf`, with the OpenCode Go quota fallback.
 - `reap-orphans.sh` — dry-run (or `--kill`) terminals whose worktree folder is gone.
-- `lib.sh` — sourced bash helpers (state dirs, worker state, inbox append, feed, adopt, `guard_state_write`); keeps `watch.py`'s path.
+- `lib.sh` — sourced bash helpers (state dirs, worker state, inbox append, feed, adopt, `guard_state_write`, `update_worker_state` = the one flocked jq update of a worker state file, shared lock with `fixloop.py`); keeps `watch.py`'s path.
 - `watch.py` — the completion watcher itself: `hc events`, stall watchdog, typed inbox events, `remind notify`.
 
 ## Library (`lib/`, python)
@@ -82,4 +82,5 @@ wrappers below. `scripts/{events,ledger,report,where}.py` are exec shims to `lib
 - `test_review_pack.py`, `test_fix.py`, `test_plan.py`, `test_lessons.py`, `test_activity.py` — unit/CLI tests of the module with the same name.
 - `test_lead_where.py` — `/status` sections, verified vs unverified, ages, plans, budget.
 - `test_lead_events.py`, `test_lead_inbox.py`, `test_lead_quiet.py`, `test_lead_feed.py`, `test_lead_ledger.py`, `test_hc_lead.py`, `test_hc_watch.py`, `test_qa_slot.sh` — events/report, inbox and quiet rules, feed, ledger, spawn/close/watch against a fake hc, the watcher (15 known failures, 1 error), qa slots.
+- `test_state_lock.py` — `update_worker_state` and fixloop rounds under one lock: no lost update, no self-deadlock on respawn.
 - `test_lead_e2e.py` (+ `e2e_bin/` fakes) — end-to-end dry run: plan A → (B ‖ C), verify pass and fail, one fix round, `plan complete`.

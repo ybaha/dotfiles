@@ -19,7 +19,9 @@ verify result go away: the next ``report.sh done`` therefore re-runs verify on t
 A respawn brief is built from the pinned brief ``spawn.sh`` keeps as ``<slug>.base.md``, so
 round 4 is base + round-4 findings rather than round 3 with round 4 stacked on it. The round
 itself is recorded from the state as it stands *after* ``spawn.sh`` merged the new terminal
-into it, never from the copy read before the respawn.
+into it, never from the copy read before the respawn. That merge takes the same lock, so
+``run_tool`` hands the held lock to the tool (``LEAD_STATE_LOCKED``): a child must not wait
+for a lock its own caller owns.
 
 Messaging goes through ``tell.sh`` only, never ``hc send``: a watcher terminal
 (``lw-<slug>``, program python) must never receive a prompt. Every failure is one line
@@ -55,6 +57,8 @@ DEFAULT_ROLE: Final = "impl"
 CHECK_FALLBACK: Final = "the work order's verify steps"
 LEDGER_NEED_REC: Final = "revert the slice and re-scope it"
 TOOL_TIMEOUT: Final = 600
+# The state lock this process holds, exported to the tools it runs inside it (see run_tool).
+LOCK_ENV: Final = "LEAD_STATE_LOCKED"
 GIT_TIMEOUT: Final = 30
 USAGE: Final = "usage: fix.sh SLUG FINDINGS_FILE [--dry-run]"
 
@@ -288,11 +292,18 @@ def write_text(path: Path, text: str) -> Path:
     return path
 
 
-def run_tool(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    """Run tell.sh/spawn.sh to the end; a non-zero exit is the caller's to turn into a refusal."""
+def run_tool(argv: Sequence[str], *, lock: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Run tell.sh/spawn.sh to the end; a non-zero exit is the caller's to turn into a refusal.
+
+    ``lock`` is the worker state lock this process already holds: ``spawn.sh --respawn`` merges
+    that state itself (``lib.sh update_worker_state``), and a child must not wait for a lock its
+    own ancestor owns. ``lib.sh`` skips the flock when ``LOCK_ENV`` names that exact lock file.
+    """
     name = Path(argv[0]).name
+    env = dict(os.environ, **{LOCK_ENV: str(lock)}) if lock is not None else None
     try:
-        return subprocess.run(list(argv), capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+        return subprocess.run(list(argv), capture_output=True, text=True, timeout=TOOL_TIMEOUT,
+                              env=env)
     except subprocess.TimeoutExpired as err:
         raise ToolError(f"error: {name} did not finish in {TOOL_TIMEOUT}s; inspect the worker terminal before retrying") from err
     except (OSError, subprocess.SubprocessError) as err:
@@ -425,7 +436,8 @@ def run(slug: str, findings_file: str, *, dry_run: bool) -> int:
             print(line)
         return 0
 
-    with state_lock(lock_path(root, slug)):
+    lock = lock_path(root, slug)
+    with state_lock(lock):
         state = load_state(root, slug)
         fix = fix_state(state)
         if fix.get("parked") is True:
@@ -445,7 +457,7 @@ def run(slug: str, findings_file: str, *, dry_run: bool) -> int:
             write_text(message_path, respawn_message(pinned_brief, number, role, base_sha, findings))
             respawn = [str(spawn_sh()), "--respawn", "--slug", slug,
                        "--brief", str(message_path), "--role", role]
-            out = run_tool(respawn)
+            out = run_tool(respawn, lock=lock)
             if out.returncode != 0:
                 # spawn.sh merges the new terminal before it prompts and waits for ready: a
                 # changed terminal means the new Pi exists, so the round was sent even though
@@ -462,7 +474,7 @@ def run(slug: str, findings_file: str, *, dry_run: bool) -> int:
         else:
             write_text(message_path, tell_message(number, findings, check_of(state)))
             told = [str(SCRIPTS / "tell.sh"), slug, "--file", str(message_path)]
-            out = run_tool(told)
+            out = run_tool(told, lock=lock)
             if out.returncode != 0:
                 raise refusal(told, out)
             line = f"fix round {number}/{MAX_ROUNDS} for {slug}: sent to the worker ({role})"

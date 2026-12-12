@@ -174,17 +174,15 @@ resolve_repo_name() {
     *) printf '%s\n' "$base" ;;
   esac
 }
-# merge_state_json FILE JQ-ARGS... FILTER: atomic in-place merge (adds keys, never drops any).
+# merge_state_json FILE JQ-FILTER [jq args...]: atomic in-place merge under the worker's state
+# lock (adds keys, never drops any), so a respawn cannot swallow a concurrent fix round.
 merge_state_json() {
-  local file="$1"
-  shift
-  local tmp="${file}.$$"
-  guard_state_write "$file" || return 1
-  if ! jq "$@" "$file" >"$tmp"; then
-    rm -f "$tmp"
-    return 1
-  fi
-  mv "$tmp" "$file"
+  local file="$1" filter="${2:?}" slug
+  shift 2
+  slug="$(basename "${file%.json}")"
+  [[ "$(state_file_for "$slug")" == "$file" ]] \
+    || { echo "refuse: ${file} is not a worker state file" >&2; return 1; }
+  update_worker_state "$slug" "$filter" "$@"
 }
 
 if [[ "$RESPAWN" == 0 ]]; then
@@ -339,18 +337,18 @@ if [[ "$RESPAWN" == 1 ]]; then
   PIN_TMP=""
   # Merge, never rewrite: baseSha, fix, plan, adoptedFrom, lead, group and next survive the respawn.
   merge_state_json "$STATE_FILE" \
+    '. + {terminal:$terminal, spawnedAt:$at, respawnedAt:$at, role:$role, model:$model,
+           brief:$brief, header:$header}' \
     --arg terminal "$TERMINAL" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg role "$ROLE" --arg model "$MODEL" --arg brief "$PINNED_BRIEF" \
-    --argjson header "$HEADER_JSON" \
-    '. + {terminal:$terminal, spawnedAt:$at, respawnedAt:$at, role:$role, model:$model,
-           brief:$brief, header:$header}' || {
+    --argjson header "$HEADER_JSON" || {
     echo "error: could not update ${STATE_FILE} after the respawn; the new terminal is ${TERMINAL}" >&2
     exit 1
   }
 else
   write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD" "$GROUP" "$NEXT" "$LEDGER_PROJECT_NAME" "$BASE_SHA" "$PINNED_BRIEF" "$HEADER_JSON" || exit 1
   # Role and model are part of the worker's identity: fix.sh escalates a worker by round.
-  merge_state_json "$STATE_FILE" --arg role "$ROLE" --arg model "$MODEL" '. + {role:$role, model:$model}' || {
+  merge_state_json "$STATE_FILE" '. + {role:$role, model:$model}' --arg role "$ROLE" --arg model "$MODEL" || {
     echo "error: could not record role ${ROLE} in ${STATE_FILE}" >&2
     exit 1
   }
