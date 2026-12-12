@@ -250,6 +250,12 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 
 All slices done. `bash L/tests/run.sh` → 23 ok, 0 failed, 1 known (test_hc_watch 15 failures + 1 error, down from 18 + 1 on master), `real-state untouched` ok. `node --test tests/*.test.mjs` → only `pi-cheap-compact` (missing `jiti`) fails, as on master. `tests/run-tests.sh` 18/18.
 
+## Fix round 1 (lead review: spec ✓, standards "merge after one fix")
+
+Done exactly as `FIX-round1.md`, through 5 DeepSeek runs (A plans, B verify, C reported sha, E test isolation, F locked state) + Opus (shims, docs, gitignore):
+1. `plan.sh add` refuses a slug whose `worktree/<slug>` exists. 2. No brief header → `unverified (no brief header)`, no `failed` event; research/review need no commits. 3. `report.sh --sha` stores the full sha; the extension also matches by prefix. 4. Exec shims `scripts/{events,ledger,report,where}.py` (import refused). 5. Snapshot covers the whole watcher tree minus live real workers' files; watch.py writes guarded; `test_run_sh_guard.py`. 6. `.rerun` re-checked after unlock; wrapper = 2 × check timeout + 60. 7. `git status --porcelain -z`. 8. Spawn failing after the branch exists → task `failed` with a reason. 9. `update_worker_state` (flock) shared by adopt, watch.sh --lead, spawn merges and fix.sh (child skips the lock it already holds: no respawn deadlock). 10. SKILL.md: fix-round review is the lead's job; `.ruff_cache/` ignored.
+Result: `run.sh` 25 ok, 0 failed, 1 known (test_hc_watch 15/1); real-state untouched ok.
+
 ## End-to-end dry run transcript (`cd L/tests && python3 -m unittest -v test_lead_e2e`)
 
 ```
