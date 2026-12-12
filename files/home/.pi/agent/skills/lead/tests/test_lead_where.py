@@ -360,7 +360,7 @@ class HelpersActiveTests(unittest.TestCase):
 
     def test_recent_subagent_output_counts_as_working(self):
         import importlib.util, time
-        script = Path(__file__).resolve().parents[1] / "files/home/.pi/agent/skills/lead/scripts/where.py"
+        script = HERE.parent / "lib" / "where.py"
         spec = importlib.util.spec_from_file_location("where_mod", script)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
