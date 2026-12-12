@@ -468,7 +468,7 @@ def inspect(root: Path, slug: str, state: Mapping[str, object], worktree: str, t
         if check.timed_out:
             reasons.append(f"check timed out after {timeout:g} s")
         elif check.rc != 0:
-            reasons.append(clip(f"check failed (rc {check.rc}): {_last_non_empty(output)}", REASON_MAX))
+            reasons.append(clip(f"check failed (rc {check.rc}): {_last_non_empty(output) or 'no output'}", REASON_MAX))
     return VerifyResult(
         v=VERSION,
         slug=slug,
