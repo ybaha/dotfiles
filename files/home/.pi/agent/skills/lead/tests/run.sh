@@ -22,17 +22,23 @@ export LEAD_REVIEWS_DIR="$LEAD_TEST_TMP/reviews"
 export LEAD_LESSONS_DIR="$LEAD_TEST_TMP/lessons"
 mkdir -p "$WORKTREE_WATCHERS_DIR" "$LEDGER_DIR" "$LEAD_PLANS_DIR" "$LEAD_REVIEWS_DIR" "$LEAD_LESSONS_DIR"
 
-# The founder's real state dir must be identical before and after the suites.
+# The founder's real state dir must be identical before and after the suites. Without a baseline
+# the last suite must fail rather than silently compare against nothing.
 SNAPSHOT_BEFORE="$LEAD_TEST_TMP/real-state-before"
 SNAPSHOT_AFTER="$LEAD_TEST_TMP/real-state-after"
-python3 "$HERE/snapshot_state.py" "$SNAPSHOT_BEFORE" || echo "WARN: could not snapshot the real state dir" >&2
+HAVE_BASELINE=false
+if python3 "$HERE/snapshot_state.py" "$SNAPSHOT_BEFORE"; then
+  HAVE_BASELINE=true
+else
+  echo "WARN: could not snapshot the real state dir" >&2
+fi
 
 # Pre-existing failures on master, reported as "known" only when the failure matches exactly.
 # Format: <suite>|<expected failure>. Python suites must end with "(<expected>)" in the
 # unittest summary; shell suites must print exactly one "FAIL: " line, starting with <expected>.
 # Delete a line when its slice fixes the cause.
 KNOWN=(
-  "test_hc_watch|failures=18, errors=1"
+  "test_hc_watch|failures=15, errors=1"
 )
 
 QUICK=false
@@ -52,12 +58,17 @@ RC=0
 
 # Report the snapshot suite: the one line run.sh prints for the real state dir check.
 report_real_state() {
+  if [[ "$HAVE_BASELINE" != true ]]; then
+    printf 'FAIL real-state untouched (no baseline snapshot)\n'
+    FAILED=$((FAILED + 1))
+    return
+  fi
   if ! python3 "$HERE/snapshot_state.py" "$SNAPSHOT_AFTER"; then
     printf 'FAIL real-state untouched (could not snapshot the real state dir)\n'
     FAILED=$((FAILED + 1))
     return
   fi
-  if OUT="$(python3 "$HERE/snapshot_state.py" --compare "$SNAPSHOT_BEFORE" "$SNAPSHOT_AFTER")"; then
+  if OUT="$(python3 "$HERE/snapshot_state.py" --compare "$SNAPSHOT_BEFORE" "$SNAPSHOT_AFTER" 2>&1)"; then
     printf 'ok   real-state untouched\n'
     OK=$((OK + 1))
     return

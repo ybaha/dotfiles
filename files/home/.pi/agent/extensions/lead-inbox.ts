@@ -947,14 +947,29 @@ export function wakeStartedAt(reason: string | undefined, persisted: number | nu
 	return Math.max(lastWakeAt ?? 0, now - WAKE.catchUpSec);
 }
 
+/**
+ * Real path of `path`, resolving only the part that exists: `resolve()` alone would leave a
+ * symlinked ancestor unresolved when the tail is missing, unlike python's `os.path.realpath`.
+ */
+export function resolveExistingPrefix(path: string): string {
+	const absolute = resolve(path);
+	const missing: string[] = [];
+	let head = absolute;
+	for (;;) {
+		try {
+			return join(realpathSync(head), ...[...missing].reverse());
+		} catch {
+			const parent = dirname(head);
+			if (parent === head) return absolute;
+			missing.push(basename(head));
+			head = parent;
+		}
+	}
+}
+
 /** The founder's real state root, from the passwd entry: tests fake HOME. */
 function realStateRoot(): string {
-	const root = resolve(userInfo().homedir, ".pi", "agent", "state");
-	try {
-		return realpathSync(root);
-	} catch {
-		return root;
-	}
+	return resolveExistingPrefix(join(userInfo().homedir, ".pi", "agent", "state"));
 }
 
 /**
@@ -964,12 +979,7 @@ function realStateRoot(): string {
 export function assertTestSafe(path: string): void {
 	if (process.env.PI_LEAD_TEST !== "1") return;
 	const root = realStateRoot();
-	let target: string;
-	try {
-		target = realpathSync(path);
-	} catch {
-		target = resolve(path);
-	}
+	const target = resolveExistingPrefix(path);
 	if (target === root || target.startsWith(`${root}/`)) {
 		throw new Error(
 			`refuse: test run (PI_LEAD_TEST=1) tried to write the real state dir: ${path}; point WORKTREE_WATCHERS_DIR, LEDGER_DIR, LEAD_PLANS_DIR, LEAD_REVIEWS_DIR, LEAD_LESSONS_DIR at a temp dir`,

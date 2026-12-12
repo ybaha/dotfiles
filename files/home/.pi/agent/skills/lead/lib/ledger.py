@@ -628,8 +628,8 @@ def parse_argv(argv: list[str]) -> tuple[str | None, list[str]]:
 def main(argv: list[str] | None = None) -> None:
     try:
         dispatch(argv)
-    except OSError as err:
-        # StateGuardError and filesystem errors: one line, never a traceback.
+    except statepath.StateGuardError as err:
+        # The test-isolation refusal is one line; other I/O errors keep their usual behaviour.
         die(f"error: {err}")
 
 

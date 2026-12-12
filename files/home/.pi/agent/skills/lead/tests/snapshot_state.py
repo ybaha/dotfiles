@@ -8,7 +8,8 @@ notified) are excluded because watchers write them constantly; the top-level
 
 Usage:
   snapshot_state.py SNAPFILE            write "relpath<TAB>mtime_ns<TAB>size" lines
-  snapshot_state.py --compare A B       print "changed: <path>" (max 20), exit 1 on any diff
+  snapshot_state.py --compare A B       print "changed: <path>" (max 20), exit 1 on any diff,
+                                        exit 2 with one line when A or B is missing/unreadable
 """
 from __future__ import annotations
 
@@ -62,12 +63,13 @@ def write_snapshot(target: Path) -> None:
     target.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
-def read_snapshot(path: Path) -> dict[str, tuple[int, int]]:
+def read_snapshot(path: Path) -> dict[str, tuple[int, int]] | None:
+    """Parsed snapshot, or None when the file is missing/unreadable (an empty snapshot is {})."""
     out: dict[str, tuple[int, int]] = {}
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
-        return out
+        return None
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -81,8 +83,7 @@ def read_snapshot(path: Path) -> dict[str, tuple[int, int]]:
     return out
 
 
-def compare(before: Path, after: Path) -> list[str]:
-    old, new = read_snapshot(before), read_snapshot(after)
+def compare(old: dict[str, tuple[int, int]], new: dict[str, tuple[int, int]]) -> list[str]:
     added_or_changed = [path for path, value in new.items() if old.get(path) != value]
     removed = [path for path in old if path not in new]
     return sorted(added_or_changed + removed)
@@ -94,7 +95,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("snapfile", nargs="?")
     args = parser.parse_args(argv)
     if args.compare:
-        changed = compare(Path(args.compare[0]), Path(args.compare[1]))
+        before, after = Path(args.compare[0]), Path(args.compare[1])
+        old = read_snapshot(before)
+        if old is None:
+            print(f"no baseline snapshot: {before}", file=sys.stderr)
+            return 2
+        new = read_snapshot(after)
+        if new is None:
+            print(f"no snapshot to compare: {after}", file=sys.stderr)
+            return 2
+        changed = compare(old, new)
         for path in changed[:MAX_LISTED]:
             print(f"changed: {path}")
         if len(changed) > MAX_LISTED:

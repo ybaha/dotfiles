@@ -40,12 +40,14 @@ state_file_for() { printf '%s/%s.json' "$(state_dir)" "$1"; }
 usage_die() { echo "$1" >&2; exit 2; }
 
 # The logged-in user's real lead state dir, from passwd ($HOME can be faked by tests).
+# Returns 1 when no home can be found: callers fail closed rather than guess.
 real_state_root() {
-  local home
+  local home=""
   home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)" || true
   if [[ -z "$home" ]]; then
-    home="$(eval echo "~$(id -un)")"
+    home="$(python3 -c 'import os,pwd;print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null)" || true
   fi
+  [[ -n "$home" ]] || return 1
   realpath -m -- "$home/.pi/agent/state"
 }
 
@@ -54,7 +56,10 @@ real_state_root() {
 guard_state_write() {
   local path="$1" root target
   [[ "${PI_LEAD_TEST:-}" == 1 ]] || return 0
-  root="$(real_state_root)"
+  if ! root="$(real_state_root)" || [[ -z "$root" ]]; then
+    echo "refuse: test run (PI_LEAD_TEST=1) cannot find the real state dir (no passwd home); point WORKTREE_WATCHERS_DIR, LEDGER_DIR, LEAD_PLANS_DIR, LEAD_REVIEWS_DIR, LEAD_LESSONS_DIR at a temp dir" >&2
+    return 1
+  fi
   target="$(realpath -m -- "$path")"
   if [[ "$target" == "$root" || "$target" == "$root"/* ]]; then
     echo "refuse: test run (PI_LEAD_TEST=1) tried to write the real state dir: $path; point WORKTREE_WATCHERS_DIR, LEDGER_DIR, LEAD_PLANS_DIR, LEAD_REVIEWS_DIR, LEAD_LESSONS_DIR at a temp dir" >&2
@@ -231,10 +236,12 @@ stop_watcher_pid() {
     return 1
   fi
   if ! pid="$(read_watcher_pid_file "$slug" 2>/dev/null || true)" || [[ -z "${pid:-}" ]]; then
+    guard_state_write "$file" || return 1
     rm -f "$file"
     return 0
   fi
   if watch_py_cmdline_ok "$pid" "$slug"; then
+    guard_state_write "$file" || return 1
     kill "$pid" 2>/dev/null || rc=$?
     for _ in 1 2 3 4 5; do
       kill -0 "$pid" 2>/dev/null || break
