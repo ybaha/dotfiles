@@ -92,8 +92,8 @@ Result (`@dataclass VerifyResult`): `v=1, slug, ok, at (unix), head, base, ahead
 Accept: `cd L/tests && timeout 300 python3 -m unittest test_verify test_lead_events`.
 
 ### S4 review package + reviewer prompts — blocked_by: S2
-Files: new `L/lib/review.py`, `L/scripts/review-pack.sh SLUG [--since SHA]`, `L/templates/review-spec.md`, `L/templates/review-standards.md`, `L/tests/test_review_pack.py`.
-Pack `LEAD_REVIEWS_DIR/<slug>/pack-<n>.md` (n = 1 + highest existing): brief (pinned), base SHA, `--since` (default: state `fix.history[-1].fromHead` if any, else base) → "diff range", `git log --oneline range`, `diff --stat`, `diff -U10` capped at `LEAD_REVIEW_MAX_BYTES` (default 150000) with skipped generated files listed (lockfiles, `*.min.*`, `*.map`, `dist/`, `build/`, `*.snap`, `__pycache__`), then the verify result JSON (or "not verified"). Prints the path. Templates: role, "you may not edit", read the pack only (plus repo files it names), output exactly lines `P0|P1|P2 | file:line | finding | fix` or `none`; spec = does it do the slice, no more/less; standards = correctness, typing, errors, tests, conventions. `verdict.md` line format (documented in templates): `- accept|reject | P1 | file:line | finding | reason`.
+Files: new `L/lib/review.py`, `L/scripts/review-pack.sh SLUG [--since SHA]`, `L/tests/test_review_pack.py`. (`L/templates/review-spec.md` and `review-standards.md` are written by Opus up front: they are prompt text and are used by hand for every slice review.)
+Pack `LEAD_REVIEWS_DIR/<slug>/pack-<n>.md` (n = 1 + highest existing): brief (pinned), base SHA, `--since` (default: state `fix.history[-1].fromHead` if any, else base) → "diff range", `git log --oneline range`, `diff --stat`, `diff -U10` capped at `LEAD_REVIEW_MAX_BYTES` (default 150000) with skipped generated files listed (lockfiles, `*.min.*`, `*.map`, `dist/`, `build/`, `*.snap`, `__pycache__`), then the verify result JSON (or "not verified"). Prints the path.
 Accept: `cd L/tests && timeout 120 python3 -m unittest test_review_pack`.
 
 ### S6 plans with dependencies — blocked_by: S2 (parallel with S4)
