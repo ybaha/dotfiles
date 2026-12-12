@@ -44,13 +44,13 @@ Footer (lead TUI): `N need you · N running · N ready` (zeros omitted; ledger o
 ~/.pi/agent/skills/lead/scripts/spawn.sh \
   --slug <kebab≤16> --brief <file> \
   [--repo <root>] [--repo-name <name>] [--base <branch>] \
-  [--role impl|complex|review|mech]  # default impl; table in roles.conf \
+  [--role impl|impl-sonnet|complex|review|mech]  # default impl; table in roles.conf \
   [--model <id> --allow-model-override]  # exception only; prints a warning \
   [--group <name> [--next]]  # parallel phase; --next = wake me when this one finishes \
   [--setup "cmd"] [--no-watch] [--dry-run]
 ```
 
-Roles (`roles.conf`): `impl` Sonnet high (default), `complex` Opus high, `review` Sonnet high, `mech` MiniMax M3.1 Flash medium, `oc` DeepSeek V4.1 Flash high (OpenCode Go). `--dry-run` prints the resolved role/model/path/branch and creates nothing.
+Roles (`roles.conf`, resolved by `scripts/pick-model.sh`): `impl` DeepSeek V4.1 Flash high on OpenCode Go (default; flat subscription, so use it first), `impl-sonnet` Sonnet high, `complex` Opus high, `review` Sonnet high, `mech` MiniMax M3.1 Flash medium, `oc` = `impl`. When OpenCode Go is below 15% left (5h or 7d), `impl` falls back to Sonnet with a note. Pick `impl-sonnet` up front for subtle UI/UX, security, data migrations, unclear specs, or when a DeepSeek attempt already failed review; `complex` for architecture. Every `impl` result gets a Sonnet review. `--dry-run` prints the resolved role/model/path/branch and creates nothing.
 
 `--repo-name` defaults to the repo basename; generic names like `src` use the parent directory. Setup output goes to `~/.pi/agent/state/worktree-setup/<slug>.log` and is never printed.
 

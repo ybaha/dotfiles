@@ -1,0 +1,4 @@
+# Sourced by ask.sh and open.sh. Read-only vs write tool names of the claude.ai Gmail/Calendar connectors.
+G=mcp__claude_ai_Gmail__; C=mcp__claude_ai_Google_Calendar__
+READ_TOOLS="${G}search_threads ${G}get_thread ${G}get_message ${G}list_labels ${G}list_drafts ${G}get_draft ${C}list_calendars ${C}list_events ${C}search_events ${C}get_event ${C}suggest_time"
+WRITE_TOOLS="${G}send_message ${G}reply ${G}forward ${G}create_draft ${G}update_draft ${G}delete_draft ${G}trash_message ${G}trash_thread ${G}untrash_message ${G}untrash_thread ${G}mark_message_spam ${G}mark_thread_spam ${G}unmark_message_spam ${G}unmark_thread_spam ${G}label_message ${G}label_thread ${G}unlabel_message ${G}unlabel_thread ${G}update_message_labels ${G}create_label ${G}update_label ${G}delete_label ${G}apply_sensitive_message_label ${G}apply_sensitive_thread_label ${G}download_gmail_attachment ${C}create_event ${C}update_event ${C}delete_event ${C}respond_to_event"

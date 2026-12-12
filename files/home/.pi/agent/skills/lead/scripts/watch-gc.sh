@@ -84,3 +84,6 @@ if [[ -d "$INBOX_DIR" && ! -L "$INBOX_DIR" ]]; then
     [[ "$KILL" == true ]] && clean_slug_state "$slug"
   done
 fi
+
+# Terminals whose worktree folder is gone.
+if [[ "$KILL" == true ]]; then "$SCRIPT_DIR/reap-orphans.sh" --kill; else "$SCRIPT_DIR/reap-orphans.sh"; fi
