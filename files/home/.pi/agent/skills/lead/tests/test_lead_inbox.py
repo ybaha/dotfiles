@@ -8,7 +8,6 @@ import json
 import os
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
 import unittest.mock
@@ -47,7 +46,7 @@ class Base(unittest.TestCase):
     def flush(self):
         (self.fake / 'state.json').write_text(json.dumps({'terminals': self.terms, 'events': self.events}))
 
-    def worker(self, slug, addr, status='idle', wt=None, wake=False, repo=None):
+    def worker(self, slug, addr, status='idle', wt=None, repo=None, group=None):
         self.terms[addr] = {'name': slug, 'status': status, 'status_ms': 0}
         reg = {
             'slug': slug, 'terminal': addr, 'worktreePath': str(wt) if wt else None,
@@ -55,8 +54,8 @@ class Base(unittest.TestCase):
         }
         if repo is not None:
             reg['repoRoot'] = repo
-        if wake:
-            reg['wake'] = True
+        if group:
+            reg['group'] = group
         (self.root / f'{slug}.json').write_text(json.dumps(reg))
         self.flush()
 
@@ -74,106 +73,21 @@ class Base(unittest.TestCase):
 
 
 class ImmediateTests(Base):
-    def test_blocked_sends_single_line_and_records(self):
-        self.worker('w1', 't2', status='working', wake=True)
+    def test_blocked_records_typed_event_and_never_types_into_lead(self):
+        self.worker('w1', 't2', status='working')
         self.events = [
             {'terminals': [{'address': 't2', 'state': 'live', 'status': {'state': 'working'}}]},
             {'params': {'terminal': 't2', 'type': 'status', 'data': {'status': {'state': 'blocked'}}}},
         ]
         self.flush()
+        env = dict(self.env, LEAD_NOTIFY_CMD='true')
         proc = subprocess.run(
             ['python3', str(SCRIPTS / 'watch.py'), '--slug', 'w1', '--state', str(self.root / 'w1.json'), '--ttl', '30'],
-            capture_output=True, text=True, env=self.env, timeout=60)
-        self.assertEqual(self.sends(), [{'to': LEAD, 'text': '[lead-watch] w1 NEEDS YOU: blocked'}], proc.stderr)
-        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['blocked'])
-
-
-class DigestTests(Base):
-    def add_done(self, slug, addr, status='done'):
-        self.worker(slug, addr, status=status)
-        self.watch.inbox_append(self.root, slug, 'done', 'report ready')
-
-    def test_two_done_one_batched_digest_after_debounce(self):
-        self.add_done('a', 't2')
-        self.add_done('b', 't3')
-        now = time.time()
-        self.assertFalse(self.watch.digest_tick(self.root, LEAD, now=now))          # debounce starts
-        self.assertFalse(self.watch.digest_tick(self.root, LEAD, now=now + 10))     # still debouncing
-        self.assertTrue(self.watch.digest_tick(self.root, LEAD, now=now + 31))
-        self.assertFalse(self.watch.digest_tick(self.root, LEAD, now=now + 100))    # nothing new
-        sends = self.sends()
-        self.assertEqual(len(sends), 1)
-        self.assertEqual(sends[0]['text'],
-                         '[lead-inbox] 2 reports ready (a, b). Run: status.sh --inbox')
-
-    def test_digest_mentions_stalled(self):
-        self.add_done('a', 't2')
-        self.watch.inbox_append(self.root, 'a', 'stall', 'x')
-        self.worker('d', 't4')
-        self.watch.inbox_append(self.root, 'd', 'stall', 'x')
-        now = time.time()
-        self.watch.digest_tick(self.root, LEAD, now=now)
-        self.assertTrue(self.watch.digest_tick(self.root, LEAD, now=now + 31))
-        self.assertEqual(self.sends()[0]['text'],
-                         '[lead-inbox] 1 report ready (a); 2 stalled (a, d). Run: status.sh --inbox')
-
-    def test_held_while_lead_working(self):
-        self.add_done('a', 't2')
-        self.terms[LEAD]['status'] = 'working'
-        self.flush()
-        now = time.time()
-        for offset in (0, 31, 5000):
-            self.assertFalse(self.watch.digest_tick(self.root, LEAD, now=now + offset))
-        self.assertEqual(self.sends(), [])
-        self.terms[LEAD]['status'] = 'idle'
-        self.flush()
-        self.assertTrue(self.watch.digest_tick(self.root, LEAD, now=now + 5001))   # long past debounce/gap
-        self.assertEqual(len(self.sends()), 1)
-
-    def test_held_while_a_worker_works_until_gap(self):
-        self.add_done('a', 't2')
-        self.worker('b', 't3', status='working')
-        now = time.time()
-        self.assertFalse(self.watch.digest_tick(self.root, LEAD, now=now))
-        self.assertFalse(self.watch.digest_tick(self.root, LEAD, now=now + 600))
-        self.assertTrue(self.watch.digest_tick(self.root, LEAD, now=now + 901))
-        self.assertEqual(len(self.sends()), 1)
-
-    def test_settled_resets_when_worker_resumes(self):
-        self.add_done('a', 't2')
-        now = time.time()
-        self.watch.digest_tick(self.root, LEAD, now=now)
-        self.terms['t2']['status'] = 'working'
-        self.flush()
-        self.assertFalse(self.watch.digest_tick(self.root, LEAD, now=now + 20))
-        self.terms['t2']['status'] = 'done'
-        self.flush()
-        self.assertFalse(self.watch.digest_tick(self.root, LEAD, now=now + 40))    # debounce restarted
-        self.assertTrue(self.watch.digest_tick(self.root, LEAD, now=now + 75))
-
-    def test_two_watchers_send_one_digest(self):
-        self.add_done('a', 't2')
-        now = time.time()
-        self.watch.digest_tick(self.root, LEAD, now=now)    # start debounce
-        self.env['FAKE_HC_SEND_SLEEP'] = '0.6'
-        results = []
-        with unittest.mock.patch.dict(os.environ, {'FAKE_HC_SEND_SLEEP': '0.6'}):
-            threads = [threading.Thread(target=lambda: results.append(
-                self.watch.digest_tick(self.root, LEAD, now=now + 60))) for _ in range(2)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-        self.assertEqual(sorted(results), [False, True])
-        self.assertEqual(len(self.sends()), 1)
-
-    def test_already_seen_events_not_digested(self):
-        self.add_done('a', 't2')
-        self.assertIn('done', self.run_script('status.sh', '--inbox').stdout)
-        now = time.time()
-        self.watch.digest_tick(self.root, LEAD, now=now)
-        self.assertFalse(self.watch.digest_tick(self.root, LEAD, now=now + 60))
-        self.assertEqual(self.sends(), [])
+            capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(self.sends(), [], proc.stderr)
+        events = self.inbox('w1')
+        self.assertEqual([(e['kind'], e['source'], e['lead']) for e in events], [('stalled', 'watcher', LEAD)])
+        self.assertIn('blocked', events[0]['summary'])
 
 
 class StallTests(Base):
@@ -204,7 +118,7 @@ class StallTests(Base):
         tracker = self.watch.StallTracker()
         for _ in range(3):
             self.watch.stall_tick(self.root, state, 't2', tracker)
-        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stall', 'nudged'])
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled', 'progress'])
         sends = self.sends()
         self.assertEqual(len(sends), 1)
         self.assertEqual(sends[0]['to'], 't2')
@@ -221,19 +135,34 @@ class StallTests(Base):
         tracker = self.watch.StallTracker()
         self.watch.stall_tick(self.root, state, 't2', tracker)
         self.watch.stall_tick(self.root, state, 't2', tracker)
-        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stall'])
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled'])
         self.assertEqual(self.sends(), [])
         self.terms['t2']['status'] = 'done'
         self.flush()
         self.watch.stall_tick(self.root, state, 't2', tracker)
         self.watch.stall_tick(self.root, state, 't2', tracker)
-        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stall', 'nudged'])
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled', 'progress'])
         self.assertEqual(len(self.sends()), 1)
 
     def test_fresh_activity_is_not_a_stall(self):
         state = self.setup_worker('working', status_age_min=1)
         self.assertFalse(self.watch.stall_tick(self.root, state, 't2', self.watch.StallTracker()))
         self.assertEqual(self.inbox('w1'), [])
+
+    def test_clean_idle_without_any_report_is_a_stall(self):
+        repo = Path(self.tmp.name) / 'clean'
+        env = dict(self.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
+                   GIT_COMMITTER_EMAIL='t@t', GIT_AUTHOR_DATE='1000000000 +0000', GIT_COMMITTER_DATE='1000000000 +0000')
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=env)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-q', '--allow-empty', '-m', 'c'], check=True, env=env)
+        self.worker('w1', 't2', status='idle', wt=repo)
+        state = json.loads((self.root / 'w1.json').read_text())
+        tracker = self.watch.StallTracker()
+        self.assertTrue(self.watch.stall_tick(self.root, state, 't2', tracker))
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled', 'progress'])
+        # a worker waiting on its own need is not stalled
+        self.watch.events.submit(self.root, self.watch.events.draft('w1', 'need', 'q?', question='q?', rec='r'))
+        self.assertFalse(self.watch.stall_tick(self.root, state, 't2', self.watch.StallTracker()))
 
     def test_clean_idle_with_marker_is_not_a_stall(self):
         state = self.setup_worker('idle')
@@ -282,20 +211,19 @@ class CliTests(Base):
         self.assertTrue((self.root / 'done' / 'a.json').is_file())
         events = self.inbox('a')
         self.assertEqual([e['kind'] for e in events], ['done'])
-        self.assertIn('all good', events[0]['msg'])
+        self.assertIn('all good', events[0]['summary'])
+        self.assertEqual(events[0]['v'], 1)
         self.assertEqual(len(events[0]['sha']), 40)
 
-    def test_wake_enabled_and_lead_of_missing_state(self):
+    def test_lead_of_missing_state(self):
         missing = self.root / 'gone.json'
-        self.assertFalse(self.watch.wake_enabled(missing))
         state, lead = self.watch.lead_of(missing)
         self.assertEqual(state, {})
         self.assertEqual(lead, '')
 
-    def test_wake_enabled_and_lead_of_invalid_json(self):
+    def test_lead_of_invalid_json(self):
         bad = self.root / 'bad.json'
         bad.write_text('{')
-        self.assertFalse(self.watch.wake_enabled(bad))
         state, lead = self.watch.lead_of(bad)
         self.assertEqual(state, {})
         self.assertEqual(lead, '')

@@ -102,20 +102,27 @@ is_branch_merged_into_base() {
   git -C "$1" merge-base --is-ancestor "worktree/${2}" "$3"
 }
 
+# write_worker_state SLUG TERMINAL WT BASE REPO LEAD LEAD_CWD [GROUP] [NEXT] [LEDGER_PROJECT]
 write_worker_state() {
-  local slug="$1" terminal="$2" wt="$3" base="$4" repo="$5" lead="$6" lead_cwd="$7" wake="${8:-}"
+  local slug="$1" terminal="$2" wt="$3" base="$4" repo="$5" lead="$6" lead_cwd="$7"
+  local group="${8:-}" next="${9:-}" ledger_project="${10:-}"
   local dir tmp
   dir="$(state_dir)"
   mkdir -p "$dir"
   tmp="${dir}/.${slug}.json.$$"
   jq -n --arg slug "$slug" --arg terminal "$terminal" --arg wt "$wt" \
     --arg base "$base" --arg repo "$repo" --arg lead "$lead" --arg cwd "$lead_cwd" \
-    --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --argjson wake "$([[ -n "$wake" && "$wake" != 0 ]] && echo true || echo false)" \
+    --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg group "$group" --arg ledger "$ledger_project" \
+    --argjson next "$([[ -n "$next" && "$next" != 0 ]] && echo true || echo false)" \
     '{slug:$slug, terminal:$terminal, worktreePath:$wt, base:$base, repoRoot:$repo,
-      space:$slug, spawnedAt:$at, lead:{terminal:$lead, cwd:$cwd}}
-     + (if $wake then {wake:true} else {} end)' >"$tmp"
+      space:$slug, spawnedAt:$at, lead:{terminal:$lead, cwd:$cwd},
+      group:(if $group == "" then null else $group end), next:$next}
+     + (if $ledger != "" then {ledgerProject:$ledger} else {} end)' >"$tmp"
   mv "$tmp" "${dir}/${slug}.json"
+}
+
+validate_group() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]*$ && ${#1} -le 32 ]] || usage_die "invalid group (lowercase a-z0-9_-, max 32): $1"
 }
 
 watcher_name() { printf 'lw-%s' "$1"; }
@@ -311,17 +318,62 @@ inbox_file() { printf '%s/%s.jsonl' "$(inbox_dir)" "$1"; }
 inbox_seen_dir() { printf '%s/inbox-seen' "$(state_dir)"; }
 lead_key() { local k="${HC_TERMINAL_ID:-default}"; printf '%s' "${k//[^A-Za-z0-9_.-]/_}"; }
 
-# inbox_append SLUG KIND MSG [SHA]: one line, a single O_APPEND write (atomic for short lines).
+# inbox_append SLUG KIND SUMMARY [SHA]: one validated v1 event via events.py (the only inbox writer).
+# Lead/group/next and git counts come from the worker state file; invalid input lands in inbox/_rejected.jsonl.
 inbox_append() {
-  local slug="$1" kind="$2" msg="$3" sha="${4:-}" dir file line
-  dir="$(inbox_dir)"
-  file="$(inbox_file "$slug")"
-  [[ ! -L "$dir" && ! -L "$file" ]] || { echo "refuse: symlinked inbox path" >&2; return 1; }
-  mkdir -p "$dir"
-  msg="$(printf '%s' "$msg" | tr -d '\000-\037' | cut -c1-200)"
-  line="$(jq -cn --argjson ts "$(date +%s)" --arg slug "$slug" --arg kind "$kind" --arg msg "$msg" --arg sha "$sha" \
-    '{ts:$ts, slug:$slug, kind:$kind, msg:$msg} + (if $sha != "" then {sha:$sha} else {} end)')"
-  printf '%s\n' "$line" >>"$file"
+  local slug="$1" kind="$2" summary="$3" sha="${4:-}"
+  local -a args=(emit --slug "$slug" --kind "$kind" --summary "$summary")
+  [[ -z "$sha" ]] || args+=(--sha "$sha")
+  python3 "$_LEAD_SCRIPT_DIR/events.py" "${args[@]}"
+}
+
+# adopt_workers LEAD CWD: after a lead restart (new $HC_TERMINAL_ID), re-point workers that an earlier
+# lead chat in the same cwd registered, when that terminal is gone or no longer a live Pi chat.
+# Never takes a worker from a live Pi lead or from another machine. Carries the /inbox cursor over.
+adopt_workers() {
+  local lead="$1" cwd="$2" dir want f slug old old_cwd info rc tmp seen_dir old_seen new_seen n
+  [[ "$lead" =~ $LOCAL_TERMINAL_RE && -n "$cwd" ]] || return 0
+  dir="$(state_dir)"
+  [[ -d "$dir" ]] || return 0
+  want="$(realpath -m -- "$cwd")"
+  seen_dir="$(inbox_seen_dir)"
+  for f in "$dir"/*.json; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    slug="$(jq -r '.slug // empty' "$f" 2>/dev/null)" || continue
+    (validate_slug "$slug") >/dev/null 2>&1 || continue
+    old="$(jq -r '.lead.terminal // empty' "$f")"
+    old_cwd="$(jq -r '.lead.cwd // empty' "$f")"
+    [[ -n "$old_cwd" && "$old" != "$lead" ]] || continue
+    [[ "$(realpath -m -- "$old_cwd")" == "$want" ]] || continue
+    if [[ -n "$old" ]]; then
+      [[ "$old" =~ $LOCAL_TERMINAL_RE ]] || continue
+      info="$(hc get "$old" 2>/dev/null)" && rc=0 || rc=$?
+      if (( rc == 0 )); then
+        jq -e '.state == "live" and (.status.app // "") == "pi"' <<<"$info" >/dev/null 2>&1 && continue
+      elif (( rc != 3 )); then
+        continue # hc could not answer: never guess
+      fi
+    fi
+    tmp="${f}.adopt.$$"
+    jq --arg lead "$lead" --arg old "$old" \
+      '.lead.terminal = $lead | .adoptedFrom = (((.adoptedFrom // []) + (if $old == "" then [] else [$old] end)) | unique)' \
+      "$f" >"$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; continue; }
+    old_seen="$seen_dir/$(HC_TERMINAL_ID="$old" lead_key).json"
+    new_seen="$seen_dir/$(HC_TERMINAL_ID="$lead" lead_key).json"
+    if [[ -n "$old" && -f "$old_seen" && ! -L "$old_seen" ]]; then
+      n="$(jq -r --arg s "$slug" '.[$s] // 0 | if type == "number" and . >= 0 then floor else 0 end' "$old_seen" 2>/dev/null || echo 0)"
+      if [[ "$n" =~ ^[0-9]+$ && "$n" -gt 0 ]]; then
+        mkdir -p "$seen_dir"
+        (
+          flock 9
+          cur="{}"
+          [[ -f "$new_seen" ]] && cur="$(jq -c 'if type == "object" then . else {} end' "$new_seen" 2>/dev/null || echo '{}')"
+          jq -c --arg s "$slug" --argjson n "$n" '.[$s] = ([(.[$s] // 0), $n] | max)' <<<"$cur" >"$new_seen.$$" && mv "$new_seen.$$" "$new_seen"
+        ) 9>"$seen_dir/.lock"
+      fi
+    fi
+    echo "adopted: ${slug} (from ${old:-no lead})"
+  done
 }
 
 # Remove per-worker inbox/status state; only the exact computed paths under the state dir.

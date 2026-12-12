@@ -31,9 +31,9 @@ if cmd == 'ls':
 elif cmd == 'get':
     addr, t = find(args[1])
     if t is None:
-        sys.exit(1)
+        sys.exit(3)  # like hc: not_found
     print(json.dumps({'address': addr, 'name': t.get('name'), 'state': t.get('state', 'live'),
-                      'status': {'state': t.get('status')}, 'status_ms': t.get('status_ms', 0)}))
+                      'status': {'state': t.get('status'), 'app': t.get('app')}, 'status_ms': t.get('status_ms', 0)}))
 elif cmd == 'send':
     addr, t = find(args[1])
     time.sleep(float(os.environ.get('FAKE_HC_SEND_SLEEP', 0)))

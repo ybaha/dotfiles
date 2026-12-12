@@ -14,10 +14,11 @@ ROLE="impl"
 MODEL=""
 ALLOW_OVERRIDE=0
 DRY_RUN=0
-USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|impl-sonnet|complex|review|mech|oc] [--model ID --allow-model-override] [--setup CMD] [--no-watch] [--wake] [--dry-run]'
+USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|impl-sonnet|complex|review|mech|oc] [--model ID --allow-model-override] [--setup CMD] [--group NAME [--next]] [--no-watch] [--dry-run]'
 SETUP=""
 WATCH=1
-WAKE=""
+GROUP=""
+NEXT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -32,7 +33,9 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --setup) SETUP="${2:?}"; shift 2 ;;
     --no-watch) WATCH=0; shift ;;
-    --wake) WAKE=1; shift ;;
+    --group) GROUP="${2:?}"; shift 2 ;;
+    --next) NEXT=1; shift ;;
+    --wake) echo "note: --wake is deprecated and ignored; the lead chat auto-wakes (LEAD_AUTOWAKE, /autowake)" >&2; shift ;;
     -h|--help)
       usage_die "$USAGE"
       ;;
@@ -42,6 +45,7 @@ done
 
 [[ -n "$SLUG" && -n "$BRIEF" ]] || usage_die "$USAGE"
 validate_slug "$SLUG"
+[[ -z "$GROUP" ]] || validate_group "$GROUP"
 
 ROLES_FILE="$SCRIPT_DIR/../roles.conf"
 ROLE_MODEL="$("$SCRIPT_DIR/pick-model.sh" "$ROLE")" || exit 2  # quota-aware: OpenCode Go roles fall back to Sonnet when nearly used up
@@ -94,6 +98,7 @@ REPO_NAME="$(resolve_repo_name)"
 WT_PATH="$HOME/.herdr/worktrees/${REPO_NAME}/${SLUG}"
 LEAD_TERMINAL="${HC_TERMINAL_ID:-}"
 LEAD_CWD="$PWD"
+LEDGER_PROJECT_NAME="$("$SCRIPT_DIR/ledger.sh" project 2>/dev/null || true)"
 
 if [[ "$DRY_RUN" == 1 ]]; then
   echo "dry-run: no worktree or terminal created"
@@ -102,6 +107,7 @@ if [[ "$DRY_RUN" == 1 ]]; then
   echo "path=${WT_PATH}"
   echo "branch=worktree/${SLUG}"
   echo "base=${BASE}"
+  echo "group=${GROUP:-solo}${NEXT:+ (next)}"
   exit 0
 fi
 
@@ -141,7 +147,12 @@ CREATE_OUT="$(hc run --bg --no-parent --name "$SLUG" --cwd "$WT_PATH" \
   --label "ovis.workspace=$SLUG" --label "ovis.tab=worker" --label "ovis.pane=$SLUG" \
   --label "dotfiles.worker=$SLUG" "$LAUNCH")"
 TERMINAL="$(jq -er '.address' <<<"$CREATE_OUT")"
-write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD" "$WAKE"
+write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD" "$GROUP" "$NEXT" "$LEDGER_PROJECT_NAME"
+# Ledger stays true without the lead remembering: report.sh done|failed and close.sh resolve this item.
+if [[ -n "$LEDGER_PROJECT_NAME" && -f "${LEDGER_DIR:-$HOME/.pi/agent/state/ledger}/${LEDGER_PROJECT_NAME}.json" ]]; then
+  "$SCRIPT_DIR/ledger.sh" --project "$LEDGER_PROJECT_NAME" add running \
+    "worker ${SLUG} running${GROUP:+ (group ${GROUP})}" --ref "$SLUG" >/dev/null 2>&1 || true
+fi
 
 # hc wait ends when Pi first reports; a second wait covers a report that was not yet "idle" (still starting).
 READY=""

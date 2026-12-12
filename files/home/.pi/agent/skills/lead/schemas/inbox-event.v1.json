@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "inbox-event.v1.json",
+  "title": "Lead inbox event v1",
+  "description": "One line of inbox/<slug>.jsonl. Single source of truth shared by events.py and extensions/lead-inbox.ts; tests assert all three agree.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "id", "ts", "slug", "lead", "kind", "summary", "group", "next", "question", "options", "rec", "only_you", "sha", "ahead", "dirty", "source"],
+  "properties": {
+    "v": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+    "ts": { "type": "number", "minimum": 0 },
+    "slug": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 16 },
+    "lead": { "type": "string", "pattern": "^[A-Za-z0-9_./:-]*$", "maxLength": 64 },
+    "kind": { "enum": ["done", "need", "failed", "stalled", "exited", "idle", "progress"] },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$" },
+    "group": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9_-]*$", "maxLength": 32 },
+    "next": { "type": "boolean" },
+    "question": { "type": ["string", "null"], "minLength": 1, "maxLength": 300, "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$" },
+    "options": {
+      "type": "array",
+      "maxItems": 4,
+      "items": { "type": "string", "minLength": 1, "maxLength": 60, "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$" }
+    },
+    "rec": { "type": ["string", "null"], "minLength": 1, "maxLength": 120, "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$" },
+    "only_you": { "type": "boolean" },
+    "sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{7,64}$" },
+    "ahead": { "type": ["integer", "null"], "minimum": 0 },
+    "dirty": { "type": ["integer", "null"], "minimum": 0 },
+    "source": { "enum": ["worker", "watcher"] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "need" } } },
+      "then": { "properties": { "question": { "type": "string" }, "rec": { "type": "string" } } },
+      "else": {
+        "properties": {
+          "question": { "type": "null" },
+          "rec": { "type": "null" },
+          "options": { "maxItems": 0 },
+          "only_you": { "const": false }
+        }
+      }
+    }
+  ]
+}

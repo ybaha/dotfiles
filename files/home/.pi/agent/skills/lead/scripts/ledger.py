@@ -20,7 +20,8 @@ TEXT_MAX = 300
 USAGE = """usage: ledger.py [-h] [--project P] <command> ...
 
 Commands:
-  add KIND "text" [--rec ..] [--unblocks ..] [--revive ..]
+  add KIND "text" [--rec ..] [--unblocks ..] [--revive ..] [--ref SLUG]
+  resolve-ref REF [--kind K]   (mark open items with this ref done)
   answer ID [TEXT]
   answer-all-defaults
   park ID --revive ".."
@@ -29,6 +30,7 @@ Commands:
   reopen ID
   ls [--kind K] [--open] [--json]
   render
+  project                      (print the resolved project name)
   reply "<founder text>"
 """
 
@@ -186,24 +188,26 @@ def new_item(
     rec: str = "",
     unblocks: str = "",
     revive: str = "",
+    ref: str = "",
 ) -> int:
     iid = doc["next_id"]
     doc["next_id"] = iid + 1
     t = now()
-    doc["items"].append(
-        {
-            "id": iid,
-            "kind": kind,
-            "text": text,
-            "rec": rec,
-            "unblocks": unblocks,
-            "revive": revive,
-            "asked_at": t,
-            "status": "open",
-            "answer": "",
-            "updated_at": t,
-        }
-    )
+    item: dict[str, Any] = {
+        "id": iid,
+        "kind": kind,
+        "text": text,
+        "rec": rec,
+        "unblocks": unblocks,
+        "revive": revive,
+        "asked_at": t,
+        "status": "open",
+        "answer": "",
+        "updated_at": t,
+    }
+    if ref:
+        item["ref"] = ref
+    doc["items"].append(item)
     return iid
 
 
@@ -214,9 +218,10 @@ def cmd_add(ledger: Path, project: str, args: argparse.Namespace) -> None:
     rec = optional_text(args.rec)
     unblocks = optional_text(args.unblocks)
     revive = optional_text(args.revive)
+    ref = optional_text(args.ref)
 
     def do(doc):
-        return new_item(doc, args.kind, text, rec, unblocks, revive)
+        return new_item(doc, args.kind, text, rec, unblocks, revive, ref)
 
     iid = mutate(ledger, project, do)
     print(iid)
@@ -313,6 +318,27 @@ def cmd_done(ledger: Path, project: str, args: argparse.Namespace) -> None:
         it["updated_at"] = now()
 
     mutate(ledger, project, do)
+
+
+def cmd_resolve_ref(ledger: Path, project: str, args: argparse.Namespace) -> None:
+    ref = normalize_text("ref", args.ref, required=True)
+    if args.kind and args.kind not in KINDS:
+        die(f"invalid kind: {args.kind}")
+    resolved: list[int] = []
+
+    def do(doc):
+        for it in doc["items"]:
+            if it.get("ref") != ref or it["status"] != "open":
+                continue
+            if args.kind and it["kind"] != args.kind:
+                continue
+            it["status"] = "done"
+            it["updated_at"] = now()
+            resolved.append(it["id"])
+        return None
+
+    mutate(ledger, project, do)
+    print(" ".join(f"#{i}" for i in resolved) if resolved else "nothing open")
 
 
 def cmd_reopen(ledger: Path, project: str, args: argparse.Namespace) -> None:
@@ -605,6 +631,10 @@ def main(argv: list[str] | None = None) -> None:
     cmd = rest[0]
     sub = rest[1:]
 
+    if cmd == "project":
+        print(project)
+        return
+
     if cmd == "add":
         ap = argparse.ArgumentParser(prog="add")
         ap.add_argument("kind")
@@ -612,11 +642,21 @@ def main(argv: list[str] | None = None) -> None:
         ap.add_argument("--rec")
         ap.add_argument("--unblocks")
         ap.add_argument("--revive")
+        ap.add_argument("--ref")
         try:
             args = ap.parse_args(sub)
         except SystemExit:
-            die("usage: add KIND \"text\" [--rec ..] [--unblocks ..] [--revive ..]")
+            die("usage: add KIND \"text\" [--rec ..] [--unblocks ..] [--revive ..] [--ref SLUG]")
         cmd_add(ledger, project, args)
+    elif cmd == "resolve-ref":
+        ap = argparse.ArgumentParser(prog="resolve-ref")
+        ap.add_argument("ref")
+        ap.add_argument("--kind")
+        try:
+            args = ap.parse_args(sub)
+        except SystemExit:
+            die("usage: resolve-ref REF [--kind K]")
+        cmd_resolve_ref(ledger, project, args)
     elif cmd == "answer":
         ap = argparse.ArgumentParser(prog="answer")
         ap.add_argument("id", type=int)

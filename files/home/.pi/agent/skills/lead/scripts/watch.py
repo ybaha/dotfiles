@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Watch one worker terminal; quiet by default.
+"""Watch one worker terminal; never types into the lead.
 
-Every event is appended to ``$STATE/inbox/<slug>.jsonl`` (kinds: done, idle,
-blocked, error, exited, stall, nudged). With ``wake`` false (default): nothing is
-``hc send`` to the lead; ``blocked``/``error``/unexpected ``exited`` use
-``remind notify`` once per worker per gap. With ``wake`` true: digest batching
-and ``[lead-watch] … NEEDS YOU`` lines behave as before (no remind). Digest goes
-only when the lead is idle/done and workers have settled (debounce) or the min gap
-elapsed. Stall watchdog nudges the *worker* terminal once per episode.
-``report-done.sh`` writes the ``done`` marker and inbox event. Exited with a done
-marker is silent (status only). Writes PID under ``$STATE/watch-pid/``.
+Every observation becomes a typed v1 event (``events.py``) in
+``$STATE/inbox/<slug>.jsonl`` with ``source: watcher``: ``idle`` (heuristic),
+``stalled`` (hc ``blocked`` or the stall watchdog), ``failed`` (hc ``error``),
+``exited`` and ``progress`` (stall nudge sent). The lead chat wakes itself from
+the inbox (``extensions/lead-inbox.ts``). ``blocked``/``error``/unexpected
+``exited`` also ``remind notify`` the founder once per worker per gap. The stall
+watchdog nudges the *worker* terminal once per episode. ``report.sh`` writes the
+``done`` marker and worker events; exited with a done marker is silent (status
+only). Writes PID under ``$STATE/watch-pid/``.
 """
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -24,20 +23,17 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import events  # noqa: E402
+
 SETTLE = 5.0
-UNBLOCK_WAIT = 6 * 3600
 MAX_NOTICES = 100
 STOPPED = ('done', 'idle')
 NEEDS_PERSON = ('blocked', 'error')
 DEFAULT_QUIET = int(os.environ.get('LEAD_WATCH_QUIET_SEC', 300))
 DEFAULT_TTL = int(os.environ.get('LEAD_WATCH_TTL_SEC', 12 * 3600))
 TIMER_POLL = 2.0
-IMMEDIATE = ('blocked', 'error', 'exited')
-BATCHED = ('done', 'idle', 'stall', 'nudged')
-DIGEST_GAP = int(os.environ.get('LEAD_DIGEST_MIN_GAP_SEC', 900))
-DIGEST_DEBOUNCE = int(os.environ.get('LEAD_DIGEST_DEBOUNCE_SEC', 30))
-DIGEST_POLL = 5.0
-STALL_MIN = float(os.environ.get('LEAD_STALL_MIN', 45))
+STALL_MIN = float(os.environ.get('LEAD_STALL_MIN', 25))
 STALL_POLL = float(os.environ.get('LEAD_STALL_POLL_SEC', 60))
 NOTIFY_GAP = int(os.environ.get('LEAD_NOTIFY_GAP_SEC', 1800))
 NOTIFY_CMD = shlex.split(os.environ.get('LEAD_NOTIFY_CMD', 'remind notify'))
@@ -45,8 +41,18 @@ FOUNDER_NOTIFY_KINDS = frozenset(('blocked', 'error', 'exited'))
 SLUG_RE = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
 NUDGE_TEXT = ('You look stalled (no file or commit change for {n} min). Say what you wait on. '
               'If a command hangs, interrupt it. Never run servers in the foreground. Commit WIP.')
-MAX_SEND_ATTEMPTS = 5
-SEND_BACKOFF = (0.5, 1.0, 2.0, 4.0, 8.0)
+# Watcher observations → v1 kinds (``events.Kind``) and their one-line summaries.
+WATCH_KINDS = {
+    'blocked': ('stalled', 'blocked on a prompt or dialog'),
+    'error': ('failed', 'worker terminal reports an error'),
+    'exited': ('exited', 'terminal exited without a report'),
+    'stall': ('stalled', None),
+    'nudged': ('progress', None),
+    'idle': ('idle', None),
+    'done': ('done', None),
+}
+# The worker already told the lead; do not flag its quiet tree as a stall.
+WAITING_KINDS = ('need', 'failed', 'done')
 
 
 def log(text):
@@ -173,47 +179,51 @@ def idle_fingerprint(state, address):
     return f'{sha}|{ahead}|{dirty}|{msg}'
 
 
-def inbox_append(root, slug, kind, msg, sha=''):
-    """Append one event line with a single O_APPEND write (atomic for short lines)."""
-    directory = Path(root) / 'inbox'
-    path = directory / f'{slug}.jsonl'
-    if directory.is_symlink() or path.is_symlink():
-        log(f'refuse: symlinked inbox path for {slug}')
-        return False
-    directory.mkdir(parents=True, exist_ok=True)
-    clean = ''.join(ch for ch in str(msg) if ch >= ' ')[:200]
-    event = {'ts': int(time.time()), 'slug': slug, 'kind': kind, 'msg': clean}
-    if sha:
-        event['sha'] = sha
-    data = (json.dumps(event, separators=(',', ':')) + '\n').encode()
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+def inbox_append(root, slug, kind, msg='', sha=''):
+    """Append one typed watcher event (via events.py); ``kind`` may be a watcher name like ``stall``."""
+    v1_kind, default = WATCH_KINDS.get(kind, (kind, None))
+    # One clean line: control characters (incl. DEL) become spaces before validation.
+    summary = ' '.join(re.sub(r'[\x00-\x1f\x7f]', ' ', str(msg or default or kind)).split())
+    summary = summary[:events.LIMITS['summary']]
+    raw = events.from_state(Path(root), slug, v1_kind, summary or kind,
+                            source=events.Source.WATCHER.value, sha=sha or None)
     try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
+        events.submit(Path(root), raw)
+    except events.EventError as err:
+        log(f'rejected {kind} event for {slug}: {err}')
+        return False
+    except OSError as err:
+        log(f'inbox write failed for {slug}: {err}')
+        return False
     return True
 
 
 def read_inbox(root, slug):
-    path = Path(root) / 'inbox' / f'{slug}.jsonl'
-    events = []
-    try:
-        if path.is_symlink():
-            return events
-        for line in path.read_text().splitlines():
-            try:
-                events.append(json.loads(line))
-            except ValueError:
-                events.append({})
-    except OSError:
-        pass
-    return events
+    return events.read_inbox(Path(root), slug)
+
+
+def waiting_on_lead(root, slug):
+    """True when the worker's latest own report is need/failed/done (it is waiting, not stalled)."""
+    for event in reversed(read_inbox(root, slug)):
+        if event.get('legacy') or event.get('source') != 'worker' or event.get('kind') == 'progress':
+            continue
+        return event.get('kind') in WAITING_KINDS
+    return False
+
+
+def reported_final(root, slug):
+    """True when the worker itself last reported done or failed (its exit is not news)."""
+    for event in reversed(read_inbox(root, slug)):
+        if event.get('legacy') or event.get('source') != 'worker' or event.get('kind') == 'progress':
+            continue
+        return event.get('kind') in ('done', 'failed')
+    return False
 
 
 def last_idle_msg(root, slug):
     for event in reversed(read_inbox(root, slug)):
         if event.get('kind') == 'idle':
-            return event.get('msg')
+            return event.get('summary')
     return None
 
 
@@ -235,10 +245,6 @@ def write_status(root, slug, state):
         pass
 
 
-def lead_key(lead):
-    return re.sub(r'[^A-Za-z0-9_.-]', '_', lead or 'default')
-
-
 def load_json(path, default):
     try:
         data = json.loads(Path(path).read_text())
@@ -247,120 +253,12 @@ def load_json(path, default):
         return default
 
 
-def lead_workers(root, lead):
-    workers = []
-    for path in sorted(Path(root).glob('*.json')):
-        if path.name.startswith('.'):
-            continue
-        state = load_json(path, {})
-        slug = state.get('slug') or ''
-        if SLUG_RE.match(slug) and (state.get('lead') or {}).get('terminal') == lead:
-            workers.append(state)
-    return workers
-
-
 def hc_json(*args):
     try:
         out = hc(*args, timeout=30)
         return json.loads(out.stdout) if out.returncode == 0 else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-
-
-def digest_text(pending):
-    reports, stalled, nudged = [], [], []
-    for ev in pending:
-        slug = ev.get('slug', '?')
-        bucket = {'done': reports, 'idle': reports, 'stall': stalled, 'nudged': nudged}.get(ev.get('kind'))
-        if bucket is not None and slug not in bucket:
-            bucket.append(slug)
-
-    def names(items):
-        shown = ', '.join(items[:5])
-        return f'({shown}{f", +{len(items) - 5} more" if len(items) > 5 else ""})'
-
-    parts = []
-    if reports:
-        parts.append(f'{len(reports)} report{"s" if len(reports) != 1 else ""} ready {names(reports)}')
-    if stalled:
-        parts.append(f'{len(stalled)} stalled {names(stalled)}')
-    if nudged:
-        parts.append(f'{len(nudged)} nudged {names(nudged)}')
-    return f'[lead-inbox] {"; ".join(parts)}. Run: status.sh --inbox'
-
-
-def digest_tick(root, lead, now=None, gap=None, debounce=None):
-    """Send at most one batched digest to ``lead``; True if one was sent."""
-    now = time.time() if now is None else now
-    gap = DIGEST_GAP if gap is None else gap
-    debounce = DIGEST_DEBOUNCE if debounce is None else debounce
-    root = Path(root)
-    if not lead:
-        return False
-    try:
-        lock = open(root / 'digest.lock', 'a')
-    except OSError:
-        return False
-    try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False
-        key = lead_key(lead)
-        dpath = root / 'digest' / f'{key}.json'
-        dstate = load_json(dpath, {})
-        digested = dstate.get('digested') if isinstance(dstate.get('digested'), dict) else {}
-        seen = load_json(root / 'inbox-seen' / f'{key}.json', {})
-        pending, totals = [], {}
-        for worker in lead_workers(root, lead):
-            slug = worker['slug']
-            events = read_inbox(root, slug)
-            totals[slug] = len(events)
-            start = max(int(digested.get(slug) or 0), int(seen.get(slug) or 0))
-            if start > len(events):
-                start = 0
-            pending += [ev for ev in events[start:] if ev.get('kind') in BATCHED]
-
-        def save():
-            dpath.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dpath.with_name(f'.{key}.{os.getpid()}')
-            tmp.write_text(json.dumps(dstate))
-            os.replace(tmp, dpath)
-
-        if not pending:
-            if dstate.pop('settled_since', None) is not None:
-                save()
-            return False
-        info = hc_json('get', lead)
-        if ((info or {}).get('status') or {}).get('state') not in ('idle', 'done'):
-            return False
-        listing = hc_json('ls') or {}
-        names = {w['slug'] for w in lead_workers(root, lead)}
-        addresses = {w.get('terminal') for w in lead_workers(root, lead)}
-        working = any(
-            t.get('status') == 'working' and (t.get('name') in names or t.get('address') in addresses)
-            for t in listing.get('terminals', []))
-        if working:
-            if dstate.pop('settled_since', None) is not None:
-                save()
-        elif dstate.get('settled_since') is None:
-            dstate['settled_since'] = now
-            save()
-        reference = max(float(dstate.get('last_ts') or 0), min(float(ev.get('ts') or now) for ev in pending))
-        settled_ready = (not working and now - float(dstate.get('settled_since') or now) >= debounce)
-        if not (settled_ready or now - reference >= gap):
-            return False
-        text = digest_text(pending)
-        if hc('send', lead, text).returncode != 0:
-            log(f'digest send to {lead} failed; will retry')
-            return False
-        log(f'digest to {lead}: {text}')
-        dstate.update({'last_ts': now, 'digested': {**digested, **totals}})
-        dstate.pop('settled_since', None)
-        save()
-        return True
-    finally:
-        lock.close()
 
 
 class StallTracker:
@@ -398,7 +296,7 @@ def stall_tick(root, state, address, tracker, now=None, stall_min=None):
     if st not in ('working', 'idle', 'done'):
         return False
     try:
-        dirty, newest = _dirty_info(wt)
+        _, newest = _dirty_info(wt)
         commit = subprocess.run(['git', '-C', wt, 'log', '-1', '--format=%ct'],
                                 capture_output=True, text=True, timeout=30)
         commit_ts = float(commit.stdout.strip() or 0) if commit.returncode == 0 else 0.0
@@ -407,7 +305,11 @@ def stall_tick(root, state, address, tracker, now=None, stall_min=None):
     status_ts = float(info.get('status_ms') or 0) / 1000
     activity = max(commit_ts, newest, status_ts)
     marker = (Path(root) / 'done' / f'{slug}.json').is_file()
-    candidate = st == 'working' or (dirty > 0 and not marker)
+    # Idle without any report is a stall too, even with a clean tree: that worker never told the lead,
+    # so its group would never complete. A worker waiting on its own need/failed/done report is not.
+    candidate = st == 'working' or not marker
+    if candidate and st != 'working' and waiting_on_lead(root, slug):
+        candidate = False
     if not candidate or now - activity < stall_sec:
         tracker.episode = tracker.nudged = False
         return False
@@ -424,40 +326,6 @@ def stall_tick(root, state, address, tracker, now=None, stall_min=None):
     return True
 
 
-def deliver(lead, text, slug):
-    unblock_waited = False
-    for attempt in range(MAX_SEND_ATTEMPTS):
-        sent = hc('send', lead, text)
-        if sent.returncode == 0:
-            log(f'told {lead}: {text}')
-            return True
-        if sent.returncode == 9 and not unblock_waited:
-            unblock_waited = True
-            log(f'{lead} is blocked; waiting for it to continue before telling it')
-            stream = Stream('--terminal', lead)
-            try:
-                deadline = time.monotonic() + UNBLOCK_WAIT
-                while time.monotonic() < deadline:
-                    event = stream.read(deadline - time.monotonic())
-                    if event in (None, False):
-                        break
-                    kind, value = state_of(event)
-                    if kind == 'finished' or (kind == 'status' and value != 'blocked'):
-                        break
-            finally:
-                stream.close()
-            continue
-        if attempt + 1 < MAX_SEND_ATTEMPTS:
-            delay = SEND_BACKOFF[min(attempt, len(SEND_BACKOFF) - 1)]
-            log(f'send failed (attempt {attempt + 1}/{MAX_SEND_ATTEMPTS}); retry in {delay}s')
-            time.sleep(delay)
-            continue
-        error = (sent.stderr or sent.stdout).strip()[:200]
-        log(f'could not tell {lead} about {slug}: {error}')
-        return False
-    return False
-
-
 def lead_of(state_file):
     try:
         with open(state_file) as handle:
@@ -465,14 +333,6 @@ def lead_of(state_file):
         return state, (state.get('lead') or {}).get('terminal') or ''
     except (OSError, ValueError, json.JSONDecodeError):
         return {}, ''
-
-
-def wake_enabled(state_file):
-    try:
-        with open(state_file) as handle:
-            return bool(json.load(handle).get('wake'))
-    except (OSError, ValueError, json.JSONDecodeError):
-        return False
 
 
 def founder_notify_text(slug, kind, project):
@@ -588,27 +448,23 @@ def main():
     idle_since = None
     last_change = time.monotonic()
     tracker = StallTracker()
-    next_digest = next_stall = 0.0
+    next_stall = 0.0
 
     def touch_activity():
         nonlocal last_change
         last_change = time.monotonic()
 
     def notify_lead(kind, address):
-        """Record inbox event; wake mode interrupts lead chat, else remind notify."""
-        state, lead = lead_of(args.state)
-        inbox_append(root, args.slug, kind, f'worker {address} {kind}')
+        """Record a typed inbox event (the lead wakes itself) and remind-notify the founder."""
+        state, _ = lead_of(args.state)
+        inbox_append(root, args.slug, kind)
+        log(f'{args.slug} ({address}): {kind}')
         project = os.path.basename(state.get('repoRoot') or '')
-        if wake_enabled(args.state):
-            if not lead:
-                log('no lead terminal recorded; nothing to tell')
-                return False
-            return deliver(lead, f'[lead-watch] {args.slug} NEEDS YOU: {kind}', args.slug)
         notify_founder(root, args.slug, kind, project)
         return False
 
     def maybe_marker_notice():
-        """A new marker is only activity: report-done.sh already wrote the inbox event."""
+        """A new marker is only activity: report.sh already wrote the inbox event."""
         nonlocal last_marker_body
         body, _ = read_marker(marker_path)
         if not body or body == last_marker_body:
@@ -665,12 +521,6 @@ def main():
                     next_stall = now + STALL_POLL
                     state, _ = lead_of(args.state)
                     stall_tick(root, state, worker, tracker)
-            now = time.monotonic()
-            if now >= next_digest:
-                next_digest = now + DIGEST_POLL
-                if wake_enabled(args.state):
-                    _, lead = lead_of(args.state)
-                    digest_tick(root, lead)
 
             if event is None:
                 if pending is not None and time.monotonic() >= pending[1]:
@@ -713,7 +563,7 @@ def main():
 
             if kind == 'finished':
                 write_status(root, args.slug, 'exited')
-                if marker_path.is_file():
+                if marker_path.is_file() or reported_final(root, args.slug):
                     return 0
                 notify_lead('exited', worker)
                 return 0
