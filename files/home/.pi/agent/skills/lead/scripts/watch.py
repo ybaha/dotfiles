@@ -38,6 +38,10 @@ STALL_POLL = float(os.environ.get('LEAD_STALL_POLL_SEC', 60))
 NOTIFY_GAP = int(os.environ.get('LEAD_NOTIFY_GAP_SEC', 1800))
 NOTIFY_CMD = shlex.split(os.environ.get('LEAD_NOTIFY_CMD', 'remind notify'))
 FOUNDER_NOTIFY_KINDS = frozenset(('blocked', 'error', 'exited'))
+# Typed input into the watcher itself means the sender missed tell.sh; report it, throttled.
+STDIN_GAP = 600.0
+WATCHER_NAME = 'lw-{}'
+STDIN_MSG = 'message for {slug} went to its watcher {name}; resend with tell.sh {slug}'
 SLUG_RE = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
 NUDGE_TEXT = ('You look stalled (no file or commit change for {n} min). Say what you wait on. '
               'If a command hangs, interrupt it. Never run servers in the foreground. Commit WIP.')
@@ -97,6 +101,33 @@ class Stream:
         except subprocess.TimeoutExpired:
             self.proc.kill()
         self.proc.stdout.close()
+
+
+def drain_stdin(fd: int) -> bool | None:
+    """Read whatever is already typed into our own terminal.
+
+    True when bytes were drained, False when the fd is quiet, None at end of input (stop checking).
+    """
+    drained = False
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], 0)
+        except (OSError, ValueError):
+            return drained
+        if not ready:
+            return drained
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            return drained
+        if not chunk:
+            return None
+        drained = True
+
+
+def notice_due(now: float, last: float, gap: float = STDIN_GAP) -> bool:
+    """At most one notice per ``gap`` seconds."""
+    return now - last >= gap
 
 
 def state_of(event):
@@ -498,11 +529,23 @@ def main():
 
     stream = Stream('--label', f'dotfiles.worker={args.slug}')
     status, worker, was_working, sent, pending = {}, None, False, 0, None
+    stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
+    last_stdin_notice: float = float('-inf')
     try:
         while sent < MAX_NOTICES:
             if time.monotonic() - last_change >= args.ttl:
                 log(f'no state change for {int(args.ttl)}s; exiting')
                 return 0
+
+            if stdin_fd >= 0:
+                typed = drain_stdin(stdin_fd)
+                if typed is None:
+                    stdin_fd = -1
+                elif typed and notice_due(time.monotonic(), last_stdin_notice):
+                    last_stdin_notice = time.monotonic()
+                    msg = STDIN_MSG.format(slug=args.slug, name=WATCHER_NAME.format(args.slug))
+                    inbox_append(root, args.slug, 'failed', msg)
+                    log(f'typed input ignored: {msg}')
 
             wait = TIMER_POLL
             if pending is not None:

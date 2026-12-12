@@ -54,10 +54,9 @@ for var in LEAD_STALL_MIN LEAD_STALL_POLL_SEC LEAD_NOTIFY_GAP_SEC; do
 done
 printf -v LAUNCH '%sPATH=%q:$PATH exec %q %q --slug %q --state %q %s' \
   "$ENV_PREFIX" "$HC_DIR" "$PYTHON_BIN" "$SCRIPT_DIR/watch.py" "$SLUG" "$STATE_FILE" "${EXTRA_ARGS[*]}"
-# Own tab in the worker's workspace; removed by hc when the worker's terminal is gone.
+# Hidden background terminal (no herdr/ovis tab labels): it is not a chat, so nobody types into it.
+# It exits when the worker is gone (--rm removes it); workers are reached only through tell.sh.
 OUT="$(hc run --bg --no-parent --rm --name "$NAME" --cwd "$WT" \
-  --label "herdr.space=$SLUG" --label "herdr.tab=$SLUG:watch" \
-  --label "ovis.workspace=$SLUG" --label "ovis.tab=watch" --label "ovis.pane=$NAME" \
   --label "dotfiles.watcher=$SLUG" "$LAUNCH")"
 echo "watcher: $NAME ($(jq -r '.address' <<<"$OUT")) records ${SLUG} events for ${LEAD_TERMINAL}"
 ensure_feed "$LEAD_TERMINAL" "$(jq -r '.lead.cwd // empty' "$STATE_FILE")" || true
