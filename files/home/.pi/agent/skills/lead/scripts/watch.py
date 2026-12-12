@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
+import activity  # noqa: E402
 import events  # noqa: E402
 
 SETTLE = 5.0
@@ -166,13 +167,6 @@ def state_of(event):
     if params.get('type') == 'finished':
         return 'finished', None
     return None, None
-
-
-def agents_running(address):
-    screen = hc('read', '--lines', '10', address, timeout=30)
-    tail = [line for line in screen.stdout.splitlines() if line.strip()][-6:]
-    return screen.returncode == 0 and any(
-        re.fullmatch(r'\s*[1-9]\d* running agents?\s*', line) for line in tail)
 
 
 def git_counts(state):
@@ -533,10 +527,11 @@ def main():
             return False
         if time.monotonic() - idle_since < args.quiet:
             return False
-        if agents_running(address):
+        state, _ = lead_of(args.state)
+        # Its background subagents keep working after the turn ends: not idle yet.
+        if activity.helpers_active(state.get('worktreePath') or ''):
             idle_since = time.monotonic()
             return False
-        state, _ = lead_of(args.state)
         fp = idle_fingerprint(state, address)
         if fp in heuristic_sent:
             return False
@@ -584,7 +579,8 @@ def main():
 
             if event is None:
                 if pending is not None and time.monotonic() >= pending[1]:
-                    if agents_running(worker):
+                    state, _ = lead_of(args.state)
+                    if activity.helpers_active(state.get('worktreePath') or ''):
                         log('turn ended with background agents still running; waiting for the next done')
                         pending = None
                         continue

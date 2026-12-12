@@ -351,10 +351,6 @@ class WhereTests(unittest.TestCase):
         self.assertTrue(any('more, run ledger.sh render' in ln for ln in lines))
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class HelpersActiveTests(unittest.TestCase):
     """A Pi worker shows done between turns while its background subagents still run."""
 
@@ -364,6 +360,7 @@ class HelpersActiveTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("where_mod", script)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        prior = os.environ.get("PI_SUBAGENTS_TMP")
         with tempfile.TemporaryDirectory() as tmp:
             os.environ["PI_SUBAGENTS_TMP"] = tmp
             try:
@@ -379,4 +376,11 @@ class HelpersActiveTests(unittest.TestCase):
                 self.assertFalse(mod.helpers_active(wt))
                 self.assertFalse(mod.helpers_active(""))
             finally:
-                del os.environ["PI_SUBAGENTS_TMP"]
+                if prior is None:
+                    os.environ.pop("PI_SUBAGENTS_TMP", None)
+                else:
+                    os.environ["PI_SUBAGENTS_TMP"] = prior
+
+
+if __name__ == '__main__':
+    unittest.main()

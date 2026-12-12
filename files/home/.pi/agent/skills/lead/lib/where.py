@@ -8,29 +8,11 @@ import os
 import re
 import subprocess
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-HELPER_FRESH_SECONDS = 180
-
-
-def helpers_active(worktree: str, now: float | None = None) -> bool:
-    """True if the worker's Pi background subagents wrote output recently.
-
-    hc reports a Pi chat as done/idle between turns even while its background
-    subagents keep working; their task output files live under
-    /tmp/pi-subagents-<uid>/<cwd with / as ->/<session>/tasks/*.output.
-    """
-    if not worktree:
-        return False
-    base = Path(os.environ.get("PI_SUBAGENTS_TMP") or f"/tmp/pi-subagents-{os.getuid()}")
-    folder = base / worktree.strip("/").replace("/", "-")
-    cutoff = (now if now is not None else time.time()) - HELPER_FRESH_SECONDS
-    try:
-        return any(f.stat().st_mtime >= cutoff for f in folder.glob("*/tasks/*.output"))
-    except OSError:
-        return False
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from activity import helpers_active  # noqa: E402  (lib/activity.py: shared with watch.py)
 
 try:
     from typing import Any
