@@ -242,5 +242,10 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 
 | Model | Runs |
 | --- | --- |
-| worker-oc (DeepSeek) | 0 |
-| reviewer-sonnet | 0 |
+| worker-oc (DeepSeek V4.1 Flash) | 24 (13 slice implementations + 11 fix rounds; every slice closed in fix round 1, none needed round 2, none reverted) |
+| reviewer-sonnet | 24 (2 per slice: S0, S3, S8, S3b, S1, S2, S4, S7b, S6, S5, S7a, S9+S10) |
+| Opus (lead) | planning, briefs, verification, glue edits (TS guard root, digest title budget, verify "no output", test path after merge), docs |
+
+## Result
+
+All slices done. `bash L/tests/run.sh` → 23 ok, 0 failed, 1 known (test_hc_watch 15 failures + 1 error, down from 18 + 1 on master), `real-state untouched` ok. `node --test tests/*.test.mjs` → only `pi-cheap-compact` (missing `jiti`) fails, as on master. `tests/run-tests.sh` 18/18.
