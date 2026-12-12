@@ -250,7 +250,12 @@ export const WAKE = {
 	compactingMaxSec: 600,
 	backoffBaseSec: 5,
 	backoffMaxSec: 300,
+	/** A done the lead already saw, this old and still unreviewed, re-wakes it once (staleDone). */
+	staleDoneSec: 900,
 } as const;
+
+/** The worker's latest report; `seen` = the lead's /inbox cursor already passed that line. */
+export type LastDone = { id: string; ts: number; seen: boolean };
 
 export type WakeWorker = {
 	slug: string;
@@ -261,6 +266,8 @@ export type WakeWorker = {
 	reported?: boolean;
 	/** Its terminal is working right now (status file); used for "Still running". */
 	running?: boolean;
+	/** Its latest worker report is a `done` (set by readWakeWorld); the stale-done self-check. */
+	lastDone?: LastDone | null;
 };
 export type WakeState = {
 	lead: string;
@@ -294,6 +301,8 @@ export type WakeDecision = {
 	worthy: InboxEvent[];
 	/** Events written into the digest; only these (and progress/unreadable lines) are marked seen. */
 	shown: AnyEvent[];
+	/** Stale done reports written into the digest; the engine remembers them in `reminded`. */
+	stale: StaleDone[];
 	firstPendingAt: number | null;
 	capHit: boolean;
 };
@@ -345,13 +354,154 @@ export function isWakeWorthy(e: InboxEvent, workers: WakeWorker[], batch: InboxE
 	}
 }
 
+// ---------------------------------------------------------------------------------------------
+// Verification state, plans and the stale-done self-check (pure policy).
+// ---------------------------------------------------------------------------------------------
+
+export type VerifyState = "verified" | "unverified" | "failed" | "running";
+
+/**
+ * A done report is trusted only when the verify result describes the same HEAD the worker reported
+ * done (`marker.sha`); a result for another head says nothing about this report.
+ */
+export function verifyStateOf(result: unknown, marker: unknown, running: boolean): VerifyState {
+	if (running) return "running";
+	const ok = isRecord(result) ? result.ok : undefined;
+	const head = isRecord(result) ? result.head : undefined;
+	const reported = isRecord(marker) ? marker.sha : undefined;
+	if (typeof ok !== "boolean" || typeof reported !== "string" || !reported) return "unverified";
+	if (head !== reported) return "unverified";
+	return ok ? "verified" : "failed";
+}
+
+const VERIFY_SUFFIX: Readonly<Record<VerifyState, string>> = {
+	verified: "verified",
+	unverified: "unverified",
+	failed: "verify failed",
+	running: "verifying",
+};
+
+/** Plan file as written by lib/plan.py (schemas/plan.v1.json). */
+export type PlanStatus = "pending" | "running" | "done" | "verified" | "merged" | "failed";
+export type PlanTask = {
+	slug: string;
+	brief: string;
+	role: string;
+	group: string | null;
+	blocked_by: string[];
+	status: PlanStatus;
+};
+export type PlanDoc = {
+	v: 1;
+	project: string;
+	name: string;
+	repo: string;
+	base: string;
+	merge_required: boolean;
+	tasks: PlanTask[];
+};
+const PLAN_STATUSES: ReadonlySet<string> = new Set(["pending", "running", "done", "verified", "merged", "failed"]);
+const PLAN_TEXT_FIELDS = ["project", "name", "repo", "base"] as const;
+
+function isPlanTask(x: unknown): x is PlanTask {
+	if (!isRecord(x)) return false;
+	if (typeof x.slug !== "string" || !x.slug) return false;
+	if (typeof x.brief !== "string" || typeof x.role !== "string") return false;
+	if (x.group !== null && typeof x.group !== "string") return false;
+	if (!Array.isArray(x.blocked_by) || x.blocked_by.some((d) => typeof d !== "string")) return false;
+	return typeof x.status === "string" && PLAN_STATUSES.has(x.status);
+}
+
+export function isPlanDoc(x: unknown): x is PlanDoc {
+	if (!isRecord(x)) return false;
+	if (x.v !== 1) return false;
+	for (const field of PLAN_TEXT_FIELDS) {
+		if (typeof x[field] !== "string") return false;
+	}
+	if (typeof x.merge_required !== "boolean") return false;
+	return Array.isArray(x.tasks) && x.tasks.every(isPlanTask);
+}
+
+export type PlanHint = { ready: number; blocked: number; line: string };
+
+/**
+ * `ready` = pending tasks whose dependencies are done: stored `verified`/`merged`, or a live verify
+ * result; with `merge_required` only `merged` counts. Null when no task is pending.
+ */
+export function planHint(plan: PlanDoc, verified: ReadonlySet<string>): PlanHint | null {
+	const status = new Map<string, PlanStatus>();
+	for (const task of plan.tasks) status.set(task.slug, task.status);
+	const pending = plan.tasks.filter((task) => task.status === "pending");
+	if (!pending.length) return null;
+	const satisfied = (slug: string): boolean => {
+		const stored = status.get(slug);
+		if (plan.merge_required) return stored === "merged";
+		return stored === "verified" || stored === "merged" || verified.has(slug);
+	};
+	const ready = pending.filter((task) => task.blocked_by.every(satisfied)).length;
+	const blocked = pending.length - ready;
+	return {
+		ready,
+		blocked,
+		line: `Plan ${plan.name}: ${ready} ready, ${blocked} blocked. Run \`plan.sh next ${plan.name}\` to start the next ready tasks.`,
+	};
+}
+
+export type StaleDone = { slug: string; eventId: string; ageSec: number; verified: VerifyState };
+
+/**
+ * Self-check for a lead waiting on itself: a done it already saw, `WAKE.staleDoneSec` old, still
+ * registered (fix.sh/close.sh remove the marker), no verdict written after it and never reminded.
+ * Each done event id re-wakes at most once (the engine persists `reminded`).
+ */
+export function staleDone(input: {
+	workers: Array<{
+		slug: string;
+		lastDone: LastDone | null;
+		markerPresent: boolean;
+		verdictMtime: number | null;
+	}>;
+	reminded: Readonly<Record<string, string>>;
+	now: number;
+	verifyState?: (slug: string) => VerifyState;
+}): StaleDone[] {
+	const out: StaleDone[] = [];
+	for (const worker of input.workers) {
+		const done = worker.lastDone;
+		if (!done || !done.seen || !worker.markerPresent) continue;
+		if (input.reminded[worker.slug] === done.id) continue;
+		if (worker.verdictMtime !== null && worker.verdictMtime >= done.ts) continue;
+		const ageSec = input.now - done.ts;
+		if (ageSec < WAKE.staleDoneSec) continue;
+		out.push({ slug: worker.slug, eventId: done.id, ageSec, verified: input.verifyState?.(worker.slug) ?? "unverified" });
+	}
+	return out;
+}
+
+function staleLine(stale: StaleDone): string {
+	const minutes = Math.max(1, Math.floor(stale.ageSec / 60));
+	const state = stale.verified === "verified" ? "verified" : "unverified";
+	return `- ${stale.slug}: done ${minutes} min ago [${state}], not reviewed or merged yet (review-pack.sh ${stale.slug})`;
+}
+
 function clip(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
 export type Digest = { text: string; included: AnyEvent[]; omitted: number };
 
-function digestLine(e: AnyEvent): { section: 0 | 1 | 2; line: string } | null {
+/** Optional inputs of the digest and the wake decision; everything is off when omitted. */
+export type DigestExtras = {
+	verifyState?: (slug: string) => VerifyState;
+	/** One `Plan <name>: …` line per plan with pending tasks (planHint). */
+	planHints?: string[];
+	stale?: StaleDone[];
+};
+
+function digestLine(
+	e: AnyEvent,
+	verifyState?: (slug: string) => VerifyState,
+): { section: 0 | 1 | 2; line: string } | null {
 	const old = isLegacy(e) ? " (earlier)" : "";
 	if (e.kind === "progress") return null;
 	if (e.kind === "need" && !isLegacy(e)) {
@@ -363,29 +513,41 @@ function digestLine(e: AnyEvent): { section: 0 | 1 | 2; line: string } | null {
 	}
 	if (e.kind === "done") {
 		const git = isLegacy(e) || e.ahead === null ? "" : ` (${e.ahead} ahead, ${e.dirty ?? "?"} dirty)`;
-		return { section: 2, line: `- ${e.slug}: ${e.summary}${git}${old}` };
+		const verify = isLegacy(e) || !verifyState ? "" : ` [${VERIFY_SUFFIX[verifyState(e.slug)]}]`;
+		return { section: 2, line: `- ${e.slug}: ${e.summary}${git}${verify}${old}` };
 	}
 	const by = !isLegacy(e) && e.source === "watcher" ? " (watcher)" : "";
 	return { section: 1, line: `- ${e.slug} ${e.kind}${by}: ${e.summary}${old}` };
 }
 
 const SECTION_TITLES = ["Questions:", "Problems / quiet:", "Finished:"] as const;
+const STALE_TITLE = "Waiting on you:";
 
 /**
  * Plain digest (≤ WAKE.digestMax): questions, then problems, then finished workers, each line clipped
  * to WAKE.lineMax. Lines that do not fit are counted as "+N more" and reported as not included, so
- * the caller leaves them unseen for the next wake. Progress is never shown.
+ * the caller leaves them unseen for the next wake. Progress is never shown. Stale done reports (the
+ * reason for a self-check wake) and then the plan hints fill the tail; plan hints are dropped first.
  */
-export function buildDigest(events: AnyEvent[], workers: WakeWorker[]): Digest {
+export function buildDigest(events: AnyEvent[], workers: WakeWorker[], extras: DigestExtras = {}): Digest {
 	const items: Array<{ e: AnyEvent; section: 0 | 1 | 2; line: string }> = [];
 	for (const e of events) {
-		const d = digestLine(e);
+		const d = digestLine(e, extras.verifyState);
 		if (d) items.push({ e, section: d.section, line: clip(d.line, WAKE.lineMax) });
 	}
 	items.sort((a, b) => a.section - b.section);
 	const running = workers.filter((w) => w.running ?? !w.finished).map((w) => w.slug);
 	const head = "[lead auto-wake] Worker events since you last looked:";
-	const tail = `Still running: ${running.length}${running.length ? ` (${running.slice(0, 6).join(", ")})` : ""}.\n${CLOSING_INSTRUCTION}`;
+	const staleLines = (extras.stale ?? []).map((s) => clip(staleLine(s), WAKE.lineMax));
+	const staleBlock = staleLines.length ? `${STALE_TITLE}\n${staleLines.join("\n")}` : "";
+	const planLines = (extras.planHints ?? []).map((line) => clip(line, WAKE.lineMax));
+	const tail = [
+		staleBlock,
+		`Still running: ${running.length}${running.length ? ` (${running.slice(0, 6).join(", ")})` : ""}.`,
+		CLOSING_INSTRUCTION,
+	]
+		.filter(Boolean)
+		.join("\n");
 	const moreReserve = 40;
 	let budget = WAKE.digestMax - head.length - tail.length - 2 - moreReserve;
 	const kept: typeof items = [];
@@ -408,7 +570,16 @@ export function buildDigest(events: AnyEvent[], workers: WakeWorker[]): Digest {
 		lines.push(it.line);
 	}
 	if (omitted) lines.push(`+${omitted} more (status.sh --inbox)`);
-	const text = `${head}\n${lines.join("\n")}\n${tail}`.slice(0, WAKE.digestMax);
+	const body = lines.join("\n");
+	// Plan hints are the first thing to drop: the room left after the event lines and the fixed tail.
+	let room = WAKE.digestMax - (head.length + tail.length + 2 + body.length);
+	const keptPlans: string[] = [];
+	for (const line of planLines) {
+		if (line.length + 1 > room) break;
+		room -= line.length + 1;
+		keptPlans.push(line);
+	}
+	const text = `${head}\n${[body, ...keptPlans].filter(Boolean).join("\n")}\n${tail}`.slice(0, WAKE.digestMax);
 	return { text, included: kept.map((it) => it.e), omitted };
 }
 
@@ -418,40 +589,52 @@ export function decideWake(
 	workers: WakeWorker[],
 	state: WakeState,
 	now: number,
+	extras: DigestExtras = {},
 ): WakeDecision {
-	const none = (reason: WakeReason, firstPendingAt: number | null, worthy: InboxEvent[] = [], capHit = false): WakeDecision => ({
+	const none = (
+		reason: WakeReason,
+		firstPendingAt: number | null,
+		worthy: InboxEvent[] = [],
+		capHit = false,
+	): WakeDecision => ({
 		wake: false,
 		reason,
 		digest: "",
 		worthy,
 		shown: [],
+		stale: [],
 		firstPendingAt,
 		capHit,
 	});
 	if (!state.enabled) return none("disabled", null);
 	const batch = relevantEvents(events, state);
 	const worthy = batch.filter((e) => isWakeWorthy(e, workers, batch));
-	if (!worthy.length) return none("nothing", null);
-	const first = state.firstPendingAt ?? now;
+	const stale = extras.stale ?? [];
+	if (!worthy.length && !stale.length) return none("nothing", null);
+	// A stale-only wake is already coalesced by definition: the oldest done is 15 min old.
+	const pending = worthy.length ? (state.firstPendingAt ?? now) : null;
 	const urgent = worthy.some(isUrgent);
-	const windowSec = urgent ? WAKE.urgentCoalesceSec : WAKE.coalesceSec;
-	if (now - first < windowSec) return none("coalescing", first, worthy);
+	if (worthy.length) {
+		const windowSec = urgent ? WAKE.urgentCoalesceSec : WAKE.coalesceSec;
+		if (now - (pending ?? now) < windowSec) return none("coalescing", pending, worthy);
+	}
 	const recent = state.wakeTimes.filter((t) => now - t < 3600);
-	if (recent.length >= WAKE.maxPerHour) return none("cap", first, worthy, true);
+	if (recent.length >= WAKE.maxPerHour) return none("cap", pending, worthy, true);
 	if (!urgent && state.lastWakeAt !== null && now - state.lastWakeAt < WAKE.minGapSec) {
-		return none("min-gap", first, worthy);
+		return none("min-gap", pending, worthy);
 	}
-	if (!state.idle || state.pendingMessages || state.compacting) return none("busy", first, worthy);
+	if (!state.idle || state.pendingMessages || state.compacting) return none("busy", pending, worthy);
 	if (state.founderActiveAt !== null && now - state.founderActiveAt < WAKE.founderQuietSec) {
-		return none("founder-active", first, worthy);
+		return none("founder-active", pending, worthy);
 	}
-	const digest = buildDigest(events, workers);
+	const digest = buildDigest(events, workers, extras);
 	return {
 		wake: true,
 		reason: "wake",
 		digest: digest.text,
 		worthy,
 		shown: digest.included,
+		stale,
 		firstPendingAt: null,
 		capHit: false,
 	};
@@ -574,18 +757,28 @@ export function resolveMainRepoProject(cwd: string, env: NodeJS.ProcessEnv = pro
 	}
 }
 
-export function formatFooterCounts(counts: { needYou: number; running: number; ready: number }): string | undefined {
+export function formatFooterCounts(counts: {
+	needYou: number;
+	running: number;
+	ready: number;
+	/** Unread done reports whose verify result is missing, failed, running or for another head. */
+	unverified?: number;
+}): string | undefined {
 	const parts: string[] = [];
 	if (counts.needYou) parts.push(`${counts.needYou} need you`);
 	if (counts.running) parts.push(`${counts.running} running`);
 	if (counts.ready) parts.push(`${counts.ready} ready`);
+	if (counts.unverified) parts.push(`${counts.unverified} unverified`);
 	return parts.length ? parts.join(" · ") : undefined;
 }
 
 export type LeadInboxCounts = {
 	needsFounder: number;
 	running: number;
+	/** Unread done reports that verify confirmed (ready means verified). */
 	unreadReports: number;
+	/** Unread done reports that are not verified (no result, failed, running or another head). */
+	unverified: number;
 };
 
 export function aggregateLeadCounts(input: {
@@ -596,20 +789,27 @@ export function aggregateLeadCounts(input: {
 	ledgerNeedYou: number;
 	/** Slugs that already have an open ledger need/only-you item (report.sh need adds one); not counted twice. */
 	ledgerRefs?: ReadonlySet<string>;
+	/** Verify state per slug; without it every unread done report counts as ready (pre-verify behaviour). */
+	verifyState?: (slug: string) => VerifyState;
 }): LeadInboxCounts {
 	let running = 0;
 	let unreadReports = 0;
+	let unverified = 0;
 	let inboxNeeds = 0;
 	for (const slug of input.slugs) {
 		if (input.workerState(slug) === "working") running++;
 		const flags = input.inboxFlags(slug, input.seen);
-		if (flags.done) unreadReports++;
+		if (flags.done) {
+			if (!input.verifyState || input.verifyState(slug) === "verified") unreadReports++;
+			else unverified++;
+		}
 		if (flags.needs && !input.ledgerRefs?.has(slug)) inboxNeeds++;
 	}
 	return {
 		needsFounder: inboxNeeds + input.ledgerNeedYou,
 		running,
 		unreadReports,
+		unverified,
 	};
 }
 
@@ -619,18 +819,25 @@ export function summarizeCounts(input: {
 	inboxFlags: (slug: string, seen: Record<string, number>) => { done: boolean; needs: boolean };
 	seen: Record<string, number>;
 	ledgerNeedYou: number;
+	verifyState?: (slug: string) => VerifyState;
 }): string | undefined {
 	const c = aggregateLeadCounts(input);
-	return formatFooterCounts({ needYou: c.needsFounder, running: c.running, ready: c.unreadReports });
+	return formatFooterCounts({
+		needYou: c.needsFounder,
+		running: c.running,
+		ready: c.unreadReports,
+		unverified: c.unverified,
+	});
 }
 
 export function buildHiddenNote(counts: LeadInboxCounts): string | undefined {
-	if (!counts.unreadReports && !counts.needsFounder) return undefined;
+	if (!counts.unreadReports && !counts.needsFounder && !counts.unverified) return undefined;
 	const bits: string[] = [];
 	if (counts.unreadReports) {
 		const n = counts.unreadReports;
 		bits.push(`${n} worker report${n === 1 ? "" : "s"} unread`);
 	}
+	if (counts.unverified) bits.push(`${counts.unverified} done, unverified`);
 	if (counts.needsFounder) {
 		const n = counts.needsFounder;
 		bits.push(`${n} need${n === 1 ? "s" : ""} the founder`);
@@ -760,6 +967,81 @@ function loadLedgerDoc(cwd: string): LedgerDoc | undefined {
 	return readJsonBounded(join(ledgerDir, `${sanitizeLedgerProject(project)}.json`), MAX_INBOX_BYTES);
 }
 
+function plansDir(env: NodeJS.ProcessEnv = process.env): string {
+	return env.LEAD_PLANS_DIR ?? join(env.HOME ?? "~", ".pi/agent/state/plans");
+}
+
+function reviewsDir(): string {
+	return process.env.LEAD_REVIEWS_DIR ?? join(process.env.HOME ?? "~", ".pi/agent/state/reviews");
+}
+
+/** Verify state of one worker: `.running` while verify.sh runs, else the result against the done marker. */
+export function readVerifyState(slug: string): VerifyState {
+	const dir = join(stateDir(), "verify");
+	return verifyStateOf(
+		readJson<unknown>(join(dir, `${slug}.json`)),
+		readJson<unknown>(join(stateDir(), "done", `${slug}.json`)),
+		existsSync(join(dir, `${slug}.running`)),
+	);
+}
+
+/** Valid plan files of this cwd's project (`S/plans/<project>/<plan>.json`); unreadable ones are skipped. */
+export function readPlans(cwd: string, env: NodeJS.ProcessEnv = process.env): PlanDoc[] {
+	const dir = join(plansDir(env), sanitizeLedgerProject(resolveMainRepoProject(cwd, env)));
+	let names: string[];
+	try {
+		names = readdirSync(dir).filter((f) => f.endsWith(".json") && !f.startsWith("."));
+	} catch {
+		return [];
+	}
+	const plans: PlanDoc[] = [];
+	for (const name of names.sort()) {
+		const plan = readJson<unknown>(join(dir, name));
+		if (isPlanDoc(plan)) plans.push(plan);
+	}
+	return plans;
+}
+
+/** mtime of the review verdict for a worker, in unix seconds; null when no verdict was written. */
+function verdictMtime(slug: string): number | null {
+	try {
+		return Math.floor(statSync(join(reviewsDir(), slug, "verdict.md")).mtimeMs / 1000);
+	} catch {
+		return null;
+	}
+}
+
+/** Digest plan lines: one per plan of this project that still has pending tasks. */
+function planLines(cwd: string): string[] {
+	const plans = readPlans(cwd);
+	const verified = new Set<string>();
+	for (const plan of plans) {
+		for (const task of plan.tasks) if (readVerifyState(task.slug) === "verified") verified.add(task.slug);
+	}
+	const lines: string[] = [];
+	for (const plan of plans) {
+		const hint = planHint(plan, verified);
+		if (hint) lines.push(hint.line);
+	}
+	return lines;
+}
+
+/** Stale done reports of the given workers: the reason for a self-check wake. */
+function staleOf(workers: WakeWorker[], reminded: Readonly<Record<string, string>>, now: number): StaleDone[] {
+	const root = stateDir();
+	return staleDone({
+		workers: workers.map((w) => ({
+			slug: w.slug,
+			lastDone: w.lastDone ?? null,
+			markerPresent: existsSync(join(root, "done", `${w.slug}.json`)),
+			verdictMtime: verdictMtime(w.slug),
+		})),
+		reminded,
+		now,
+		verifyState: readVerifyState,
+	});
+}
+
 function gatherLeadCounts(): LeadInboxCounts {
 	const slugs = loadOwnedSlugs();
 	const seen = loadSeen();
@@ -771,12 +1053,18 @@ function gatherLeadCounts(): LeadInboxCounts {
 		seen,
 		ledgerNeedYou: countOpenLedger(doc),
 		ledgerRefs: openLedgerRefs(doc),
+		verifyState: readVerifyState,
 	});
 }
 
 function summarize(): string | undefined {
 	const c = gatherLeadCounts();
-	return formatFooterCounts({ needYou: c.needsFounder, running: c.running, ready: c.unreadReports });
+	return formatFooterCounts({
+		needYou: c.needsFounder,
+		running: c.running,
+		ready: c.unreadReports,
+		unverified: c.unverified,
+	});
 }
 
 function hiddenNoteForRun(): string | undefined {
@@ -857,6 +1145,17 @@ export type WakeWorld = {
 	aliases: string[];
 };
 
+/** Latest worker-source report when it is a `done`, with whether the /inbox cursor passed it. */
+export function lastDoneOf(parsed: Array<AnyEvent | null>, firstIndex: number, cursor: number): LastDone | null {
+	for (let i = parsed.length - 1; i >= 0; i--) {
+		const e = parsed[i];
+		if (!e || isLegacy(e) || e.source !== "worker") continue;
+		if (e.kind !== "done") return null;
+		return { id: e.id, ts: e.ts, seen: firstIndex + i < cursor };
+	}
+	return null;
+}
+
 /** Unseen events of the given workers plus each worker's finished state from its whole history. */
 export function readWakeWorld(
 	root: string,
@@ -891,6 +1190,7 @@ export function readWakeWorld(
 			finished: isFinished(history),
 			reported: reportedFinal(history),
 			running: isRunning(reg.slug),
+			lastDone: lastDoneOf(parsed, firstIndex, cursor),
 		});
 	}
 	events.sort((a, b) => a.ts - b.ts);
@@ -922,10 +1222,22 @@ type WakePersist = {
 	capNotifiedAt: number | null;
 	/** Events at or after this time may wake; kept across /reload so nothing landing meanwhile is lost. */
 	startedAt: number | null;
+	/** Stale done reports already reminded the lead of: slug → the done event id (re-wake once each). */
+	reminded: Record<string, string>;
 };
 
 function wakePersistPath(key: string): string {
 	return join(stateDir(), "lead-wake", `${key}.json`);
+}
+
+/** `{slug: eventId}` map of the persisted reminders; anything else is dropped. */
+export function validReminded(raw: unknown): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (!isRecord(raw)) return out;
+	for (const [slug, id] of Object.entries(raw)) {
+		if (typeof id === "string" && id) out[slug] = id;
+	}
+	return out;
 }
 
 function loadPersist(key: string): WakePersist {
@@ -938,6 +1250,7 @@ function loadPersist(key: string): WakePersist {
 		lastWakeAt: num(rec.lastWakeAt),
 		capNotifiedAt: num(rec.capNotifiedAt),
 		startedAt: num(rec.startedAt),
+		reminded: validReminded(rec.reminded),
 	};
 }
 
@@ -1026,7 +1339,14 @@ export function createWakeEngine(deps: WakeDeps) {
 	let key = "default";
 	let startedAt = 0;
 	let ctx: WakeCtx | undefined;
-	let persist: WakePersist = { enabled: true, wakeTimes: [], lastWakeAt: null, capNotifiedAt: null, startedAt: null };
+	let persist: WakePersist = {
+		enabled: true,
+		wakeTimes: [],
+		lastWakeAt: null,
+		capNotifiedAt: null,
+		startedAt: null,
+		reminded: {},
+	};
 	let firstPendingAt: number | null = null;
 	let founderActiveAt: number | null = null;
 	let compactingSince: number | null = null;
@@ -1136,6 +1456,11 @@ export function createWakeEngine(deps: WakeDeps) {
 						aliases: world.aliases,
 					},
 					now,
+					{
+						verifyState: readVerifyState,
+						planHints: leadCwd ? planLines(leadCwd) : [],
+						stale: staleOf(world.workers, persist.reminded, now),
+					},
 				);
 				firstPendingAt = decision.firstPendingAt;
 				capped = decision.capHit;
@@ -1167,10 +1492,13 @@ export function createWakeEngine(deps: WakeDeps) {
 				}
 				sendFailures = 0;
 				nextSendAt = 0;
+				const reminded: Record<string, string> = { ...persist.reminded };
+				for (const stale of decision.stale) reminded[stale.slug] = stale.eventId;
 				persist = {
 					...persist,
 					lastWakeAt: now,
 					wakeTimes: [...persist.wakeTimes.filter((t) => now - t < 3600), now],
+					reminded,
 				};
 				save();
 				if (isThenable(result)) {
