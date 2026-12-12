@@ -214,7 +214,7 @@ test("planHint: ready = pending tasks whose dependencies are done", () => {
 test("digest: plan hints fill the tail and are dropped before event lines", () => {
 	const planLine = `Plan speedrun: 1 ready, 0 blocked. Run \`plan.sh next speedrun\` to start the next ready tasks.`;
 	const small = mod.decideWake([ev()], [w("api")], st({ firstPendingAt: after(0) }), after(61), {
-		planHints: [planLine],
+		planHints: () => [planLine],
 	});
 	assert.equal(small.wake, true);
 	assert.match(small.digest, /Plan speedrun: 1 ready, 0 blocked/);
@@ -226,7 +226,7 @@ test("digest: plan hints fill the tail and are dropped before event lines", () =
 	const workers = many.map((e) => w(e.slug));
 	const withoutPlan = mod.decideWake(many, workers, st({ firstPendingAt: after(0) }), after(61));
 	const withPlan = mod.decideWake(many, workers, st({ firstPendingAt: after(0) }), after(61), {
-		planHints: [`Plan ${"x".repeat(300)}`],
+		planHints: () => [`Plan ${"x".repeat(300)}`],
 	});
 	assert.ok(withoutPlan.digest.length <= mod.WAKE.digestMax);
 	assert.ok(withPlan.digest.length <= mod.WAKE.digestMax, String(withPlan.digest.length));
@@ -234,6 +234,39 @@ test("digest: plan hints fill the tail and are dropped before event lines", () =
 	assert.equal(withPlan.shown.length, withoutPlan.shown.length, "plan hints never displace events");
 	assert.doesNotMatch(withPlan.digest, /Plan x{100}/);
 	assert.match(withPlan.digest, /Ask the founder only for only-you items\.$/);
+});
+
+test("lastDoneOf: only the latest worker-source report counts, and it must be a done", () => {
+	const done = ev();
+	const seen = { id: done.id, ts: done.ts, seen: true };
+	const legacy = { legacy: true, slug: "api", kind: "done", ts: T0, summary: "old report" };
+	const cases = [
+		{ name: "a seen done", parsed: [done], firstIndex: 0, cursor: 1, want: seen },
+		{ name: "the cursor is past it", parsed: [done], firstIndex: 0, cursor: 2, want: seen },
+		{ name: "the cursor sits at the done line", parsed: [done], firstIndex: 0, cursor: 0, want: { ...seen, seen: false } },
+		{ name: "absolute index 5, cursor 5", parsed: [done], firstIndex: 5, cursor: 5, want: { ...seen, seen: false } },
+		{ name: "absolute index 5, cursor 6", parsed: [done], firstIndex: 5, cursor: 6, want: seen },
+		{ name: "later worker progress", parsed: [done, ev({ kind: "progress" })], firstIndex: 0, cursor: 2, want: null },
+		{
+			name: "later worker need",
+			parsed: [done, ev({ kind: "need", question: "which?", rec: "the first" })],
+			firstIndex: 0,
+			cursor: 2,
+			want: null,
+		},
+		{
+			name: "a later watcher line is skipped",
+			parsed: [done, ev({ kind: "exited", source: "watcher", summary: "hc says gone" })],
+			firstIndex: 0,
+			cursor: 2,
+			want: seen,
+		},
+		{ name: "legacy lines are skipped", parsed: [legacy, done], firstIndex: 0, cursor: 2, want: seen },
+		{ name: "legacy only", parsed: [legacy], firstIndex: 0, cursor: 1, want: null },
+		{ name: "an unreadable line is skipped", parsed: [null, done], firstIndex: 1, cursor: 3, want: seen },
+		{ name: "nothing at all", parsed: [], firstIndex: 0, cursor: 0, want: null },
+	];
+	for (const c of cases) assert.deepEqual(mod.lastDoneOf(c.parsed, c.firstIndex, c.cursor), c.want, c.name);
 });
 
 test("readPlans: this project's valid plan files only", (t) => {
@@ -278,10 +311,13 @@ test("staleDone: a seen done 15 min old that nobody reviewed re-wakes once", () 
 		reminded: over.reminded ?? {},
 		now: over.now ?? base.now,
 		...(over.verifyState ? { verifyState: over.verifyState } : {}),
+		...(over.startedAt !== undefined ? { startedAt: over.startedAt } : {}),
 	});
 	const cases = [
 		{ name: "16 min old", input: one(), want: 1 },
 		{ name: "14 min old", input: one({ now: after(14 * 60) }), want: 0 },
+		{ name: "done older than this engine's start", input: one({ startedAt: after(60) }), want: 0 },
+		{ name: "startedAt before the done", input: one({ startedAt: after(-3600) }), want: 1 },
 		{ name: "not yet seen", input: one({}, { lastDone: { id: "id-1", ts: after(0), seen: false } }), want: 0 },
 		{ name: "no done report", input: one({}, { lastDone: null }), want: 0 },
 		{ name: "marker removed (fix.sh/close.sh)", input: one({}, { markerPresent: false }), want: 0 },
@@ -386,4 +422,220 @@ test("engine: one re-wake per stale done, none on the following ticks", async (t
 	const persist = JSON.parse(readFileSync(join(stateDir, "lead-wake", `${LEAD}.json`), "utf-8"));
 	assert.deepEqual(persist.reminded, { api: done.id });
 	assert.deepEqual(persist.wakeTimes, [after(901)]);
+});
+
+test("digest: the Waiting on you block is capped and never pushes out the fixed tail", () => {
+	const stale = Array.from({ length: 8 }, (_, i) => ({
+		slug: `w${i}`,
+		eventId: `id-${i}`,
+		ageSec: 960,
+		verified: i === 0 ? "verified" : "unverified",
+	}));
+	const events = [ev({ slug: "a" }), ev({ slug: "b", kind: "need", question: "ship it?", rec: "yes" })];
+	const d = mod.decideWake(events, [], st({ firstPendingAt: after(0) }), after(61), { stale });
+	assert.equal(d.wake, true);
+	assert.ok(d.digest.length <= mod.WAKE.digestMax, String(d.digest.length));
+	assert.match(d.digest, /Still running: 0\./);
+	assert.match(d.digest, /Ask the founder only for only-you items\.$/);
+	assert.match(d.digest, /- a: shipped \(1 ahead, 0 dirty\)/);
+	assert.match(d.digest, /Waiting on you:/);
+	assert.equal(mod.WAKE.staleMax, 3);
+	const staleLines = d.digest.split("\n").filter((line) => /^- w\d: done /.test(line));
+	assert.equal(staleLines.length, mod.WAKE.staleMax, "the block is capped");
+	assert.match(d.digest, /\n\+5 more waiting \(where\.sh\)\n/);
+	assert.deepEqual(d.stale, stale.slice(0, 3), "only the printed stale reports are reminded");
+	assert.equal(d.shown.length, 2, "every event line still made it");
+
+	// Long events plus a plan hint still cannot push the closing instruction or the tail out.
+	const heavy = Array.from({ length: 40 }, (_, i) => ev({ slug: `e${i}`, summary: "x".repeat(190) }));
+	const heavyD = mod.decideWake(heavy, [], st({ firstPendingAt: after(0) }), after(61), {
+		stale,
+		planHints: () => ["Plan speedrun: 1 ready, 0 blocked. Run `plan.sh next speedrun` to start the next ready tasks."],
+	});
+	assert.ok(heavyD.digest.length <= mod.WAKE.digestMax, String(heavyD.digest.length));
+	assert.match(heavyD.digest, /Ask the founder only for only-you items\.$/);
+	assert.match(heavyD.digest, /Still running: 0\./);
+	assert.ok(heavyD.stale.length <= mod.WAKE.staleMax);
+	for (const s of heavyD.stale) assert.match(heavyD.digest, new RegExp(`- ${s.slug}: done `));
+
+	// A full digest with fewer stale reports than the cap: the summary line still fits the budget.
+	const tight = mod.decideWake(heavy, [], st({ firstPendingAt: after(0) }), after(61), { stale: stale.slice(0, 3) });
+	assert.ok(tight.digest.length <= mod.WAKE.digestMax, String(tight.digest.length));
+	assert.match(tight.digest, /Ask the founder only for only-you items\.$/);
+	assert.match(tight.digest, /Still running: 0\./);
+});
+
+test("planHints: the getter runs only when a digest is actually built", () => {
+	let calls = 0;
+	const planHints = () => {
+		calls++;
+		return ["Plan speedrun: 1 ready, 0 blocked. Run `plan.sh next speedrun` to start the next ready tasks."];
+	};
+	assert.equal(mod.decideWake([], [], st(), after(0), { planHints }).reason, "nothing");
+	assert.equal(calls, 0, "nothing to report: no plan read");
+	assert.equal(
+		mod.decideWake([ev()], [w("api")], st({ idle: false, firstPendingAt: after(0) }), after(61), { planHints }).reason,
+		"busy",
+	);
+	assert.equal(calls, 0, "busy: no plan read");
+	const woken = mod.decideWake([ev()], [w("api")], st({ firstPendingAt: after(0) }), after(61), { planHints });
+	assert.equal(woken.reason, "wake");
+	assert.equal(calls, 1, "one read per digest");
+	assert.match(woken.digest, /Plan speedrun: 1 ready/);
+});
+
+test("engine: a capped stale block reminds exactly the reports it printed", async (t) => {
+	const stateDir = mkdtempSync(join(tmpdir(), "lead-quality-state-"));
+	const reviewsDir = mkdtempSync(join(tmpdir(), "lead-quality-reviews-"));
+	const prevWatchers = process.env.WORKTREE_WATCHERS_DIR;
+	const prevReviews = process.env.LEAD_REVIEWS_DIR;
+	process.env.WORKTREE_WATCHERS_DIR = stateDir;
+	process.env.LEAD_REVIEWS_DIR = reviewsDir;
+	t.after(() => {
+		if (prevWatchers === undefined) delete process.env.WORKTREE_WATCHERS_DIR;
+		else process.env.WORKTREE_WATCHERS_DIR = prevWatchers;
+		if (prevReviews === undefined) delete process.env.LEAD_REVIEWS_DIR;
+		else process.env.LEAD_REVIEWS_DIR = prevReviews;
+		rmSync(stateDir, { recursive: true, force: true });
+		rmSync(reviewsDir, { recursive: true, force: true });
+	});
+	const slugs = Array.from({ length: 8 }, (_, i) => `w${i}`);
+	mkdirSync(join(stateDir, "inbox"), { recursive: true });
+	mkdirSync(join(stateDir, "done"), { recursive: true });
+	const ids = {};
+	for (const slug of slugs) {
+		const done = ev({ slug });
+		ids[slug] = done.id;
+		writeFileSync(join(stateDir, `${slug}.json`), JSON.stringify({ slug, lead: { terminal: LEAD } }));
+		writeFileSync(join(stateDir, "inbox", `${slug}.jsonl`), `${JSON.stringify(done)}\n`);
+		writeFileSync(
+			join(stateDir, "done", `${slug}.json`),
+			JSON.stringify({ slug, sha: SHA, ahead: 1, dirty: 0, at: "2026-01-01T00:00:00Z" }),
+		);
+	}
+
+	const sent = [];
+	let now = T0;
+	const engine = mod.createWakeEngine({ now: () => now, send: (digest) => sent.push(digest), notify: () => {} });
+	engine.start(LEAD, { isIdle: () => true, hasPendingMessages: () => false, ui: { getEditorText: () => "" } }, "startup");
+	const regs = slugs.map((slug) => ({ slug, lead: { terminal: LEAD } }));
+	const seen = Object.fromEntries(slugs.map((slug) => [slug, 1]));
+
+	now = after(901);
+	assert.equal(engine.tick(regs, seen)?.reason, "wake");
+	assert.equal(sent.length, 1);
+	assert.match(sent[0], /\+5 more waiting \(where\.sh\)/);
+	let persist = JSON.parse(readFileSync(join(stateDir, "lead-wake", `${LEAD}.json`), "utf-8"));
+	assert.deepEqual(persist.reminded, { w0: ids.w0, w1: ids.w1, w2: ids.w2 });
+
+	// The remaining five wake on a later tick, under the normal min gap.
+	now = after(901 + 200);
+	assert.equal(engine.tick(regs, seen)?.reason, "wake");
+	assert.equal(sent.length, 2);
+	persist = JSON.parse(readFileSync(join(stateDir, "lead-wake", `${LEAD}.json`), "utf-8"));
+	assert.deepEqual(Object.keys(persist.reminded), ["w0", "w1", "w2", "w3", "w4", "w5"]);
+
+	now = after(901 + 400);
+	assert.equal(engine.tick(regs, seen)?.reason, "wake");
+	persist = JSON.parse(readFileSync(join(stateDir, "lead-wake", `${LEAD}.json`), "utf-8"));
+	assert.deepEqual(Object.keys(persist.reminded), slugs);
+	now = after(901 + 900);
+	assert.equal(engine.tick(regs, seen)?.reason, "nothing", "nothing left to remind");
+	assert.equal(sent.length, 3);
+});
+
+test("engine: a rejected async send never burns the reminder; the wake retries after the backoff", async (t) => {
+	const stateDir = mkdtempSync(join(tmpdir(), "lead-quality-state-"));
+	const reviewsDir = mkdtempSync(join(tmpdir(), "lead-quality-reviews-"));
+	const prevWatchers = process.env.WORKTREE_WATCHERS_DIR;
+	const prevReviews = process.env.LEAD_REVIEWS_DIR;
+	process.env.WORKTREE_WATCHERS_DIR = stateDir;
+	process.env.LEAD_REVIEWS_DIR = reviewsDir;
+	t.after(() => {
+		if (prevWatchers === undefined) delete process.env.WORKTREE_WATCHERS_DIR;
+		else process.env.WORKTREE_WATCHERS_DIR = prevWatchers;
+		if (prevReviews === undefined) delete process.env.LEAD_REVIEWS_DIR;
+		else process.env.LEAD_REVIEWS_DIR = prevReviews;
+		rmSync(stateDir, { recursive: true, force: true });
+		rmSync(reviewsDir, { recursive: true, force: true });
+	});
+	const done = ev({ slug: "api" });
+	writeFileSync(join(stateDir, "api.json"), JSON.stringify({ slug: "api", lead: { terminal: LEAD } }));
+	mkdirSync(join(stateDir, "inbox"), { recursive: true });
+	writeFileSync(join(stateDir, "inbox", "api.jsonl"), `${JSON.stringify(done)}\n`);
+	mkdirSync(join(stateDir, "done"), { recursive: true });
+	writeFileSync(join(stateDir, "done", "api.json"), JSON.stringify({ slug: "api", sha: SHA, ahead: 1, dirty: 0, at: "2026-01-01T00:00:00Z" }));
+
+	const sent = [];
+	let attempts = 0;
+	let now = T0;
+	const engine = mod.createWakeEngine({
+		now: () => now,
+		send: (digest) => {
+			attempts++;
+			if (attempts === 1) return Promise.reject(new Error("pi is not ready"));
+			sent.push(digest);
+			return undefined;
+		},
+		notify: () => {},
+	});
+	engine.start(LEAD, { isIdle: () => true, hasPendingMessages: () => false, ui: { getEditorText: () => "" } }, "startup");
+	const regs = [{ slug: "api", lead: { terminal: LEAD } }];
+	const seen = { api: 1 };
+
+	now = after(901);
+	assert.equal(engine.tick(regs, seen)?.reason, "wake");
+	await new Promise((resolve) => setImmediate(resolve));
+	let persist = JSON.parse(readFileSync(join(stateDir, "lead-wake", `${LEAD}.json`), "utf-8"));
+	assert.deepEqual(persist.reminded, {}, "a rejected send does not consume the reminder");
+	assert.deepEqual(persist.wakeTimes, [], "and does not count against the hourly cap");
+
+	now = after(903);
+	assert.equal(engine.tick(regs, seen)?.reason, "backoff", "inside the 5 s send backoff");
+	now = after(910);
+	assert.equal(engine.tick(regs, seen)?.reason, "wake", "the same stale done wakes again");
+	assert.equal(sent.length, 1);
+	persist = JSON.parse(readFileSync(join(stateDir, "lead-wake", `${LEAD}.json`), "utf-8"));
+	assert.deepEqual(persist.reminded, { api: done.id });
+
+	now = after(1300);
+	assert.equal(engine.tick(regs, seen)?.reason, "nothing", "and only once");
+	assert.equal(sent.length, 1);
+});
+
+test("engine: reminders for workers that are gone are pruned when saving", async (t) => {
+	const stateDir = mkdtempSync(join(tmpdir(), "lead-quality-state-"));
+	const reviewsDir = mkdtempSync(join(tmpdir(), "lead-quality-reviews-"));
+	const prevWatchers = process.env.WORKTREE_WATCHERS_DIR;
+	const prevReviews = process.env.LEAD_REVIEWS_DIR;
+	process.env.WORKTREE_WATCHERS_DIR = stateDir;
+	process.env.LEAD_REVIEWS_DIR = reviewsDir;
+	t.after(() => {
+		if (prevWatchers === undefined) delete process.env.WORKTREE_WATCHERS_DIR;
+		else process.env.WORKTREE_WATCHERS_DIR = prevWatchers;
+		if (prevReviews === undefined) delete process.env.LEAD_REVIEWS_DIR;
+		else process.env.LEAD_REVIEWS_DIR = prevReviews;
+		rmSync(stateDir, { recursive: true, force: true });
+		rmSync(reviewsDir, { recursive: true, force: true });
+	});
+	mkdirSync(join(stateDir, "lead-wake"), { recursive: true });
+	const persistPath = join(stateDir, "lead-wake", `${LEAD}.json`);
+	writeFileSync(
+		persistPath,
+		JSON.stringify({
+			enabled: true,
+			wakeTimes: [],
+			lastWakeAt: null,
+			capNotifiedAt: null,
+			startedAt: T0,
+			reminded: { gone: "id-gone", api: "id-api" },
+		}),
+	);
+	writeFileSync(join(stateDir, "api.json"), JSON.stringify({ slug: "api", lead: { terminal: LEAD } }));
+
+	const engine = mod.createWakeEngine({ now: () => T0 + 10, send: () => undefined, notify: () => {} });
+	engine.start(LEAD, { isIdle: () => true, hasPendingMessages: () => false, ui: { getEditorText: () => "" } }, "reload");
+	engine.tick([{ slug: "api", lead: { terminal: LEAD } }], {});
+	const persist = JSON.parse(readFileSync(persistPath, "utf-8"));
+	assert.deepEqual(persist.reminded, { api: "id-api" }, "the closed worker's reminder is dropped");
 });

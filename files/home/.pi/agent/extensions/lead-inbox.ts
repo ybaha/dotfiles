@@ -252,6 +252,8 @@ export const WAKE = {
 	backoffMaxSec: 300,
 	/** A done the lead already saw, this old and still unreviewed, re-wakes it once (staleDone). */
 	staleDoneSec: 900,
+	/** At most this many stale done reports go into one digest; the rest are counted in one line. */
+	staleMax: 3,
 } as const;
 
 /** The worker's latest report; `seen` = the lead's /inbox cursor already passed that line. */
@@ -301,7 +303,7 @@ export type WakeDecision = {
 	worthy: InboxEvent[];
 	/** Events written into the digest; only these (and progress/unreadable lines) are marked seen. */
 	shown: AnyEvent[];
-	/** Stale done reports written into the digest; the engine remembers them in `reminded`. */
+	/** Stale done reports written into the digest; the engine remembers exactly these in `reminded`. */
 	stale: StaleDone[];
 	firstPendingAt: number | null;
 	capHit: boolean;
@@ -463,12 +465,15 @@ export function staleDone(input: {
 	}>;
 	reminded: Readonly<Record<string, string>>;
 	now: number;
+	/** The engine's start: a done from before it is history, not something this lead is waiting on. */
+	startedAt?: number;
 	verifyState?: (slug: string) => VerifyState;
 }): StaleDone[] {
 	const out: StaleDone[] = [];
 	for (const worker of input.workers) {
 		const done = worker.lastDone;
 		if (!done || !done.seen || !worker.markerPresent) continue;
+		if (input.startedAt !== undefined && done.ts < input.startedAt) continue;
 		if (input.reminded[worker.slug] === done.id) continue;
 		if (worker.verdictMtime !== null && worker.verdictMtime >= done.ts) continue;
 		const ageSec = input.now - done.ts;
@@ -484,17 +489,28 @@ function staleLine(stale: StaleDone): string {
 	return `- ${stale.slug}: done ${minutes} min ago [${state}], not reviewed or merged yet (review-pack.sh ${stale.slug})`;
 }
 
+/** One line for the stale done reports that did not fit (they stay unreminded and re-wake later). */
+function staleMoreLine(count: number): string {
+	return `+${count} more waiting (where.sh)`;
+}
+
 function clip(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
-export type Digest = { text: string; included: AnyEvent[]; omitted: number };
+export type Digest = {
+	text: string;
+	included: AnyEvent[];
+	omitted: number;
+	/** Stale done reports actually written into the digest; the caller reminds only these. */
+	includedStale: StaleDone[];
+};
 
 /** Optional inputs of the digest and the wake decision; everything is off when omitted. */
 export type DigestExtras = {
 	verifyState?: (slug: string) => VerifyState;
-	/** One `Plan <name>: …` line per plan with pending tasks (planHint). */
-	planHints?: string[];
+	/** One `Plan <name>: …` line per plan with pending tasks (planHint); only called when a digest is built. */
+	planHints?: () => string[];
 	stale?: StaleDone[];
 };
 
@@ -520,37 +536,41 @@ function digestLine(
 	return { section: 1, line: `- ${e.slug} ${e.kind}${by}: ${e.summary}${old}` };
 }
 
-const SECTION_TITLES = ["Questions:", "Problems / quiet:", "Finished:"] as const;
-const STALE_TITLE = "Waiting on you:";
+const SECTION_TITLES = ["Questions:", "Problems / quiet:", "Finished:", "Waiting on you:"] as const;
 
 /**
- * Plain digest (≤ WAKE.digestMax): questions, then problems, then finished workers, each line clipped
- * to WAKE.lineMax. Lines that do not fit are counted as "+N more" and reported as not included, so
- * the caller leaves them unseen for the next wake. Progress is never shown. Stale done reports (the
- * reason for a self-check wake) and then the plan hints fill the tail; plan hints are dropped first.
+ * Plain digest (≤ WAKE.digestMax): questions, then problems, then finished workers, then the stale
+ * done reports waiting on the lead, each line clipped to WAKE.lineMax. Lines that do not fit are
+ * counted as "+N more" and reported as not included, so the caller leaves them unseen for the next
+ * wake. Progress is never shown. The head, the "Still running" line and the closing instruction are
+ * budgeted first, so they always survive; stale reports are capped at WAKE.staleMax line-wise, and
+ * plan hints (read last, and only when a digest is built) are the first thing to drop.
  */
 export function buildDigest(events: AnyEvent[], workers: WakeWorker[], extras: DigestExtras = {}): Digest {
-	const items: Array<{ e: AnyEvent; section: 0 | 1 | 2; line: string }> = [];
+	type Item = { section: 0 | 1 | 2; line: string; event: AnyEvent } | { section: 3; line: string; stale: StaleDone };
+	const items: Item[] = [];
 	for (const e of events) {
 		const d = digestLine(e, extras.verifyState);
-		if (d) items.push({ e, section: d.section, line: clip(d.line, WAKE.lineMax) });
+		if (d) items.push({ section: d.section, line: clip(d.line, WAKE.lineMax), event: e });
+	}
+	const eventCount = items.length;
+	const staleAll = extras.stale ?? [];
+	for (const stale of staleAll.slice(0, WAKE.staleMax)) {
+		items.push({ section: 3, line: clip(staleLine(stale), WAKE.lineMax), stale });
 	}
 	items.sort((a, b) => a.section - b.section);
 	const running = workers.filter((w) => w.running ?? !w.finished).map((w) => w.slug);
 	const head = "[lead auto-wake] Worker events since you last looked:";
-	const staleLines = (extras.stale ?? []).map((s) => clip(staleLine(s), WAKE.lineMax));
-	const staleBlock = staleLines.length ? `${STALE_TITLE}\n${staleLines.join("\n")}` : "";
-	const planLines = (extras.planHints ?? []).map((line) => clip(line, WAKE.lineMax));
 	const tail = [
-		staleBlock,
 		`Still running: ${running.length}${running.length ? ` (${running.slice(0, 6).join(", ")})` : ""}.`,
 		CLOSING_INSTRUCTION,
-	]
-		.filter(Boolean)
-		.join("\n");
-	const moreReserve = 40;
+	].join("\n");
+	// Room for the two "+N more" lines: events that did not fit, and the stale reports over the cap.
+	// Includes the section title, which is printed even when every stale line is over the cap.
+	const staleReserve = staleAll.length ? staleMoreLine(staleAll.length).length + 1 + SECTION_TITLES[3].length + 1 : 0;
+	const moreReserve = 40 + staleReserve;
 	let budget = WAKE.digestMax - head.length - tail.length - 2 - moreReserve;
-	const kept: typeof items = [];
+	const kept: Item[] = [];
 	let lastSection = -1;
 	for (const it of items) {
 		const cost = it.line.length + 1 + (it.section !== lastSection ? SECTION_TITLES[it.section].length + 1 : 0);
@@ -559,10 +579,17 @@ export function buildDigest(events: AnyEvent[], workers: WakeWorker[], extras: D
 		kept.push(it);
 		lastSection = it.section;
 	}
-	const omitted = items.length - kept.length;
+	const shownEvents: Array<{ section: 0 | 1 | 2; line: string; event: AnyEvent }> = [];
+	const shownStale: StaleDone[] = [];
+	for (const it of kept) {
+		if (it.section === 3) shownStale.push(it.stale);
+		else shownEvents.push(it);
+	}
+	const omitted = eventCount - shownEvents.length;
+	const staleOmitted = staleAll.length - shownStale.length;
 	const lines: string[] = [];
 	let current = -1;
-	for (const it of kept.sort((a, b) => a.section - b.section)) {
+	for (const it of shownEvents) {
 		if (it.section !== current) {
 			lines.push(SECTION_TITLES[it.section]);
 			current = it.section;
@@ -570,17 +597,27 @@ export function buildDigest(events: AnyEvent[], workers: WakeWorker[], extras: D
 		lines.push(it.line);
 	}
 	if (omitted) lines.push(`+${omitted} more (status.sh --inbox)`);
+	if (shownStale.length || staleOmitted) {
+		lines.push(SECTION_TITLES[3]);
+		for (const stale of shownStale) lines.push(clip(staleLine(stale), WAKE.lineMax));
+		if (staleOmitted) lines.push(staleMoreLine(staleOmitted));
+	}
 	const body = lines.join("\n");
 	// Plan hints are the first thing to drop: the room left after the event lines and the fixed tail.
 	let room = WAKE.digestMax - (head.length + tail.length + 2 + body.length);
 	const keptPlans: string[] = [];
-	for (const line of planLines) {
+	for (const line of (extras.planHints?.() ?? []).map((hint) => clip(hint, WAKE.lineMax))) {
 		if (line.length + 1 > room) break;
 		room -= line.length + 1;
 		keptPlans.push(line);
 	}
-	const text = `${head}\n${[body, ...keptPlans].filter(Boolean).join("\n")}\n${tail}`.slice(0, WAKE.digestMax);
-	return { text, included: kept.map((it) => it.e), omitted };
+	const text = `${head}\n${[body, ...keptPlans].filter(Boolean).join("\n")}\n${tail}`;
+	return {
+		text,
+		included: shownEvents.map((it) => it.event),
+		omitted,
+		includedStale: shownStale,
+	};
 }
 
 /** Pure wake decision for one tick; `now` in unix seconds. */
@@ -634,7 +671,7 @@ export function decideWake(
 		digest: digest.text,
 		worthy,
 		shown: digest.included,
-		stale,
+		stale: digest.includedStale,
 		firstPendingAt: null,
 		capHit: false,
 	};
@@ -1027,7 +1064,12 @@ function planLines(cwd: string): string[] {
 }
 
 /** Stale done reports of the given workers: the reason for a self-check wake. */
-function staleOf(workers: WakeWorker[], reminded: Readonly<Record<string, string>>, now: number): StaleDone[] {
+function staleOf(
+	workers: WakeWorker[],
+	reminded: Readonly<Record<string, string>>,
+	now: number,
+	startedAt: number,
+): StaleDone[] {
 	const root = stateDir();
 	return staleDone({
 		workers: workers.map((w) => ({
@@ -1038,6 +1080,7 @@ function staleOf(workers: WakeWorker[], reminded: Readonly<Record<string, string
 		})),
 		reminded,
 		now,
+		startedAt,
 		verifyState: readVerifyState,
 	});
 }
@@ -1438,6 +1481,18 @@ export function createWakeEngine(deps: WakeDeps) {
 				}
 				if (compactingSince !== null && now - compactingSince > WAKE.compactingMaxSec) compactingSince = null;
 				const world = readWakeWorld(stateDir(), regs, seen, isRunning);
+				// Reminders only mean something for workers that are still registered.
+				const liveSlugs = new Set(regs.map((reg) => reg.slug));
+				const keptReminded: Record<string, string> = {};
+				let pruned = false;
+				for (const [slug, id] of Object.entries(persist.reminded)) {
+					if (liveSlugs.has(slug)) keptReminded[slug] = id;
+					else pruned = true;
+				}
+				if (pruned) {
+					persist = { ...persist, reminded: keptReminded };
+					save();
+				}
 				const prevFirst = firstPendingAt;
 				const decision = decideWake(
 					world.events,
@@ -1458,8 +1513,8 @@ export function createWakeEngine(deps: WakeDeps) {
 					now,
 					{
 						verifyState: readVerifyState,
-						planHints: leadCwd ? planLines(leadCwd) : [],
-						stale: staleOf(world.workers, persist.reminded, now),
+						planHints: () => (leadCwd ? planLines(leadCwd) : []),
+						stale: staleOf(world.workers, persist.reminded, now, startedAt),
 					},
 				);
 				firstPendingAt = decision.firstPendingAt;
@@ -1475,7 +1530,18 @@ export function createWakeEngine(deps: WakeDeps) {
 					return { ...decision, wake: false, reason: "backoff", firstPendingAt };
 				}
 				const cursors = cursorsAfterWake(world, decision.shown);
+				// Only a delivered wake advances the cursor, records the stale reports it showed and counts
+				// against the hourly cap; a failed delivery retries the same events after the backoff.
 				const commit = (): void => {
+					const reminded: Record<string, string> = { ...persist.reminded };
+					for (const stale of decision.stale) reminded[stale.slug] = stale.eventId;
+					persist = {
+						...persist,
+						lastWakeAt: now,
+						wakeTimes: [...persist.wakeTimes.filter((t) => now - t < 3600), now],
+						reminded,
+					};
+					save();
 					try {
 						advanceSeen(key, cursors);
 					} catch {
@@ -1492,17 +1558,8 @@ export function createWakeEngine(deps: WakeDeps) {
 				}
 				sendFailures = 0;
 				nextSendAt = 0;
-				const reminded: Record<string, string> = { ...persist.reminded };
-				for (const stale of decision.stale) reminded[stale.slug] = stale.eventId;
-				persist = {
-					...persist,
-					lastWakeAt: now,
-					wakeTimes: [...persist.wakeTimes.filter((t) => now - t < 3600), now],
-					reminded,
-				};
-				save();
 				if (isThenable(result)) {
-					// Async delivery: mark seen only once Pi accepted it; on failure back off and retry.
+					// Async delivery: commit only once Pi accepted it; on failure back off and retry.
 					result.then(commit, () => sendFailed(deps.now()));
 				} else {
 					commit();
