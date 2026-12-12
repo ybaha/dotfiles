@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "plan.v1.json",
+  "title": "Plan v1",
+  "description": "One plan with dependencies, written to ${LEAD_PLANS_DIR}/<project>/<plan>.json. Single source of truth shared by lib/plan.py, plan.sh, where.sh and the lead extension; tests assert the properties match the Plan and Task dataclasses.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "project", "name", "repo", "base", "merge_required", "tasks"],
+  "properties": {
+    "v": { "const": 1 },
+    "project": { "type": "string", "minLength": 1, "description": "the main worktree's directory name (the ledger's project rule)" },
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
+    "repo": { "type": "string", "minLength": 1, "description": "absolute path of the repository the worker worktrees branch from" },
+    "base": { "type": "string", "minLength": 1, "description": "the branch a task's worktree/<slug> branch merges into" },
+    "merge_required": { "type": "boolean", "description": "when true a dependency counts only once its branch is merged into base" },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["slug", "brief", "role", "group", "blocked_by", "status"],
+        "properties": {
+          "slug": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 16 },
+          "brief": { "type": "string", "minLength": 1, "description": "absolute path of the worker brief" },
+          "role": { "type": "string", "minLength": 1, "maxLength": 32, "description": "a roles.conf role" },
+          "group": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9_-]*$", "maxLength": 32, "description": "spawn.sh --group, or null" },
+          "blocked_by": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 16 },
+            "description": "slugs of tasks that must be verified (or merged) before this one starts; no cycles"
+          },
+          "status": {
+            "enum": ["pending", "running", "done", "verified", "merged", "failed"],
+            "description": "derived from the world; verified and merged are sticky"
+          }
+        }
+      }
+    }
+  }
+}
