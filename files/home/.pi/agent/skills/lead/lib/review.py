@@ -23,7 +23,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Final
 
@@ -69,6 +69,16 @@ class Entry:
     label: str
     paths: tuple[str, ...]
     generated: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class DiffParts:
+    """The diff text and the labels the pack lists instead of showing that file's diff."""
+
+    text: str
+    generated: list[str]
+    truncated: list[str]
+    skipped: list[str]
 
 
 # --- state, paths -------------------------------------------------------------
@@ -126,31 +136,37 @@ def max_bytes_from_env() -> int:
 # --- git ----------------------------------------------------------------------
 
 
-def _run_git(worktree: str, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run git read-only in the worktree; ``GIT_OPTIONAL_LOCKS=0`` keeps reviews from writing."""
+def _run_git(worktree: str, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Run git read-only in the worktree; ``GIT_OPTIONAL_LOCKS=0`` keeps reviews from writing.
+
+    Bytes, not text: a diff or a path with non-UTF-8 bytes must not turn into a traceback.
+    """
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     try:
-        return subprocess.run(
-            ["git", "-C", worktree, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT, env=env
-        )
+        return subprocess.run(["git", "-C", worktree, *args], capture_output=True, timeout=GIT_TIMEOUT, env=env)
     except (OSError, subprocess.SubprocessError) as err:
         raise ReviewError(f"cannot run git {' '.join(args)} in {worktree}: {err}") from err
+
+
+def _decode(raw: bytes) -> str:
+    """UTF-8 with replacement characters, so one bad byte never loses the whole diff."""
+    return raw.decode("utf-8", "replace")
 
 
 def git(worktree: str, *args: str) -> str:
     done = _run_git(worktree, *args)
     if done.returncode != 0:
-        lines = done.stderr.strip().splitlines()
+        lines = _decode(done.stderr).strip().splitlines()
         raise ReviewError(
             f"cannot run git {' '.join(args)} in {worktree}: {lines[0] if lines else 'git failed'}"
         )
-    return done.stdout
+    return _decode(done.stdout)
 
 
 def git_or_none(worktree: str, *args: str) -> str | None:
     """Stripped stdout, or None when git failed (for probes such as ``rev-parse --verify``)."""
     done = _run_git(worktree, *args)
-    return done.stdout.strip() if done.returncode == 0 else None
+    return _decode(done.stdout).strip() if done.returncode == 0 else None
 
 
 def resolve_base(state: Mapping[str, object], worktree: str, slug: str) -> str:
@@ -196,12 +212,13 @@ def resolve_since(
     if fix is None:
         return base, None
     sha, number = fix
-    if not git_or_none(worktree, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"):
+    resolved = git_or_none(worktree, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+    if not resolved:
         raise ReviewError(
             f"fix round {number} head {sha[:SHORT_SHA]} is gone from {worktree} (rewritten history?);"
             f" pass --since {base[:SHORT_SHA]} to review the whole diff"
         )
-    return sha, number
+    return resolved, number
 
 
 def is_generated(path: str) -> bool:
@@ -243,24 +260,55 @@ def entry_diff(worktree: str, since: str, head: str, entry: Entry) -> str:
     return git(worktree, "diff", "-M", "-U10", f"{since}..{head}", "--", *entry.paths)
 
 
+def head_within_cap(text: str, max_bytes: int) -> str:
+    """The longest whole-line head of ``text`` within ``max_bytes``.
+
+    A file whose first line alone exceeds the cap has no line boundary in range, so it is
+    cut on a byte edge; an empty head would read as "this file changed nothing".
+    """
+    used = 0
+    kept: list[str] = []
+    for line in text.splitlines(keepends=True):
+        size = len(line.encode("utf-8"))
+        if used + size > max_bytes:
+            break
+        kept.append(line)
+        used += size
+    if kept:
+        return "".join(kept)
+    return _decode(text.encode("utf-8")[:max_bytes]) if max_bytes > 0 else ""
+
+
 def build_diff(
     worktree: str, since: str, head: str, entries: Sequence[Entry], max_bytes: int
-) -> tuple[str, list[str], list[str]]:
-    """The diff text, the generated labels and the size-capped labels; the cap cuts on a file edge."""
+) -> DiffParts:
+    """Every file that fits under the cap is shown; the cap never hides every later file.
+
+    A file that does not fit is listed and the next one is tried. When not a single file
+    fits, the first over-cap file is shown cut at a line boundary and named as truncated.
+    """
     generated = [entry.label for entry in entries if entry.generated]
     kept = [entry for entry in entries if not entry.generated]
-    chunks: list[str] = []
+    shown: list[str] = []
     total = 0
-    capped: list[str] = []
-    for position, entry in enumerate(kept):
+    overflow: list[tuple[Entry, str]] = []
+    for entry in kept:
         text = entry_diff(worktree, since, head, entry)
         size = len(text.encode("utf-8"))
-        if total + size > max_bytes:
-            capped = [item.label for item in kept[position:]]
-            break
-        chunks.append(text)
-        total += size
-    return "".join(chunks), generated, capped
+        if total + size <= max_bytes:
+            shown.append(text)
+            total += size
+        else:
+            overflow.append((entry, text))
+    if shown or not overflow:
+        return DiffParts("".join(shown), generated, [], [entry.label for entry, _ in overflow])
+    entry, text = overflow[0]
+    return DiffParts(
+        head_within_cap(text, max_bytes),
+        generated,
+        [entry.label],
+        [other.label for other, _ in overflow[1:]],
+    )
 
 
 # --- the package --------------------------------------------------------------
@@ -280,13 +328,14 @@ def fenced(text: str, info: str = "") -> str:
 
 
 def brief_of(state: Mapping[str, object]) -> str:
+    """The Brief section body: the pinned text in a fence, or one line saying why not."""
     raw = state.get("brief")
     if not isinstance(raw, str) or not raw:
-        return ""
+        return f"{NO_BRIEF}\n"
     try:
-        return Path(raw).read_text(encoding="utf-8")
+        return fenced(Path(raw).read_text(encoding="utf-8", errors="replace"))
     except OSError:
-        return ""
+        return f"(pinned brief unreadable: {raw})\n"
 
 
 def verify_verdict(result: verify.VerifyResult | None, head: str) -> str:
@@ -319,16 +368,17 @@ def build_pack(
         f"# Review package: {slug} (pack {number})\n\n",
         f"Worktree: {worktree} (read-only for reviewers). Base: {base}. Range: {since}..{head}{note}\n",
     ]
-    brief = brief_of(state)
-    parts.append(f"\n## Brief\n\n{fenced(brief)}" if brief else f"\n## Brief\n\n{NO_BRIEF}\n")
+    parts.append(f"\n## Brief\n\n{brief_of(state)}")
     parts.append(f"\n## Commits\n\n{fenced(git(worktree, 'log', '--oneline', f'{since}..{head}'))}")
     parts.append(f"\n## Diff stat\n\n{fenced(git(worktree, 'diff', '--stat', f'{since}..{head}'))}")
-    diff_text, generated, capped = build_diff(worktree, since, head, changed_entries(worktree, since, head), max_bytes)
-    diff_section = f"\n## Diff\n\n{fenced(diff_text)}"
-    if generated:
-        diff_section += f"\nSkipped (generated): {', '.join(generated)}\n"
-    if capped:
-        diff_section += f"\nSkipped (size cap): {', '.join(capped)}\n"
+    diff = build_diff(worktree, since, head, changed_entries(worktree, since, head), max_bytes)
+    diff_section = f"\n## Diff\n\n{fenced(diff.text)}"
+    if diff.generated:
+        diff_section += f"\nSkipped (generated): {', '.join(diff.generated)}\n"
+    if diff.truncated:
+        diff_section += f"\nTruncated (size cap): {', '.join(diff.truncated)}\n"
+    if diff.skipped:
+        diff_section += f"\nSkipped (size cap): {', '.join(diff.skipped)}\n"
     parts.append(diff_section)
     result = verify.load_result(root, slug)
     verify_section = f"\n## Verify\n\n{verify_verdict(result, head)}\n"
@@ -339,18 +389,30 @@ def build_pack(
     return "".join(parts)
 
 
-def write_atomic(target: Path, text: str) -> None:
-    """Guard first, then a temp file in the same dir and one ``os.replace``."""
-    statepath.guard_write(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    handle_fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
-    try:
-        with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(tmp_name, target)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
+def write_pack(directory: Path, start: int, render: Callable[[int], str]) -> Path:
+    """Create the first free ``pack-<n>.md`` from ``start`` up; an existing pack is never replaced.
+
+    ``os.link`` from a temp file in the same directory fails when the name is taken, so two
+    reviewers starting at once get ``pack-2`` and ``pack-3`` instead of one overwriting the
+    other. ``render`` is called per attempt because a pack's title carries its number.
+    """
+    statepath.guard_write(Path(directory) / f"{PACK_PREFIX}{start}{PACK_SUFFIX}")
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    number = start
+    while True:
+        target = Path(directory) / f"{PACK_PREFIX}{number}{PACK_SUFFIX}"
+        handle_fd, tmp_name = tempfile.mkstemp(prefix=f".{PACK_PREFIX}", dir=str(directory))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+                handle.write(render(number))
+            os.link(tmp, target)
+        except FileExistsError:
+            number += 1
+            continue
+        finally:
+            tmp.unlink(missing_ok=True)
+        return target
 
 
 def build(root: Path, reviews: Path, slug: str, since_arg: str | None) -> Path:
@@ -362,23 +424,23 @@ def build(root: Path, reviews: Path, slug: str, since_arg: str | None) -> Path:
     if not head:
         raise ReviewError(f"cannot read HEAD in {worktree}; check the worktree")
     since, fix_round = resolve_since(worktree, base, state, since_arg)
+
+    def pack_text(number: int) -> str:
+        return build_pack(
+            slug=slug,
+            number=number,
+            state=state,
+            worktree=worktree,
+            base=base,
+            since=since,
+            fix_round=fix_round,
+            head=head,
+            root=root,
+            max_bytes=max_bytes_from_env(),
+        )
+
     directory = slug_dir(reviews, slug)
-    number = next_pack_number(directory)
-    target = directory / f"{PACK_PREFIX}{number}{PACK_SUFFIX}"
-    text = build_pack(
-        slug=slug,
-        number=number,
-        state=state,
-        worktree=worktree,
-        base=base,
-        since=since,
-        fix_round=fix_round,
-        head=head,
-        root=root,
-        max_bytes=max_bytes_from_env(),
-    )
-    write_atomic(target, text)
-    return target
+    return write_pack(directory, next_pack_number(directory), pack_text)
 
 
 # --- CLI ----------------------------------------------------------------------

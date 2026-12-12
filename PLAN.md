@@ -190,6 +190,23 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 - std: accept | P2 | review.py brief_of | unreadable pinned brief shown as "no pinned brief" | say unreadable + path.
 - std: accept | P2 | test_review_pack.py | rename, `--since` beats fix history, short fromHead untested | add tests.
 
+### S7b extension
+- spec+std: accept | P1 | lead-inbox.ts buildDigest/engine | stale lines unbounded in the tail; slice cuts the closing text and events; all stale marked reminded even when cut | cap at 3 + `+N more`; only printed ones are marked; ignore dones older than the wake start (no burst after deploy).
+- spec+std: accept | P2 | lead-inbox.ts:1499 | `reminded` saved before async delivery resolves | move into commit.
+- spec+std: accept | P2 | lead-inbox.ts:1459 | plan/stale I/O on every 3 s tick | stale up front (cheap), plan hints lazily only on a wake.
+- std: accept | P2 | lead-quality.test.mjs | `lastDoneOf` edge cases untested | table test.
+- std: accept | P2 | lead-inbox.ts | `reminded` never pruned | prune to current regs on save.
+
+### S6 plans
+- std P0 + spec P1: accept | plan.py _derive | a freshly spawned branch (at base, no commits) counts as merged → dependents start while it runs | merged only when the branch tip differs from the spawn baseSha or the worker is finished (done marker / state removed); fake spawn creates the branch; regression test.
+- std: accept | P1 | test_plan.py | no test with a real branch at base | covered by the fix above.
+- spec: reject | P2 | plan.py summary_line | adds `N blocked` beyond the brief | the brief was mine; blocked is useful and where.sh uses the same line. Brief amended.
+- spec+std: accept | P2 | plan.py ls | ls locks and saves; one bad plan aborts all | ls refreshes in memory only; bad files get one line each.
+- spec: reject | P2 | plan.py ROLE_MAX | 32-char role limit not in the brief | harmless sanity bound, mirrored in the schema.
+- std: accept | P2 | plan.sh | no `set -euo pipefail` | add.
+- std: accept | P2 | plan.py cmd_next | spawn under the flock without timeout | timeout (LEAD_PLAN_SPAWN_TIMEOUT, default 600 s) → failed spawn.
+- std: accept | P2 | plan.py:648 | stuck plan (dep failed) only says "waiting" | print `blocked: <dep> failed; fix it or run plan.sh done`.
+
 ## Subagent runs
 
 | Model | Runs |

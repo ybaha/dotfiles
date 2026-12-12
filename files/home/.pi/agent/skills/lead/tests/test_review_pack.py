@@ -23,6 +23,7 @@ import statepath  # noqa: E402
 import verify  # noqa: E402
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+LONG_FILE = "".join(f"line{index} = {index}\n" for index in range(60))
 SECTIONS = [
     "# Review package: api (pack 1)",
     "## Brief",
@@ -63,8 +64,11 @@ class PackCase(unittest.TestCase):
         subprocess.run([*GIT, "init", "-q", "-b", "master", str(self.wt)], check=True, timeout=60)
         (self.wt / "src").mkdir()
         (self.wt / "src" / "a.py").write_text("a = 1\n")
+        (self.wt / "src" / "long.py").write_text(LONG_FILE)
         (self.wt / "notes").mkdir()
         (self.wt / "notes" / "n.md").write_text("n\n")
+        (self.wt / "build").mkdir()
+        (self.wt / "build" / "old.txt").write_text("build marker\n")
         git(self.wt, "add", "-A")
         git(self.wt, "commit", "-q", "-m", "base commit")
         self.base_sha = git(self.wt, "rev-parse", "HEAD")
@@ -87,6 +91,22 @@ class PackCase(unittest.TestCase):
         target.write_text(text)
         git(self.wt, "add", "-A")
         git(self.wt, "commit", "-q", "-m", f"touch {path}")
+        return git(self.wt, "rev-parse", "HEAD")
+
+    def commit_bytes(self, path: str, data: bytes) -> str:
+        target = self.wt / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        git(self.wt, "add", "-A")
+        git(self.wt, "commit", "-q", "-m", f"touch {path}")
+        return git(self.wt, "rev-parse", "HEAD")
+
+    def rename(self, old: str, new: str, text: str) -> str:
+        """``git mv`` plus an edit, so the rename is detected with content changes."""
+        git(self.wt, "mv", old, new)
+        (self.wt / new).write_text(text)
+        git(self.wt, "add", "-A")
+        git(self.wt, "commit", "-q", "-m", f"rename {old} to {new}")
         return git(self.wt, "rev-parse", "HEAD")
 
     def write_state(self, *, fix: dict | None = None, brief: Path | None = None) -> None:
@@ -141,6 +161,27 @@ class NumberingTests(PackCase):
         (directory / "pack-x.md").write_text("junk\n")
         self.assertEqual(self.build().name, "pack-8.md")
 
+    def test_an_existing_pack_is_never_replaced(self):
+        directory = self.reviews / self.slug
+        directory.mkdir(parents=True)
+        for number in (1, 2):
+            (directory / f"pack-{number}.md").write_text(f"old {number}\n")
+        third = self.build()
+        self.assertEqual(third.name, "pack-3.md")
+        self.assertIn("(pack 3)", third.read_text())
+        for number in (1, 2):
+            self.assertEqual((directory / f"pack-{number}.md").read_text(), f"old {number}\n")
+
+    def test_a_taken_pack_number_moves_to_the_next_one_and_leaves_no_temp_file(self):
+        directory = self.reviews / self.slug
+        directory.mkdir(parents=True)
+        (directory / "pack-1.md").write_text("old\n")
+        target = review.write_pack(directory, 1, lambda number: f"pack {number}\n")
+        self.assertEqual(target.name, "pack-2.md")
+        self.assertEqual(target.read_text(), "pack 2\n")
+        self.assertEqual((directory / "pack-1.md").read_text(), "old\n")
+        self.assertEqual(sorted(path.name for path in directory.iterdir()), ["pack-1.md", "pack-2.md"])
+
 
 class ContentTests(PackCase):
     def test_sections_are_present_in_order(self):
@@ -168,6 +209,19 @@ class ContentTests(PackCase):
         )
         self.assertEqual(section(self.build().read_text(), "Brief").strip(), "(no pinned brief)")
 
+    def test_an_unreadable_pinned_brief_names_its_path(self):
+        gone = Path(self.tmp.name) / "gone.md"
+        self.write_state(brief=gone)
+        self.assertEqual(
+            section(self.build().read_text(), "Brief").strip(),
+            f"(pinned brief unreadable: {gone})",
+        )
+
+    def test_non_utf8_bytes_in_a_diff_do_not_stop_the_pack(self):
+        self.commit_bytes("src/latin.py", b"marker = 1\n# \xff\xfe\n")
+        text = self.build().read_text()  # strict decode: the pack itself must be valid UTF-8
+        self.assertIn("+marker = 1", section(text, "Diff"))
+
     def test_brief_content_with_a_fence_gets_a_longer_fence(self):
         self.brief.write_text("# Slice\n\n```sh\nmake check\n```\n")
         body = section(self.build().read_text(), "Brief")
@@ -187,8 +241,22 @@ class RangeTests(PackCase):
         self.assertIn("touch src/new.py", section(text, "Commits"))
         self.assertNotIn("touch src/a.py", section(text, "Commits"))
 
-    def test_since_is_not_labelled_as_a_fix_round(self):
-        self.assertNotIn("fix round", self.build("--since", self.first).read_text())
+    def test_since_overrides_fix_history_and_is_not_labelled_as_a_fix_round(self):
+        self.write_state(fix={"round": 1, "parked": False, "history": [
+            {"round": 1, "role": "impl", "at": 1.0, "findings": "f1.md", "fromHead": self.first},
+        ]})
+        text = self.build("--since", self.base_sha).read_text()
+        self.assertNotIn("fix round", text)
+        self.assertIn(f"Range: {self.base_sha}..{self.head}\n", text)
+        self.assertIn("+a = 2", section(text, "Diff"))
+
+    def test_a_fix_head_recorded_as_a_short_sha_still_resolves(self):
+        self.write_state(fix={"round": 1, "parked": False, "history": [
+            {"round": 1, "role": "impl", "at": 1.0, "findings": "f1.md", "fromHead": self.first[:7]},
+        ]})
+        text = self.build().read_text()
+        self.assertIn(f"Range: {self.first}..{self.head} (fix round 1 diff only)\n", text)
+        self.assertNotIn("touch src/a.py", section(text, "Commits"))
 
     def test_last_fix_round_head_is_the_default_range(self):
         self.write_state(fix={"round": 2, "parked": False, "history": [
@@ -246,6 +314,32 @@ class GeneratedTests(PackCase):
         self.assertEqual(section(text, "Diff").strip().splitlines()[-1], "Skipped (generated): uv.lock")
 
 
+class RenameTests(PackCase):
+    """A rename has to start in the base commit: git cannot pair a file created inside the range."""
+
+    def test_the_diff_shows_the_rename_with_both_names(self):
+        self.rename("src/long.py", "src/renamed.py", LONG_FILE.replace("line0 = 0", "line0 = 99"))
+        diff = section(self.build().read_text(), "Diff")
+        self.assertIn("rename from src/long.py", diff)
+        self.assertIn("rename to src/renamed.py", diff)
+        self.assertIn("+line0 = 99", diff)
+
+    def test_a_renamed_generated_file_is_listed_with_both_names(self):
+        self.rename("build/old.txt", "build/new.txt", "build marker\n")
+        diff = section(self.build().read_text(), "Diff")
+        self.assertIn("Skipped (generated): build/old.txt -> build/new.txt", diff)
+
+    def test_a_renamed_file_over_the_cap_is_listed_with_both_names(self):
+        self.write_state()
+        git(self.wt, "reset", "-q", "--hard", self.base_sha)
+        self.rename("src/long.py", "src/huge.py", LONG_FILE.replace("line0 = 0", "line0 = 99"))
+        self.commit("src/small.py", "small = 1\n")
+        diff = section(self.build(env=dict(self.env, LEAD_REVIEW_MAX_BYTES="300")).read_text(), "Diff")
+        self.assertIn("+small = 1", diff)
+        self.assertIn("Skipped (size cap): src/long.py -> src/huge.py", diff)
+        self.assertNotIn("rename to src/huge.py", diff)
+
+
 class SizeCapTests(PackCase):
     def test_size_cap_cuts_on_a_file_edge_and_lists_the_rest(self):
         self.write_state()
@@ -261,6 +355,40 @@ class SizeCapTests(PackCase):
         skipped = [line for line in text.splitlines() if line.startswith("Skipped (size cap): ")][0]
         self.assertEqual(skipped, "Skipped (size cap): z-big1.txt, z-big2.txt")
         self.assertNotIn("Skipped (generated)", text)
+
+    def test_one_file_over_the_cap_alone_shows_its_head_as_truncated(self):
+        self.write_state()
+        git(self.wt, "reset", "-q", "--hard", self.base_sha)
+        self.commit("z-big.txt", "one\n" * 600)
+        diff = section(self.build(env=dict(self.env, LEAD_REVIEW_MAX_BYTES="2000")).read_text(), "Diff")
+        self.assertIn("+one", diff)
+        self.assertIn("Truncated (size cap): z-big.txt", diff)
+        self.assertNotIn("Skipped (size cap)", diff)
+        body = diff.split("```")[1]
+        self.assertLessEqual(len(body.encode()), 2000)
+        self.assertNotIn("one\n" * 600, body)  # the head, not the whole file
+
+    def test_a_file_over_the_cap_is_skipped_and_a_later_one_is_shown(self):
+        self.write_state()
+        git(self.wt, "reset", "-q", "--hard", self.base_sha)
+        self.commit("a-big.txt", "big\n" * 600)
+        self.commit("z-small.py", "small = 1\n")
+        diff = section(self.build(env=dict(self.env, LEAD_REVIEW_MAX_BYTES="2000")).read_text(), "Diff")
+        self.assertIn("+small = 1", diff)
+        self.assertNotIn("big\n", diff)
+        self.assertIn("Skipped (size cap): a-big.txt", diff)
+        self.assertNotIn("Truncated (size cap)", diff)
+
+    def test_a_single_line_over_the_cap_still_shows_a_head(self):
+        self.write_state()
+        git(self.wt, "reset", "-q", "--hard", self.base_sha)
+        self.commit("z-line.txt", "x" * 5000 + "\n")
+        diff = section(self.build(env=dict(self.env, LEAD_REVIEW_MAX_BYTES="200")).read_text(), "Diff")
+        self.assertIn("Truncated (size cap): z-line.txt", diff)
+        body = diff.split("```")[1]
+        self.assertTrue(body.strip())
+        self.assertIn("z-line.txt", body)
+        self.assertLessEqual(len(body.encode()), 200)
 
     def test_default_cap_and_env_parsing(self):
         self.assertEqual(review.DEFAULT_MAX_BYTES, 150_000)
