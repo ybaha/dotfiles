@@ -29,6 +29,8 @@ HELP = """usage: report.sh KIND "one line" [--slug S]   (run exactly one of done
 
 KINDS = ("done", "need", "failed", "progress")
 LEDGER_PY = Path(__file__).resolve().parent / "ledger.py"
+VERIFY_SH = Path(__file__).resolve().parent.parent / "scripts" / "verify.sh"
+VERIFY_TIMEOUT_DEFAULT = 900
 
 
 class UsageError(Exception):
@@ -168,6 +170,39 @@ def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def verify_timeout() -> int:
+    """The check timeout in seconds: ``LEAD_VERIFY_TIMEOUT`` or 900."""
+    raw = os.environ.get("LEAD_VERIFY_TIMEOUT", "")
+    return int(raw) if raw.isdigit() and int(raw) > 0 else VERIFY_TIMEOUT_DEFAULT
+
+
+def start_verify(root: Path, slug: str, worktree: str | None) -> bool:
+    """Start ``verify.sh --bg`` detached; the worker never waits and a failure here is ignored.
+
+    The old result goes first: it describes an older head and would read as this run's answer.
+    """
+    if os.environ.get("LEAD_VERIFY_AUTO") == "0":
+        return False
+    result = root / "verify" / f"{slug}.json"
+    log = root / "verify" / f"{slug}.out"
+    try:
+        statepath.guard_write(result)
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.unlink(missing_ok=True)
+        with open(log, "ab") as handle:
+            subprocess.Popen(
+                ["timeout", str(verify_timeout() + 60), str(VERIFY_SH), slug, "--bg"],
+                cwd=worktree or str(Path.cwd()),
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+    except OSError:
+        return False
+    return True
+
+
 def run(argv: Sequence[str]) -> str:
     opts = parse(argv)
     root = events.state_dir()
@@ -195,8 +230,11 @@ def run(argv: Sequence[str]) -> str:
         events.reject(root, raw, str(err))
         raise UsageError(str(err)) from None
     events.append(root, event)
+    verifying = False
     if kind == "done":
         write_marker(root, slug, raw)
+        worktree = state.get("worktreePath")
+        verifying = start_verify(root, slug, worktree if isinstance(worktree, str) else None)
 
     if kind in ("done", "failed"):
         ledger(state, "resolve-ref", slug, "--kind", "running")
@@ -205,8 +243,10 @@ def run(argv: Sequence[str]) -> str:
         ledger(state, "add", item_kind, clip(f"{slug}: {event.question}", 300),
                "--rec", event.rec or "", "--ref", slug)
     if not event.lead:
-        return f"ok: recorded ({kind}); no lead terminal is registered for {slug}"
-    return f"ok: lead notified ({kind})"
+        line = f"ok: recorded ({kind}); no lead terminal is registered for {slug}"
+    else:
+        line = f"ok: lead notified ({kind})"
+    return line + (" — verify started" if verifying else "")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

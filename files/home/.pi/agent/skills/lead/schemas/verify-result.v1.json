@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "verify-result.v1.json",
+  "title": "Verify result v1",
+  "description": "One verify.sh run of one worker worktree, written to W/verify/<slug>.json. Single source of truth shared by lib/verify.py, where.sh, plan.sh and the lead extension; tests assert the properties match the VerifyResult dataclass.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "slug", "ok", "at", "head", "base", "ahead", "dirty", "kind", "limited", "outside", "check", "reasons"],
+  "properties": {
+    "v": { "const": 1 },
+    "slug": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 16 },
+    "ok": { "type": "boolean", "description": "true when reasons is empty" },
+    "at": { "type": "number", "minimum": 0, "description": "unix seconds when the run finished" },
+    "head": { "type": "string", "pattern": "^[0-9a-f]{7,64}$", "description": "the worktree HEAD the result describes" },
+    "base": { "type": "string", "pattern": "^[0-9a-f]{7,40}$", "description": "the pinned baseSha, or the merge base of the state base and HEAD" },
+    "ahead": { "type": "integer", "minimum": 0 },
+    "dirty": { "type": "integer", "minimum": 0, "description": "uncommitted paths, excluding .herdr-* and .changelog/pending.md" },
+    "kind": { "enum": ["code", "research"], "description": "from the brief header; code when the brief has no header" },
+    "limited": { "type": "boolean", "description": "true when the brief has no header, so only commits and a clean tree were checked" },
+    "outside": {
+      "type": "array",
+      "maxItems": 50,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "changed paths that match none of the brief's files globs"
+    },
+    "check": {
+      "description": "the brief's check command, or null when none ran",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cmd", "rc", "timed_out", "secs"],
+          "properties": {
+            "cmd": { "type": "string", "minLength": 1 },
+            "rc": { "type": ["integer", "null"], "description": "exit status, null when it timed out" },
+            "timed_out": { "type": "boolean" },
+            "secs": { "type": "number", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "reasons": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 160 },
+      "description": "every failing reason, one line each; empty when ok"
+    }
+  }
+}

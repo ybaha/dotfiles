@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""Verify a worker's worktree before its "done" is trusted: ``verify.sh SLUG``.
+
+Six checks, each one line of reason when it fails: commits ahead of the pinned base,
+a clean tree, every changed path inside the brief's ``files`` globs, and the brief's
+``check`` command run once in the worktree under a timeout. A brief without front
+matter is ``limited``: only commits and the clean tree are checked.
+
+Exit 0 verified, 1 failed, 2 usage or state error. The result lands atomically in
+``W/verify/<slug>.json`` (schema ``../schemas/verify-result.v1.json``) with the check
+output tail in ``W/verify/<slug>.log``; a ``progress`` event confirms it and a
+``failed`` event wakes the lead. Runs are serialised per slug by a flock, so the
+detached run that ``report.sh done`` starts and a lead's manual run never overlap.
+
+CLI: ``verify.py SLUG [--timeout SEC] [--bg]``
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Final
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import brief  # noqa: E402
+import events  # noqa: E402
+import statepath  # noqa: E402
+
+VERSION: Final = 1
+DEFAULT_TIMEOUT: Final = 900
+REASON_MAX: Final = 160
+OUTSIDE_MAX: Final = 50
+LOG_TAIL: Final = 60
+RUNNING_SUFFIX: Final = ".running"
+
+
+class VerifyError(ValueError):
+    """One-line reason that names the fix."""
+
+
+class AlreadyRunning(Exception):
+    """Another verify holds this slug's lock (``--bg`` gives up instead of waiting)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class CheckRun:
+    cmd: str
+    rc: int | None
+    timed_out: bool
+    secs: float
+
+
+@dataclasses.dataclass(frozen=True)
+class VerifyResult:
+    v: int
+    slug: str
+    ok: bool
+    at: float
+    head: str
+    base: str
+    ahead: int
+    dirty: int
+    kind: str
+    limited: bool
+    outside: tuple[str, ...]
+    check: CheckRun | None
+    reasons: tuple[str, ...]
+
+
+FIELDS: Final[tuple[str, ...]] = tuple(field.name for field in dataclasses.fields(VerifyResult))
+CHECK_FIELDS: Final[tuple[str, ...]] = tuple(field.name for field in dataclasses.fields(CheckRun))
+
+
+# --- (de)serialisation --------------------------------------------------------
+
+
+def to_dict(result: VerifyResult) -> dict[str, object]:
+    """JSON-ready result: tuples as lists, the check run nested."""
+    data: dict[str, object] = {}
+    for name in FIELDS:
+        value = getattr(result, name)
+        if isinstance(value, tuple):
+            data[name] = list(value)
+        elif isinstance(value, CheckRun):
+            data[name] = {
+                "cmd": value.cmd,
+                "rc": value.rc,
+                "timed_out": value.timed_out,
+                "secs": value.secs,
+            }
+        else:
+            data[name] = value
+    return data
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _number(raw: Mapping[str, object], name: str) -> float:
+    value = raw[name]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    return float(value)
+
+
+def _int_at_least_zero(raw: Mapping[str, object], name: str) -> int:
+    value = raw[name]
+    if not _is_int(value) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0")
+    return value
+
+
+def _text(raw: Mapping[str, object], name: str) -> str:
+    value = raw[name]
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    return value
+
+
+def _flag(raw: Mapping[str, object], name: str) -> bool:
+    value = raw[name]
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false")
+    return value
+
+
+def _strings(raw: Mapping[str, object], name: str) -> tuple[str, ...]:
+    value = raw[name]
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"{name} must be a list of strings")
+    return tuple(value)
+
+
+def _check_from_dict(raw: object) -> CheckRun | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("check must be an object or null")
+    unknown = sorted(str(key) for key in raw if key not in CHECK_FIELDS)
+    if unknown:
+        raise ValueError(f"check has unknown field(s): {', '.join(unknown)}")
+    missing = [name for name in CHECK_FIELDS if name not in raw]
+    if missing:
+        raise ValueError(f"check is missing field(s): {', '.join(missing)}")
+    rc_raw = raw["rc"]
+    rc: int | None = None
+    if rc_raw is not None:
+        if not _is_int(rc_raw) or not isinstance(rc_raw, int):
+            raise ValueError("check.rc must be an integer or null")
+        rc = rc_raw
+    return CheckRun(
+        cmd=_text(raw, "cmd"),
+        rc=rc,
+        timed_out=_flag(raw, "timed_out"),
+        secs=_number(raw, "secs"),
+    )
+
+
+def from_dict(raw: object) -> VerifyResult:
+    """Strict reader: unknown, missing or wrongly typed fields raise ``ValueError``."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("verify result must be a JSON object")
+    unknown = sorted(str(key) for key in raw if key not in FIELDS)
+    if unknown:
+        raise ValueError(f"unknown field(s): {', '.join(unknown)}")
+    missing = [name for name in FIELDS if name not in raw]
+    if missing:
+        raise ValueError(f"missing field(s): {', '.join(missing)}")
+    version = raw["v"]
+    if not _is_int(version) or version != VERSION:
+        raise ValueError(f"v must be {VERSION}")
+    kind = _text(raw, "kind")
+    if kind not in tuple(item.value for item in brief.Kind):
+        raise ValueError("kind must be code or research")
+    return VerifyResult(
+        v=VERSION,
+        slug=_text(raw, "slug"),
+        ok=_flag(raw, "ok"),
+        at=_number(raw, "at"),
+        head=_text(raw, "head"),
+        base=_text(raw, "base"),
+        ahead=_int_at_least_zero(raw, "ahead"),
+        dirty=_int_at_least_zero(raw, "dirty"),
+        kind=kind,
+        limited=_flag(raw, "limited"),
+        outside=_strings(raw, "outside"),
+        check=_check_from_dict(raw["check"]),
+        reasons=_strings(raw, "reasons"),
+    )
+
+
+# --- state, git, files --------------------------------------------------------
+
+
+def _verify_dir(root: Path) -> Path:
+    return Path(root) / "verify"
+
+
+def result_path(root: Path, slug: str) -> Path:
+    return _verify_dir(root) / f"{slug}.json"
+
+
+def log_path(root: Path, slug: str) -> Path:
+    return _verify_dir(root) / f"{slug}.log"
+
+
+def _lock_path(root: Path, slug: str) -> Path:
+    return _verify_dir(root) / f"{slug}.lock"
+
+
+def _running_path(root: Path, slug: str) -> Path:
+    return _verify_dir(root) / f"{slug}{RUNNING_SUFFIX}"
+
+
+def _state(root: Path, slug: str) -> dict[str, object]:
+    if not events.SLUG_RE.match(slug) or len(slug) > events.LIMITS["slug"]:
+        raise VerifyError(f"invalid slug '{slug}'; kebab-case, max {events.LIMITS['slug']} chars")
+    state = events.load_state(root, slug)
+    if not state:
+        raise VerifyError(f"no worker state for '{slug}'; check the slug (status.sh --all)")
+    return state
+
+
+def _worktree(state: Mapping[str, object], slug: str) -> str:
+    raw = state.get("worktreePath")
+    worktree = raw if isinstance(raw, str) and raw else ""
+    if not worktree or not Path(worktree).is_dir():
+        raise VerifyError(
+            f"worktree of '{slug}' is missing ({worktree or 'no worktreePath in the state'});"
+            f" close.sh {slug} removes the stale registration"
+        )
+    return worktree
+
+
+def _git(worktree: str, *args: str) -> str | None:
+    """Stripped stdout of a git command, or None when it failed."""
+    try:
+        done = subprocess.run(["git", "-C", worktree, *args], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def _git_raw(worktree: str, *args: str) -> str | None:
+    try:
+        done = subprocess.run(["git", "-C", worktree, *args], capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
+
+
+def resolve_base(state: Mapping[str, object], worktree: str, slug: str) -> str:
+    """The pinned ``baseSha``, else the merge base of the state's base branch and HEAD."""
+    pinned = state.get("baseSha")
+    if isinstance(pinned, str) and brief.BASE_RE.match(pinned):
+        return pinned
+    raw = state.get("base")
+    ref = raw if isinstance(raw, str) and raw else "master"
+    merge_base = _git(worktree, "merge-base", ref, "HEAD")
+    if not merge_base or not brief.BASE_RE.match(merge_base):
+        raise VerifyError(
+            f"cannot find the merge base of {ref} and HEAD for '{slug}' in {worktree};"
+            f" check that the branch {ref} exists"
+        )
+    return merge_base
+
+
+def dirty_paths(worktree: str) -> list[str]:
+    """Changed paths, minus the ``.herdr-*`` labels and ``.changelog/pending.md`` (as lib.sh does)."""
+    out = _git(worktree, "status", "--porcelain")
+    if out is None:
+        raise VerifyError(f"cannot read git status in {worktree}; check the worktree")
+    paths: list[str] = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        path = line[3:].split(" ", 1)[0]
+        if path.startswith(".herdr-") or path == ".changelog/pending.md":
+            continue
+        paths.append(path)
+    return paths
+
+
+def changed_paths(worktree: str, base: str) -> list[str]:
+    """Every path the commits after ``base`` touch; a rename shows both of its names."""
+    raw = _git_raw(worktree, "diff", "-z", "--name-only", "--no-renames", f"{base}..HEAD")
+    if raw is None:
+        raise VerifyError(f"cannot diff {base[:7]}..HEAD in {worktree}; check the worktree")
+    return [path for path in raw.split("\0") if path]
+
+
+def header_of(state: Mapping[str, object]) -> brief.BriefHeader | None:
+    """The pinned brief header from the state file; ``None`` when there is none (limited verify)."""
+    raw = state.get("header")
+    if not isinstance(raw, Mapping):
+        return None
+    files, blocked = raw.get("files"), raw.get("blocked_by")
+    try:
+        kind = brief.Kind(str(raw.get("kind") or brief.Kind.CODE.value))
+    except ValueError:
+        kind = brief.Kind.CODE
+    return brief.BriefHeader(
+        slug=str(raw.get("slug") or ""),
+        base=str(raw.get("base") or ""),
+        files=tuple(str(item) for item in files) if isinstance(files, list) else (),
+        check=str(raw.get("check") or ""),
+        blocked_by=tuple(str(item) for item in blocked) if isinstance(blocked, list) else (),
+        group=str(raw.get("group") or ""),
+        role=str(raw.get("role") or ""),
+        kind=kind,
+    )
+
+
+# --- the check command --------------------------------------------------------
+
+
+def clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _last_non_empty(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def write_log(path: Path, text: str) -> None:
+    """The last ``LOG_TAIL`` lines of one check run; the reason line points here."""
+    lines = text.splitlines()[-LOG_TAIL:]
+    statepath.guard_write(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+def run_check(cmd: str, worktree: str, timeout: float, log: Path) -> tuple[CheckRun, str]:
+    """Run the brief's check in the worktree; on timeout the whole process group dies."""
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            ["bash", "-c", cmd],
+            cwd=worktree,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except OSError as err:
+        raise VerifyError(f"cannot run the check '{cmd}': {err.strerror}") from err
+    timed_out = False
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_group(proc)
+        output, _ = proc.communicate()
+    secs = round(time.monotonic() - started, 3)
+    text = output.decode("utf-8", "replace")
+    write_log(log, text)
+    rc = None if timed_out else proc.returncode
+    return CheckRun(cmd=cmd, rc=rc, timed_out=timed_out, secs=secs), text
+
+
+# --- the checks ---------------------------------------------------------------
+
+
+def _commit_reasons(kind: brief.Kind, ahead: int, base: str, reasons: list[str]) -> None:
+    if kind is brief.Kind.RESEARCH:
+        if ahead > 0:
+            reasons.append(clip(f"research task has {ahead} commits; research must not commit", REASON_MAX))
+    elif ahead <= 0:
+        reasons.append(f"no commits ahead of base {base[:7]}; commit your work")
+
+
+def inspect(root: Path, slug: str, state: Mapping[str, object], worktree: str, timeout: float) -> VerifyResult:
+    """Collect every failing reason into one result; nothing raises for a failed check."""
+    header = header_of(state)
+    kind = header.kind if header is not None else brief.Kind.CODE
+    base = resolve_base(state, worktree, slug)
+    head = _git(worktree, "rev-parse", "HEAD")
+    if not head:
+        raise VerifyError(f"cannot read HEAD in {worktree}; check the worktree")
+    ahead_text = _git(worktree, "rev-list", "--count", f"{base}..HEAD")
+    if ahead_text is None or not ahead_text.isdigit():
+        raise VerifyError(f"cannot count the commits after {base[:7]} in {worktree}; check the worktree")
+    ahead = int(ahead_text)
+    dirty = dirty_paths(worktree)
+    reasons: list[str] = []
+    _commit_reasons(kind, ahead, base, reasons)
+    if dirty:
+        reasons.append(
+            clip(f"{len(dirty)} uncommitted files (e.g. {dirty[0]}); commit or remove them", REASON_MAX)
+        )
+    outside: tuple[str, ...] = ()
+    if header is not None:
+        changed = changed_paths(worktree, base)
+        unmatched = [path for path in changed if not any(brief.glob_match(path, glob) for glob in header.files)]
+        outside = tuple(unmatched[:OUTSIDE_MAX])
+        if unmatched:
+            reasons.append(
+                clip(
+                    f"{len(unmatched)} files outside the brief's files (e.g. {', '.join(unmatched[:2])})",
+                    REASON_MAX,
+                )
+            )
+    check: CheckRun | None = None
+    if header is not None and header.check:
+        check, output = run_check(header.check, worktree, timeout, log_path(root, slug))
+        if check.timed_out:
+            reasons.append(f"check timed out after {timeout:g} s")
+        elif check.rc != 0:
+            reasons.append(clip(f"check failed (rc {check.rc}): {_last_non_empty(output)}", REASON_MAX))
+    return VerifyResult(
+        v=VERSION,
+        slug=slug,
+        ok=not reasons,
+        at=round(time.time(), 3),
+        head=head,
+        base=base,
+        ahead=ahead,
+        dirty=len(dirty),
+        kind=kind.value,
+        limited=header is None,
+        outside=outside,
+        check=check,
+        reasons=tuple(reasons),
+    )
+
+
+# --- result files, lock, events -----------------------------------------------
+
+
+def write_result(root: Path, result: VerifyResult) -> Path:
+    target = result_path(root, result.slug)
+    statepath.guard_write(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle_fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    try:
+        with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+            json.dump(to_dict(result), handle, separators=(",", ":"), ensure_ascii=False)
+        os.replace(tmp_name, target)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return target
+
+
+def load_result(root: Path, slug: str) -> VerifyResult | None:
+    """The stored result, or None when there is none (or it is unreadable)."""
+    try:
+        raw = json.loads(result_path(root, slug).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    try:
+        return from_dict(raw)
+    except ValueError:
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def is_running(root: Path, slug: str) -> bool:
+    try:
+        pid = int(_running_path(root, slug).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    return _pid_alive(pid)
+
+
+def status(root: Path, slug: str, head: str | None = None) -> str:
+    """``running`` | ``none`` | ``stale`` (result for another head) | ``verified`` | ``failed``."""
+    if is_running(root, slug):
+        return "running"
+    result = load_result(root, slug)
+    if result is None:
+        return "none"
+    if head and result.head != head:
+        return "stale"
+    return "verified" if result.ok else "failed"
+
+
+def _acquire(root: Path, slug: str, *, bg: bool) -> int:
+    """Open and flock the slug's lock file; ``--bg`` raises AlreadyRunning instead of waiting."""
+    path = _lock_path(root, slug)
+    statepath.guard_write(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        handle = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as err:
+        raise VerifyError(f"cannot open the verify lock {path}: {err.strerror}") from err
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | (fcntl.LOCK_NB if bg else 0))
+    except BlockingIOError:
+        os.close(handle)
+        raise AlreadyRunning(slug) from None
+    except OSError:
+        os.close(handle)
+        raise
+    return handle
+
+
+def _write_running(root: Path, slug: str) -> None:
+    path = _running_path(root, slug)
+    statepath.guard_write(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+
+def _clear_running(root: Path, slug: str) -> None:
+    path = _running_path(root, slug)
+    try:
+        statepath.guard_write(path)
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass  # cleanup never masks the result
+
+
+def announce(root: Path, result: VerifyResult) -> None:
+    """One watcher event: ``progress`` when verified, ``failed`` (wakes the lead) when not."""
+    if result.ok:
+        if result.limited:
+            detail = "limited: no brief header"
+        elif result.check is not None:
+            detail = f"{result.ahead} commits, check {result.check.secs:g}s"
+        else:
+            detail = f"{result.ahead} commits, no check"
+        kind = events.Kind.PROGRESS.value
+        summary = f"verify: ok ({detail})"
+    else:
+        kind = events.Kind.FAILED.value
+        summary = f"verify: {result.reasons[0] if result.reasons else 'failed'}"
+    raw = events.from_state(
+        root, result.slug, kind, clip(summary, events.LIMITS["summary"]), source=events.Source.WATCHER.value
+    )
+    try:
+        events.submit(root, raw)
+    except (events.EventError, OSError) as err:
+        print(f"note: could not record the verify event ({err})", file=sys.stderr)
+
+
+def run(root: Path, slug: str, timeout: float, *, bg: bool = False) -> VerifyResult:
+    """Verify one worker under its lock; raises AlreadyRunning when ``--bg`` finds it busy."""
+    state = _state(root, slug)
+    worktree = _worktree(state, slug)
+    handle = _acquire(root, slug, bg=bg)
+    try:
+        _write_running(root, slug)
+        try:
+            result = inspect(root, slug, state, worktree, timeout)
+            write_result(root, result)
+            announce(root, result)
+            return result
+        finally:
+            _clear_running(root, slug)
+    finally:
+        os.close(handle)
+
+
+# --- CLI ----------------------------------------------------------------------
+
+
+def default_timeout() -> float:
+    raw = os.environ.get("LEAD_VERIFY_TIMEOUT", "")
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_TIMEOUT
+    return value if value > 0 else DEFAULT_TIMEOUT
+
+
+def _describe(result: VerifyResult) -> str:
+    if result.limited:
+        detail = "limited: no brief header"
+    elif result.check is not None:
+        detail = f"{result.ahead} ahead of {result.base[:7]}, check {result.check.secs:g}s"
+    else:
+        detail = f"{result.ahead} ahead of {result.base[:7]}, no check"
+    return detail
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="verify.py", description="verify a worker's worktree before trusting done")
+    parser.add_argument("slug")
+    parser.add_argument("--timeout", type=float, help="seconds for the brief's check (default LEAD_VERIFY_TIMEOUT or 900)")
+    parser.add_argument("--bg", action="store_true", help="do not wait for another run of this slug")
+    args = parser.parse_args(argv)
+    timeout = default_timeout() if args.timeout is None else args.timeout
+    if timeout <= 0:
+        print("error: --timeout must be a positive number of seconds", file=sys.stderr)
+        return 2
+    root = events.state_dir()
+    try:
+        result = run(root, args.slug, timeout, bg=args.bg)
+    except AlreadyRunning:
+        print(f"verify already running for {args.slug}")
+        return 0
+    except (VerifyError, OSError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    if result.ok:
+        print(f"verified: {result.slug} ({_describe(result)})")
+        return 0
+    print(f"verify failed: {result.slug}: {result.reasons[0] if result.reasons else 'unknown'}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

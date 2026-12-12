@@ -1,0 +1,448 @@
+"""verify.py / verify.sh: the checks that make a worker's "done" trustworthy, and the report hook."""
+
+import _isolate  # noqa: F401  (first: it points every state dir at one temp dir)
+
+import dataclasses
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SKILL = HERE.parent
+LIB = SKILL / "lib"
+SCRIPTS = SKILL / "scripts"
+SCHEMAS = SKILL / "schemas"
+
+sys.path.insert(0, str(LIB))
+import events  # noqa: E402
+import verify  # noqa: E402
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+PINNED = object()  # write_state sentinel: "use the repo's base commit as baseSha"
+
+
+def git(cwd: Path, *args: str) -> str:
+    done = subprocess.run([*GIT, "-C", str(cwd), *args], capture_output=True, text=True, check=True, timeout=60)
+    return done.stdout.strip()
+
+
+class VerifyCase(unittest.TestCase):
+    """A temp repo with one commit, a temp state dir and one worker state file for slug 'api'."""
+
+    slug = "api"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.root = base / "state"
+        self.root.mkdir()
+        self.wt = base / "wt"
+        subprocess.run([*GIT, "init", "-q", "-b", "master", str(self.wt)], check=True, timeout=60)
+        (self.wt / "src").mkdir()
+        (self.wt / "src" / "a.py").write_text("a = 1\n")
+        (self.wt / ".changelog").mkdir()
+        (self.wt / ".changelog" / "keep").write_text("k\n")
+        git(self.wt, "add", "-A")
+        git(self.wt, "commit", "-q", "-m", "c0")
+        self.base_sha = git(self.wt, "rev-parse", "HEAD")
+        git(self.wt, "checkout", "-q", "-b", "work")  # a worker branch, so master is behind HEAD
+        self.env = dict(os.environ, WORKTREE_WATCHERS_DIR=str(self.root), LEAD_VERIFY_AUTO="0")
+
+    def commit(self, path: str, text: str = "x\n") -> str:
+        target = self.wt / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        git(self.wt, "add", "-A")
+        git(self.wt, "commit", "-q", "-m", f"touch {path}")
+        return git(self.wt, "rev-parse", "HEAD")
+
+    def write_state(self, *, header: bool = True, kind: str = "code", files: tuple[str, ...] = ("src/**",),
+                    check: str = "true", base_sha: object = PINNED) -> None:
+        header_obj = None
+        if header:
+            header_obj = {
+                "slug": self.slug, "base": self.base_sha, "files": list(files), "check": check,
+                "blocked_by": [], "group": "", "role": "impl", "kind": kind,
+            }
+        pinned = self.base_sha if base_sha is PINNED else base_sha
+        (self.root / f"{self.slug}.json").write_text(json.dumps({
+            "slug": self.slug, "terminal": "t9", "worktreePath": str(self.wt), "base": "master",
+            "repoRoot": str(self.wt), "lead": {"terminal": "t1", "cwd": str(self.wt)},
+            "group": None, "next": False, "baseSha": pinned, "brief": None, "header": header_obj,
+        }))
+
+    def verify(self, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
+        return subprocess.run([str(SCRIPTS / "verify.sh"), self.slug, *args], env=self.env,
+                              capture_output=True, text=True, timeout=timeout)
+
+    def result(self) -> dict:
+        return json.loads((self.root / "verify" / f"{self.slug}.json").read_text())
+
+    def inbox(self) -> list[dict]:
+        return events.read_inbox(self.root, self.slug)
+
+
+class OkTests(VerifyCase):
+    def test_committed_change_inside_files_passes(self):
+        head = self.commit("src/a.py", "a = 2\n")
+        self.write_state()
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertRegex(out.stdout, r"^verified: api \(1 ahead of [0-9a-f]{7}, check [\d.]+s\)\n$")
+        data = self.result()
+        self.assertEqual((data["ok"], data["kind"], data["ahead"], data["dirty"], data["limited"]),
+                         (True, "code", 1, 0, False))
+        self.assertEqual(data["head"], head)
+        self.assertEqual(data["base"], self.base_sha)
+        self.assertEqual((data["check"]["rc"], data["check"]["timed_out"]), (0, False))
+        self.assertEqual(data["reasons"], [])
+        self.assertFalse((self.root / "verify" / "api.running").exists())
+        [event] = self.inbox()
+        self.assertEqual((event["kind"], event["source"]), ("progress", "watcher"))
+        self.assertRegex(event["summary"], r"^verify: ok \(1 commits, check [\d.]+s\)$")
+
+    def test_herdr_labels_and_the_changelog_file_are_not_dirt(self):
+        self.commit("src/a.py")
+        (self.wt / ".herdr-space").write_text("label\n")
+        (self.wt / ".changelog" / "pending.md").write_text("generated\n")
+        self.write_state()
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.result()["dirty"], 0)
+
+    def test_pinned_base_is_used_and_the_merge_base_is_the_fallback(self):
+        self.commit("src/a.py")
+        self.write_state()
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertEqual(self.result()["base"], self.base_sha)
+        self.write_state(base_sha=None)
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertEqual(self.result()["base"], self.base_sha)
+
+
+class FailureTests(VerifyCase):
+    def test_no_commits_ahead_fails(self):
+        self.write_state()
+        out = self.verify()
+        self.assertEqual((out.returncode, out.stderr), (1, ""))
+        reason = f"no commits ahead of base {self.base_sha[:7]}; commit your work"
+        self.assertEqual(out.stdout, f"verify failed: api: {reason}\n")
+        data = self.result()
+        self.assertEqual((data["ok"], data["ahead"]), (False, 0))
+        self.assertEqual(data["reasons"], [reason])
+        [event] = self.inbox()
+        self.assertEqual((event["kind"], event["summary"]), ("failed", f"verify: {reason}"))
+
+    def test_dirty_worktree_fails(self):
+        self.commit("src/a.py")
+        (self.wt / "src" / "b.py").write_text("b = 2\n")
+        self.write_state()
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        data = self.result()
+        self.assertEqual(data["dirty"], 1)
+        self.assertEqual(data["reasons"], ["1 uncommitted files (e.g. src/b.py); commit or remove them"])
+
+    def test_file_outside_the_briefs_files_fails(self):
+        self.commit("other/x.txt")
+        self.write_state()
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        data = self.result()
+        self.assertEqual(data["outside"], ["other/x.txt"])
+        self.assertEqual(data["reasons"], ["1 files outside the brief's files (e.g. other/x.txt)"])
+        self.assertEqual(data["check"]["rc"], 0)
+
+    def test_long_outside_paths_keep_the_reason_within_the_limit(self):
+        self.commit("other/" + "deep/" * 40 + "f.py")
+        self.write_state()
+        self.assertEqual(self.verify().returncode, 1)
+        reason = self.result()["reasons"][0]
+        self.assertLessEqual(len(reason), verify.REASON_MAX)
+        self.assertTrue(reason.startswith("1 files outside the brief's files (e.g. other/deep/"), reason)
+
+    def test_check_failure_records_the_rc_and_keeps_the_log(self):
+        self.commit("src/a.py")
+        self.write_state(check="echo boom >&2; exit 3")
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        data = self.result()
+        self.assertEqual((data["check"]["rc"], data["check"]["timed_out"]), (3, False))
+        self.assertEqual(data["reasons"], ["check failed (rc 3): boom"])
+        self.assertIn("boom", (self.root / "verify" / "api.log").read_text())
+
+    def test_check_timeout_kills_the_run(self):
+        self.commit("src/a.py")
+        self.write_state(check="sleep 30")
+        started = time.monotonic()
+        out = self.verify("--timeout", "1")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(out.returncode, 1)
+        data = self.result()
+        self.assertEqual((data["check"]["rc"], data["check"]["timed_out"]), (None, True))
+        self.assertEqual(data["reasons"], ["check timed out after 1 s"])
+
+    def test_research_with_commits_fails(self):
+        self.commit("src/a.py")
+        self.write_state(kind="research", check="")
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(self.result()["reasons"], ["research task has 1 commits; research must not commit"])
+
+    def test_research_without_commits_or_check_passes(self):
+        self.write_state(kind="research", check="")
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        data = self.result()
+        self.assertEqual((data["ok"], data["kind"], data["ahead"], data["check"]), (True, "research", 0, None))
+        self.assertEqual(self.inbox()[0]["summary"], "verify: ok (0 commits, no check)")
+
+
+class LimitedTests(VerifyCase):
+    def test_no_header_checks_only_commits_and_a_clean_tree(self):
+        self.commit("anywhere/x.txt")
+        self.write_state(header=False)
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        data = self.result()
+        self.assertEqual((data["limited"], data["kind"], data["outside"], data["check"]),
+                         (True, "code", [], None))
+        self.assertEqual(self.inbox()[0]["summary"], "verify: ok (limited: no brief header)")
+
+    def test_no_header_still_fails_without_commits(self):
+        self.write_state(header=False)
+        self.assertEqual(self.verify().returncode, 1)
+        self.assertTrue(self.result()["limited"])
+        self.assertIn("no commits ahead of base", self.result()["reasons"][0])
+
+
+class StatusTests(VerifyCase):
+    def test_none_running_verified_stale_failed(self):
+        self.assertEqual(verify.status(self.root, self.slug), "none")
+        running = self.root / "verify" / f"{self.slug}.running"
+        running.parent.mkdir(parents=True)
+        running.write_text(f"{os.getpid()}\n")
+        self.assertEqual(verify.status(self.root, self.slug), "running")
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        running.write_text(f"{dead.pid}\n")
+        self.assertEqual(verify.status(self.root, self.slug), "none")
+        self.commit("src/a.py")
+        self.write_state()
+        self.assertEqual(self.verify().returncode, 0)
+        head = git(self.wt, "rev-parse", "HEAD")
+        self.assertEqual(verify.status(self.root, self.slug, head), "verified")
+        self.assertEqual(verify.status(self.root, self.slug, "0" * 40), "stale")
+        self.write_state(check="exit 3")
+        self.assertEqual(self.verify().returncode, 1)
+        self.assertEqual(verify.status(self.root, self.slug, head), "failed")
+
+    def test_load_result_reads_the_json(self):
+        self.commit("src/a.py")
+        self.write_state()
+        self.assertEqual(self.verify().returncode, 0)
+        result = verify.load_result(self.root, self.slug)
+        assert result is not None
+        self.assertEqual((result.slug, result.ok, result.kind), ("api", True, "code"))
+        self.assertEqual(verify.load_result(self.root, "other"), None)
+
+
+class LockTests(VerifyCase):
+    def test_bg_exits_zero_when_a_run_holds_the_lock(self):
+        self.commit("src/a.py")
+        self.write_state()
+        directory = self.root / "verify"
+        directory.mkdir(parents=True)
+        handle = os.open(directory / "api.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, handle)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        out = self.verify("--bg")
+        self.assertEqual((out.returncode, out.stdout), (0, "verify already running for api\n"))
+        self.assertFalse((directory / "api.json").exists())
+
+
+class ErrorTests(VerifyCase):
+    def test_missing_state_names_the_fix(self):
+        out = subprocess.run([str(SCRIPTS / "verify.sh"), "nope"], env=self.env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual((out.returncode, out.stdout), (2, ""))
+        self.assertEqual(out.stderr, "error: no worker state for 'nope'; check the slug (status.sh --all)\n")
+
+    def test_missing_worktree_names_the_fix(self):
+        self.write_state()
+        shutil.rmtree(self.wt)
+        out = self.verify()
+        self.assertEqual((out.returncode, out.stdout), (2, ""))
+        self.assertRegex(
+            out.stderr,
+            r"^error: worktree of 'api' is missing \(.*\); close\.sh api removes the stale registration\n$",
+        )
+
+    def test_invalid_slug_is_refused(self):
+        out = subprocess.run([str(SCRIPTS / "verify.sh"), "../etc"], env=self.env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual((out.returncode, out.stdout), (2, ""))
+        self.assertEqual(out.stderr, "error: invalid slug '../etc'; kebab-case, max 16 chars\n")
+
+
+class ReportHookTests(VerifyCase):
+    def report(self, auto: str) -> subprocess.CompletedProcess:
+        env = dict(self.env, LEAD_VERIFY_AUTO=auto)
+        return subprocess.run([str(SCRIPTS / "report.sh"), "done", "shipped it"], cwd=str(self.wt), env=env,
+                              capture_output=True, text=True, timeout=120)
+
+    def wait_for_result(self, predicate, seconds: float = 10.0) -> dict:
+        target = self.root / "verify" / "api.json"
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                data = json.loads(target.read_text())
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict) and predicate(data):
+                return data
+            time.sleep(0.1)
+        log = self.root / "verify" / "api.out"
+        detail = log.read_text() if log.is_file() else "no .out log"
+        self.fail(f"no verify result after {seconds}s; log: {detail!r}")
+
+    def test_done_starts_verify_when_auto_is_on(self):
+        head = self.commit("src/a.py")
+        self.write_state()
+        out = self.report("1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, "ok: lead notified (done) — verify started\n")
+        data = self.wait_for_result(lambda item: item.get("head") == head)
+        self.assertTrue(data["ok"])
+
+    def test_done_leaves_verify_alone_when_auto_is_off(self):
+        self.commit("src/a.py")
+        self.write_state()
+        out = self.report("0")
+        self.assertEqual((out.returncode, out.stdout), (0, "ok: lead notified (done)\n"))
+        self.assertFalse((self.root / "verify" / "api.json").exists())
+
+    def test_an_older_result_is_dropped_before_the_new_run(self):
+        head = self.commit("src/a.py")
+        self.write_state()
+        directory = self.root / "verify"
+        directory.mkdir(parents=True)
+        (directory / "api.json").write_text(json.dumps({"slug": "api", "ok": True, "head": "0" * 40}))
+        out = self.report("1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        data = self.wait_for_result(lambda item: item.get("head") == head)
+        self.assertTrue(data["ok"])
+
+
+class ClipTests(unittest.TestCase):
+    def test_clip_keeps_reasons_short(self):
+        clipped = verify.clip("x" * (verify.REASON_MAX + 10), verify.REASON_MAX)
+        self.assertEqual(len(clipped), verify.REASON_MAX)
+        self.assertTrue(clipped.endswith("…"))
+        self.assertEqual(verify.clip("short", verify.REASON_MAX), "short")
+
+    def test_default_timeout_comes_from_the_environment(self):
+        self.assertEqual(verify.default_timeout(), verify.DEFAULT_TIMEOUT)
+        os.environ["LEAD_VERIFY_TIMEOUT"] = "42"
+        self.addCleanup(os.environ.pop, "LEAD_VERIFY_TIMEOUT", None)
+        self.assertEqual(verify.default_timeout(), 42)
+        os.environ["LEAD_VERIFY_TIMEOUT"] = "nope"
+        self.assertEqual(verify.default_timeout(), verify.DEFAULT_TIMEOUT)
+
+
+class SchemaTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.schema = json.loads((SCHEMAS / "verify-result.v1.json").read_text(encoding="utf-8"))
+        self.fields = [field.name for field in dataclasses.fields(verify.VerifyResult)]
+        self.check_fields = [field.name for field in dataclasses.fields(verify.CheckRun)]
+
+    def test_properties_match_the_dataclass_fields(self):
+        self.assertEqual(list(self.schema["properties"]), self.fields)
+        self.assertEqual(self.schema["required"], self.fields)
+        self.assertIs(self.schema["additionalProperties"], False)
+        self.assertEqual(self.schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+
+    def test_check_schema_matches_the_check_run_dataclass(self):
+        check = self.schema["properties"]["check"]
+        objects = [option for option in check["oneOf"] if option.get("type") == "object"]
+        self.assertEqual(len(objects), 1)
+        self.assertEqual(list(objects[0]["properties"]), self.check_fields)
+        self.assertEqual(objects[0]["required"], self.check_fields)
+        self.assertIn({"type": "null"}, check["oneOf"])
+
+    def test_limits_match_the_code(self):
+        properties = self.schema["properties"]
+        self.assertEqual(properties["reasons"]["items"]["maxLength"], verify.REASON_MAX)
+        self.assertEqual(properties["outside"]["maxItems"], verify.OUTSIDE_MAX)
+        self.assertEqual(properties["v"], {"const": verify.VERSION})
+        self.assertEqual(properties["kind"]["enum"], ["code", "research"])
+
+    def valid(self) -> dict:
+        return {
+            "v": 1, "slug": "api", "ok": True, "at": 0.0, "head": "a" * 40, "base": "b" * 40,
+            "ahead": 1, "dirty": 0, "kind": "code", "limited": False, "outside": [], "check": None,
+            "reasons": [],
+        }
+
+    def test_to_dict_round_trips_through_from_dict(self):
+        result = verify.VerifyResult(
+            v=1, slug="api", ok=False, at=1.5, head="a" * 40, base="b" * 40, ahead=0, dirty=2,
+            kind="code", limited=False, outside=("x",), reasons=("r",),
+            check=verify.CheckRun(cmd="true", rc=0, timed_out=False, secs=0.25),
+        )
+        data = verify.to_dict(result)
+        self.assertEqual(list(data), self.fields)
+        self.assertEqual(verify.from_dict(json.loads(json.dumps(data))), result)
+        self.assertEqual(list(data["check"]), self.check_fields)
+
+    def test_from_dict_rejects_unknown_missing_and_mistyped_fields(self):
+        cases: list[tuple[dict, str]] = []
+        extra = self.valid()
+        extra["nope"] = 1
+        cases.append((extra, "unknown field(s): nope"))
+        missing = self.valid()
+        del missing["ahead"]
+        cases.append((missing, "missing field(s): ahead"))
+        mistyped = self.valid()
+        mistyped["ahead"] = "1"
+        cases.append((mistyped, "ahead must be an integer >= 0"))
+        flag = self.valid()
+        flag["ok"] = "yes"
+        cases.append((flag, "ok must be true or false"))
+        kind = self.valid()
+        kind["kind"] = "chore"
+        cases.append((kind, "kind must be code or research"))
+        version = self.valid()
+        version["v"] = 2
+        cases.append((version, "v must be 1"))
+        outside = self.valid()
+        outside["outside"] = [1]
+        cases.append((outside, "outside must be a list of strings"))
+        check = self.valid()
+        check["check"] = {"cmd": "x"}
+        cases.append((check, "check is missing field(s): rc, timed_out, secs"))
+        check_extra = self.valid()
+        check_extra["check"] = {"cmd": "x", "rc": 0, "timed_out": False, "secs": 0.1, "extra": 1}
+        cases.append((check_extra, "check has unknown field(s): extra"))
+        for raw, reason in cases:
+            with self.subTest(reason=reason):
+                with self.assertRaises(ValueError) as raised:
+                    verify.from_dict(raw)
+                self.assertEqual(str(raised.exception), reason)
+        for raw in ([], "x", None):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError) as raised:
+                    verify.from_dict(raw)
+                self.assertEqual(str(raised.exception), "verify result must be a JSON object")
+
+
+if __name__ == "__main__":
+    unittest.main()
