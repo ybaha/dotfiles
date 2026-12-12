@@ -11,7 +11,7 @@ TESTS = Path(__file__).resolve().parent
 SKILL = TESTS.parent
 SCRIPTS = SKILL / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
-import watch  # noqa: E402  (module: drain_stdin/notice_due)
+import watch  # noqa: E402  (module: drain_stdin/check_typed_input/notice_due)
 
 FAKE_HC = '''#!/usr/bin/env python3
 import json, os, sys
@@ -50,6 +50,9 @@ elif cmd == 'get':
         sys.exit(3)
     print(json.dumps(info))
 elif cmd == 'send':
+    if os.environ.get('FAKE_HC_SEND_FAIL'):
+        print('send failed: terminal is not accepting input', file=sys.stderr)
+        sys.exit(1)
     with (root / 'sends.jsonl').open('a') as handle:
         handle.write(json.dumps({'address': args[1], 'text': args[2]}) + '\\n')
     print('{}')
@@ -155,6 +158,34 @@ class TellTests(unittest.TestCase):
         self.assertIn('has no live terminal', message)
         self.assertIn('close.sh', message)
 
+    def test_ambiguous_worker_name_is_refused(self):
+        self.worker(address='t42')
+        self.term('fix', 't44')
+        message = self.assert_one_refusal(self.script('tell.sh', 'fix', 'hi'))
+        self.assertIn('has no unique live terminal', message)
+        self.assertIn('several named fix', message)
+
+    def test_missing_worker_state_is_a_usage_error(self):
+        result = self.script('tell.sh', 'gone', 'hi')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('no worker state for gone', result.stderr)
+        self.assertEqual(self.sends(), [])
+
+    def test_text_starting_with_a_dash_is_sent(self):
+        self.worker()
+        self.assertEqual(self.script('prompt.sh', 'fix', '--text', '- also fix the lexer').returncode, 0)
+        self.assertEqual(self.script('tell.sh', 'fix', '--', '- x').returncode, 0)
+        self.assertEqual(self.script('tell.sh', 'fix', '-1', 'wrong').returncode, 0)
+        self.assertEqual([send['text'] for send in self.sends()],
+                         ['- also fix the lexer', '- x', '-1 wrong'])
+
+    def test_hc_send_failure_folds_its_stderr_into_one_line(self):
+        self.worker()
+        result = self.script('tell.sh', 'fix', 'hi', env=dict(self.env, FAKE_HC_SEND_FAIL='1'))
+        message = self.assert_one_refusal(result)
+        self.assertIn('hc send to t42 failed', message)
+        self.assertIn('send failed: terminal is not accepting input', message)
+
     def test_ownership_and_cwd_changes_are_refused(self):
         self.worker(labels={'dotfiles.worker': 'other'})
         self.assert_one_refusal(self.script('tell.sh', 'fix', 'hi'))
@@ -175,6 +206,21 @@ class TellTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sends(), [{'address': 't44', 'text': 'after restart'}])
 
+    def test_recorded_watcher_address_never_wins_over_the_live_worker(self):
+        # The 2026-12-12 incident: the state file recorded the watcher (t43, app sh) as the terminal.
+        self.worker()
+        self.term('lw-fix', 't43', app='sh', labels={'dotfiles.watcher': 'fix'})
+        self.write_state('fix', 't43')
+        result = self.script('tell.sh', 'fix', 'round', 'two')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.sends(), [{'address': 't42', 'text': 'round two'}])
+
+    def test_recorded_watcher_without_a_live_worker_is_refused(self):
+        self.term('lw-fix', 't43', app='sh', labels={'dotfiles.watcher': 'fix'})
+        self.write_state('fix', 't43')
+        message = self.assert_one_refusal(self.script('tell.sh', 'fix', 'hi'))
+        self.assertIn('not a Pi chat (app=sh)', message)
+
     def test_prompt_shim_maps_text_and_file(self):
         self.worker()
         self.assertEqual(self.script('prompt.sh', 'fix', '--text', 'hi').returncode, 0)
@@ -190,7 +236,7 @@ class TellTests(unittest.TestCase):
         brief.write_text('one line\n')
         self.assertEqual(self.script('tell.sh', 'fix', '--file', str(brief)).returncode, 0)
         self.assertEqual(self.script('tell.sh', 'fix').returncode, 2)
-        self.assertEqual(self.script('tell.sh', 'fix', '--text', 'hi').returncode, 2)
+        self.assertEqual(self.script('tell.sh', 'fix', '-h').returncode, 2)
         self.assertEqual(self.sends(), [{'address': 't42', 'text': 'one line'}])
 
     def test_watch_sh_starts_a_hidden_watcher(self):
@@ -205,6 +251,77 @@ class TellTests(unittest.TestCase):
         for unwanted in ('herdr.tab', 'herdr.space', 'ovis.'):
             self.assertFalse(any(unwanted in arg for arg in watcher), watcher)
         self.assertIn('t9', result.stdout)
+
+
+class WatcherInputTests(unittest.TestCase):
+    """check_typed_input: the main-loop step that notices input typed into the watcher tab."""
+
+    slug = 'fix'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='lead-watch-input-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / f'{self.slug}.json').write_text(json.dumps({
+            'slug': self.slug, 'terminal': 't42', 'worktreePath': str(self.root / 'wt'),
+            'base': 'master', 'group': None, 'next': False,
+            'lead': {'terminal': 't1', 'cwd': str(self.root)}}))
+
+    def pipe(self):
+        read_fd, write_fd = os.pipe()
+        for fd in (read_fd, write_fd):
+            self.addCleanup(self.close_quietly, fd)
+        return read_fd, write_fd
+
+    @staticmethod
+    def close_quietly(fd):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def events(self):
+        return watch.read_inbox(self.root, self.slug)
+
+    def test_typed_input_is_reported_once_per_gap(self):
+        read_fd, write_fd = self.pipe()
+        os.write(write_fd, b'fix the parser\n')
+        fd, last = watch.check_typed_input(read_fd, self.root, self.slug, float('-inf'), 1000.0)
+        self.assertEqual(fd, read_fd)
+        [event] = self.events()
+        self.assertEqual(event['kind'], 'failed')
+        self.assertEqual(event['source'], 'watcher')
+        self.assertIn(f'tell.sh {self.slug}', event['summary'])
+        self.assertIn(watch.WATCHER_NAME.format(self.slug), event['summary'])
+
+        # A second message inside the 10-minute gap adds no event.
+        os.write(write_fd, b'and the lexer\n')
+        self.assertEqual(watch.check_typed_input(fd, self.root, self.slug, last, 1300.0),
+                         (read_fd, 1000.0))
+        self.assertEqual(len(self.events()), 1)
+
+        # After the gap the next message is reported again.
+        os.write(write_fd, b'still wrong\n')
+        fd, last = watch.check_typed_input(fd, self.root, self.slug, last, 1600.0)
+        self.assertEqual(last, 1600.0)
+        self.assertEqual(len(self.events()), 2)
+
+    def test_data_and_immediate_eof_keeps_the_notice_then_stops(self):
+        read_fd, write_fd = self.pipe()
+        os.write(write_fd, b'fix the parser\n')
+        os.close(write_fd)
+        fd, last = watch.check_typed_input(read_fd, self.root, self.slug, float('-inf'), 1000.0)
+        self.assertEqual(fd, read_fd)
+        self.assertEqual(len(self.events()), 1)
+        # The end of input is reported by the next call, which stops the stdin check.
+        self.assertEqual(watch.check_typed_input(fd, self.root, self.slug, last, 5000.0),
+                         (-1, last))
+        self.assertEqual(len(self.events()), 1)
+
+    def test_disabled_fd_does_nothing(self):
+        self.assertEqual(watch.check_typed_input(-1, self.root, self.slug, 1000.0, 5000.0),
+                         (-1, 1000.0))
+        self.assertEqual(self.events(), [])
 
 
 class StdinNoticeTests(unittest.TestCase):

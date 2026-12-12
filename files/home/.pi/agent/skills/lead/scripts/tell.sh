@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
     --file) [[ $# -ge 2 ]] || usage_die "$USAGE"; MSG_FILE="$2"; shift 2 ;;
     -h|--help) usage_die "$USAGE" ;;
     --) shift; TEXT_ARGS+=("$@"); break ;;
-    -*) usage_die "$USAGE" ;;
+    # Every other word is text: a message may legitimately start with a dash (- also fix X).
     *) TEXT_ARGS+=("$1"); shift ;;
   esac
 done
@@ -42,9 +42,9 @@ fi
 
 validate_slug "$SLUG"
 STATE_FILE="$(state_file_for "$SLUG")"
-[[ -f "$STATE_FILE" ]] || { echo "error: no worker state for ${SLUG}; check the slug (status.sh --all)" >&2; exit 1; }
+[[ -f "$STATE_FILE" ]] || { echo "error: no worker state for ${SLUG}; check the slug (status.sh --all)" >&2; exit 2; }
 
-TERMINAL="$(terminal_for_state "$STATE_FILE" 2>/dev/null)" || { echo "refuse: ${SLUG} has no live terminal; ${NO_TERMINAL_FIX}" >&2; exit 1; }
+TERMINAL="$(terminal_for_state "$STATE_FILE" 2>/dev/null)" || { echo "refuse: ${SLUG} has no unique live terminal (none, or several named ${SLUG}); ${NO_TERMINAL_FIX}" >&2; exit 1; }
 [[ "$TERMINAL" =~ $LOCAL_TERMINAL_RE ]] || { echo "refuse: ${SLUG} resolves to a non-local terminal (${TERMINAL}); ${NO_TERMINAL_FIX}" >&2; exit 1; }
 
 INFO="$(hc get "$TERMINAL" 2>/dev/null)" || { echo "refuse: ${SLUG} has no live terminal (${TERMINAL}); ${NO_TERMINAL_FIX}" >&2; exit 1; }
@@ -79,8 +79,11 @@ fi
 [[ -n "${TEXT//[[:space:]]/}" ]] || usage_die "$USAGE"
 
 # hc send pastes the text and presses Enter; never force a blocked dialog.
-if ! hc send "$TERMINAL" "$TEXT" >/dev/null; then
-  echo "refuse: hc send to ${TERMINAL} failed; inspect hc get/read ${TERMINAL} before retrying" >&2
+# Its stderr is folded into the one refusal line, so a failure is never silent.
+HC_ERR=""
+if ! HC_ERR="$(hc send "$TERMINAL" "$TEXT" 2>&1 >/dev/null)"; then
+  HC_ERR="${HC_ERR%%$'\n'*}"
+  echo "refuse: hc send to ${TERMINAL} failed${HC_ERR:+ (${HC_ERR})}; inspect hc get/read ${TERMINAL} before retrying" >&2
   exit 1
 fi
 echo "sent to ${SLUG} (${TERMINAL})"

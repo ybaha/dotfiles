@@ -121,13 +121,36 @@ def drain_stdin(fd: int) -> bool | None:
         except OSError:
             return drained
         if not chunk:
-            return None
+            # Bytes and end of input in the same call: report the bytes now instead of losing them,
+            # so the notice is emitted. A pipe or hung-up tty stays readable at EOF, so the next
+            # call returns None and the caller stops checking.
+            return True if drained else None
         drained = True
 
 
 def notice_due(now: float, last: float, gap: float = STDIN_GAP) -> bool:
     """At most one notice per ``gap`` seconds."""
     return now - last >= gap
+
+
+def check_typed_input(fd: int, root: Path, slug: str, last_notice: float,
+                      now: float) -> tuple[int, float]:
+    """The main-loop stdin step: report input typed into the watcher itself, throttled.
+
+    Returns the possibly disabled fd (-1 once stdin is done) and the last notice time, so a
+    message the sender typed into the watcher tab is never silently dropped.
+    """
+    if fd < 0:
+        return fd, last_notice
+    typed = drain_stdin(fd)
+    if typed is None:
+        return -1, last_notice
+    if not typed or not notice_due(now, last_notice):
+        return fd, last_notice
+    msg = STDIN_MSG.format(slug=slug, name=WATCHER_NAME.format(slug))
+    inbox_append(root, slug, 'failed', msg)
+    log(f'typed input ignored: {msg}')
+    return fd, now
 
 
 def state_of(event):
@@ -538,14 +561,8 @@ def main():
                 return 0
 
             if stdin_fd >= 0:
-                typed = drain_stdin(stdin_fd)
-                if typed is None:
-                    stdin_fd = -1
-                elif typed and notice_due(time.monotonic(), last_stdin_notice):
-                    last_stdin_notice = time.monotonic()
-                    msg = STDIN_MSG.format(slug=args.slug, name=WATCHER_NAME.format(args.slug))
-                    inbox_append(root, args.slug, 'failed', msg)
-                    log(f'typed input ignored: {msg}')
+                stdin_fd, last_stdin_notice = check_typed_input(
+                    stdin_fd, root, args.slug, last_stdin_notice, time.monotonic())
 
             wait = TIMER_POLL
             if pending is not None:

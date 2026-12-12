@@ -59,7 +59,7 @@ Worker state `W/<slug>.json` gains: `baseSha`, `brief` (pinned path), `header` (
 
 ## Slices
 
-Order: S0 → (S8 ‖ S3) → S1 → S2 → (S4 ‖ S6 ‖ S7b) → S5 → S7a → S9 → S10. Never two subagents on one file: S8 leaves `watch.py` to S3 (Opus adds its two guard lines as glue after both land). `blocked_by` lists hard dependencies. Every acceptance command runs from the worktree root and is wrapped in `timeout`.
+Order: S0 → (S8 ‖ S3) → merge master → (S1 ‖ S3b) → S2 → (S4 ‖ S6 ‖ S7b) → S5 → S7a → S9 → S10. Never two subagents on one file: S8 leaves `watch.py` to S3 (Opus adds its two guard lines as glue after both land). `blocked_by` lists hard dependencies. Every acceptance command runs from the worktree root and is wrapped in `timeout`.
 
 ### S0 layout — blocked_by: none
 Goal: target layout above, one test entry point, README map; behaviour unchanged.
@@ -83,6 +83,11 @@ Accept: `cd L/tests && timeout 120 python3 -m unittest test_brief`; `timeout 60 
 Goal: one safe way to message a worker; watchers are not chat-like tabs.
 Files: new `L/scripts/tell.sh SLUG (--file F | TEXT…)`: state → `terminal_for_state` (resolves the unique live name = slug; a watcher is `lw-<slug>` so never matches), `hc get`: must be live, `labels["dotfiles.worker"]==slug`, cwd == worktreePath, `status.app == "pi"`; else one line `refuse: <slug> terminal <addr> is <why>; …`. `hc send` (pastes and presses Enter). `L/scripts/prompt.sh` becomes a 2-line exec shim to `tell.sh`. `L/scripts/watch.sh`: watcher labels only `dotfiles.watcher=<slug>` (no herdr/ovis tab labels → no tab). `L/scripts/watch.py`: if stdin is a tty and has input (non-blocking `select`), drain it and emit one watcher `failed` event `message for <slug> went to its watcher lw-<slug>; resend with tell.sh <slug>` (once per 10 min) → the lead is woken and where.sh shows it. Tests: `L/tests/test_tell.py` (fake hc: pi ok, app=sh refused, missing terminal refused, watcher never targeted), watcher-label assertion.
 Accept: `cd L/tests && timeout 120 python3 -m unittest test_tell test_hc_lead`.
+
+### S3b shared helpers_active — blocked_by: S3, merge of master 483077e (lead request)
+Goal: master's `where.py helpers_active()` (Pi background subagents still writing output = running) becomes the one helper; watch.py's idle heuristic uses it instead of scraping the screen for "N running agents".
+Files: new `L/lib/activity.py` (`helpers_active(worktree: str, now: float | None = None) -> bool`, `HELPER_FRESH_SECONDS`), `L/lib/where.py` (import it, drop the copy), `L/scripts/watch.py` (`agents_running(address)` callers use `activity.helpers_active(state worktreePath)`; screen scrape removed), tests: `L/tests/test_activity.py`, keep master's where test.
+Accept: `cd L/tests && timeout 300 python3 -m unittest test_activity test_lead_where`; `run.sh` test_hc_watch count not worse than baseline.
 
 ### S2 verify — blocked_by: S1
 Goal: "done" is only trusted after `verify.sh`.
@@ -127,7 +132,19 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 
 ## Review log (accept/reject per finding)
 
-(filled per slice)
+### S0 layout
+- spec: reject | P2 | extensions/lead-inbox.ts:47 | comment path edit outside S0 file list | the S0 brief told the worker to fix `scripts/events.py` comment paths in extensions; it keeps the comment true.
+- standards: none.
+
+### S3 tell.sh + hidden watchers
+- std: accept | P1 | prompt.sh:5 / tell.sh:27 | text starting with `-` is rejected (regression vs old `--text`) | real regression; shim passes `--`, tell.sh treats unknown dash words as text.
+- spec: accept | P2 | tell.sh:23 | same root cause as above | merged with the P1.
+- std: accept | P2 | watch.py:107 | EOF right after typed bytes drops the notice | cheap to fix, it is the incident path.
+- std+spec: accept | P2 | test_tell.py / watch.py:549 | loop wiring (event + throttle) untested | extract a step function and test that the `failed` event lands.
+- std: accept | P2 | tell.sh:49 | missing state exits 1, old prompt.sh exited 2 | keep the old contract (2 = usage/missing).
+- std: accept | P2 | tell.sh:80 | hc send stderr leaks, breaks one-line errors | fold into the refuse line.
+- spec: accept | P2 | test_tell.py:162 | test never has the watcher as the recorded address (the incident) | add that case + refusal when only the watcher is live.
+- spec: accept | P2 | tell.sh:45 | ambiguous name reported as "no live terminal" | say "no unique live terminal".
 
 ## Subagent runs
 
