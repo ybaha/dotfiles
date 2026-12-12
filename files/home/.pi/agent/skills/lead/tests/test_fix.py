@@ -5,7 +5,7 @@ the same branch to impl-sonnet and round 4 to complex through ``spawn.sh --respa
 5 parks the worker, adds a ledger ``need`` and emits the ``failed`` event that wakes the lead.
 
 ``hc`` and ``pi`` are fakes on PATH; ``LEAD_SPAWN_SH`` points at a fake spawner that logs its
-argv, except in the two tests that run the real ``spawn.sh --respawn``. State dirs are temp
+argv, except in the tests that run the real ``spawn.sh --respawn``. State dirs are temp
 (``_isolate``) and every worktree is a real git worktree, because a round records its HEAD.
 
 Run: cd tests && timeout 300 python3 -m unittest test_fix -v
@@ -64,9 +64,15 @@ def next_address():
 
 cmd = args[0] if args else ""
 if cmd == "ls":
+    if os.environ.get("FAKE_HC_LS_FAIL"):
+        print("hc: inventory unavailable", file=sys.stderr)
+        sys.exit(1)
     # like the real hc ls: no labels
     print(json.dumps({"terminals": [{k: v for k, v in i.items() if k != "labels"} for i in infos()]}))
 elif cmd == "get":
+    if os.environ.get("FAKE_HC_GET_FAIL"):
+        print("hc: daemon unreachable", file=sys.stderr)
+        sys.exit(1)
     info = find(args[1])
     if not info:
         sys.exit(3)
@@ -108,6 +114,35 @@ FAKE_SPAWN = '''#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ["FAKE_SPAWN_LOG"], "a") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_SPAWN_FAIL"):
+    print("refuse: worktree is missing; --respawn needs the existing worktree", file=sys.stderr)
+    sys.exit(1)
+'''
+
+# Stands in for the state merge a real ``spawn.sh --respawn`` does before it prompts: the new
+# terminal, role, model and header land in the file fix.sh re-reads. FAKE_SPAWN_RC then makes it
+# fail like a respawn whose prompt never landed.
+FAKE_SPAWN_STATE = '''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+root = Path(os.environ["WORKTREE_WATCHERS_DIR"])
+slug = args[args.index("--slug") + 1]
+role = args[args.index("--role") + 1]
+path = root / f"{slug}.json"
+state = json.loads(path.read_text())
+state.update({"terminal": "t77", "spawnedAt": "2025-02-02T00:00:00Z",
+              "respawnedAt": "2025-02-02T00:00:00Z", "role": role,
+              "model": "fake/merged:high", "brief": str(path.parent / "briefs" / f"{slug}.md"),
+              "header": {"slug": slug, "base": state.get("baseSha")}})
+path.write_text(json.dumps(state))
+with open(os.environ["FAKE_SPAWN_LOG"], "a") as handle:
+    handle.write(json.dumps(args) + "\\n")
+if os.environ.get("FAKE_SPAWN_RC"):
+    print("error: worker not ready (status: {}); inspect hc read t77 before sending its brief",
+          file=sys.stderr)
+    sys.exit(int(os.environ["FAKE_SPAWN_RC"]))
 '''
 
 PINNED_BRIEF = """---
@@ -253,8 +288,14 @@ class FixTestCase(unittest.TestCase):
         return subprocess.run(["bash", str(SCRIPTS / "spawn.sh"), *args], cwd=str(self.repo),
                               env=env or self.env, capture_output=True, text=True, timeout=120)
 
-    def fix_round(self, *extra: str) -> subprocess.CompletedProcess[str]:
-        return self.fix(SLUG, str(self.findings), *extra)
+    def fix_round(self, *extra: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return self.fix(SLUG, str(self.findings), *extra, env=env)
+
+    def use_spawner(self, name: str, text: str, **extra: str) -> dict[str, str]:
+        """Env whose LEAD_SPAWN_SH is another fake spawner, e.g. one that merges into the state."""
+        path = self.bin / name
+        make_executable(path, text)
+        return dict(self.env, LEAD_SPAWN_SH=str(path), **extra)
 
     def state_data(self) -> dict:
         return json.loads(self.state_file().read_text(encoding="utf-8"))
@@ -393,6 +434,68 @@ class EscalationTests(FixTestCase):
         self.assertEqual(call[call.index("--role") + 1], "complex")
         self.assertEqual(self.state_data()["fix"]["round"], 4)
         self.assertEqual(self.sends(), [])
+
+    def test_round_four_brief_is_the_base_brief_plus_round_four_only(self) -> None:
+        # spawn.sh keeps the pristine brief as <slug>.base.md: round 4 must not stack on round 3.
+        (self.state / "briefs" / f"{SLUG}.base.md").write_text(PINNED_BRIEF, encoding="utf-8")
+        self.pinned.write_text(
+            PINNED_BRIEF + "\n\n## Fix round 3/4 (respawned on impl-sonnet)\nround three findings\n",
+            encoding="utf-8",
+        )
+        round_four_findings = self.root / "findings-4.md"
+        round_four_findings.write_text("- P1 src/parser.py:77 round four only\n", encoding="utf-8")
+        self.write_state(fix={"round": 3, "parked": False, "history": []})
+
+        result = self.fix(SLUG, str(round_four_findings))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.review_file("fix-4.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(PINNED_BRIEF), "the pristine pinned brief comes first")
+        self.assertIn("## Fix round 4/4 (respawned on complex)", text)
+        self.assertIn("- P1 src/parser.py:77 round four only", text)
+        self.assertNotIn("## Fix round 3/4", text)
+        self.assertNotIn("round three findings", text)
+
+    def test_the_respawn_state_merge_survives_the_recorded_round(self) -> None:
+        # The real spawn.sh merges terminal/role/model/brief/header into the same state file
+        # before it returns; recording the round from the copy read earlier used to undo it.
+        self.write_state(fix={"round": 2, "parked": False, "history": []})
+        result = self.fix_round(env=self.use_spawner("merging-spawn", FAKE_SPAWN_STATE))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = self.state_data()
+        self.assertEqual(data["terminal"], "t77")
+        self.assertEqual(data["role"], "impl-sonnet")
+        self.assertEqual(data["model"], "fake/merged:high")
+        self.assertEqual(data["spawnedAt"], "2025-02-02T00:00:00Z")
+        self.assertEqual(data["respawnedAt"], "2025-02-02T00:00:00Z")
+        self.assertEqual(data["brief"], str(self.state / "briefs" / f"{SLUG}.md"))
+        self.assertEqual(data["header"], {"slug": SLUG, "base": self.base_sha})
+        self.assertEqual(data["baseSha"], self.base_sha, "the merge keeps the pinned base")
+        self.assertEqual(data["fix"]["round"], 3)
+        self.assertEqual(data["fix"]["history"][-1]["role"], "impl-sonnet")
+
+    def test_a_respawn_that_started_the_new_pi_and_then_failed_still_records_the_round(self) -> None:
+        # spawn.sh merges the new terminal before prompting: a failed prompt means the round was
+        # sent and the new Pi needs inspecting, not a silent retry on top of it.
+        self.write_state(fix={"round": 2, "parked": False, "history": []})
+        result = self.fix_round(env=self.use_spawner("half-spawn", FAKE_SPAWN_STATE, FAKE_SPAWN_RC="1"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("respawned on impl-sonnet but spawn.sh reported a problem", result.stderr)
+        self.assertIn("inspect hc read t77 before retrying", result.stderr)
+        data = self.state_data()
+        self.assertEqual(data["terminal"], "t77")
+        self.assertEqual(data["fix"]["round"], 3)
+        self.assertEqual(data["fix"]["history"][-1]["fromHead"], self.base_sha)
+
+    def test_a_respawn_that_started_nothing_records_no_round(self) -> None:
+        self.write_state(fix={"round": 2, "parked": False, "history": []})
+        result = self.fix_round(env=dict(self.env, FAKE_SPAWN_FAIL="1"))
+        message = self.assert_one_error(result, 1)
+        self.assertTrue(message.startswith("refuse: "), message)
+        self.assertIn("--respawn needs the existing worktree", message)
+        self.assertEqual(self.state_data()["fix"]["round"], 2, "a refused respawn never records a round")
+        self.assertEqual(self.state_data()["fix"]["history"], [])
+        self.assertFalse(self.review_file("findings-3.md").exists())
 
 
 class ParkTests(FixTestCase):
@@ -554,6 +657,76 @@ class SpawnRespawnTests(FixTestCase):
             (self.state / "briefs" / f"{SLUG}.md").read_text(encoding="utf-8").splitlines()[2],
             f"base: {self.base_sha}",
         )
+        # The pristine brief is kept: a later round is base + its own findings, never round on round.
+        self.assertEqual((self.state / "briefs" / f"{SLUG}.base.md").read_text(encoding="utf-8"),
+                         PINNED_BRIEF)
+
+    def test_respawn_stops_the_watcher_before_killing_the_old_pi(self) -> None:
+        self.terminal("lead", "t1", labels={}, cwd=self.repo)
+        self.terminal("lw-fix", "t43", app="sh", labels={"dotfiles.watcher": SLUG})
+        result = self.spawn("--respawn", "--slug", SLUG, "--brief", str(self.respawn_brief()),
+                            "--role", "impl-sonnet", env=self.respawn_env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        order = self.calls()
+        self.assertIn(["kill", "t43"], order)
+        self.assertIn(["kill", "t42"], order)
+        self.assertLess(order.index(["kill", "t43"]), order.index(["kill", "t42"]),
+                        "the watcher must stop before its worker, like close.sh")
+
+    def test_respawn_refuses_when_hc_ls_fails_and_starts_nothing(self) -> None:
+        # A failing inventory is not "no old terminal": a second Pi in the worktree is worse.
+        before = self.state_file().read_text(encoding="utf-8")
+        pinned_before = self.pinned.read_bytes()
+        result = self.spawn("--respawn", "--slug", SLUG, "--brief", str(self.respawn_brief()),
+                            "--role", "impl-sonnet",
+                            env=dict(self.respawn_env(), FAKE_HC_LS_FAIL="1"))
+        message = self.assert_one_error(result, 1)
+        self.assertTrue(message.startswith("refuse: "), message)
+        self.assertIn(f"could not resolve the old terminal for {SLUG}", message)
+        self.assertEqual(self.calls("run"), [])
+        self.assertEqual(self.calls("kill"), [])
+        self.assertEqual(self.calls("rm"), [])
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(self.state_file().read_text(encoding="utf-8"), before)
+        self.assertEqual(self.pinned.read_bytes(), pinned_before)
+
+    def test_respawn_refuses_when_hc_get_fails_for_the_old_terminal(self) -> None:
+        # Only exit 3 means "that terminal is gone"; any other hc failure may leave a live Pi.
+        result = self.spawn("--respawn", "--slug", SLUG, "--brief", str(self.respawn_brief()),
+                            "--role", "impl-sonnet",
+                            env=dict(self.respawn_env(), FAKE_HC_GET_FAIL="1"))
+        message = self.assert_one_error(result, 1)
+        self.assertTrue(message.startswith("refuse: "), message)
+        self.assertIn("hc get t42 failed (exit 1)", message)
+        self.assertEqual(self.calls("kill"), [])
+        self.assertEqual(self.calls("rm"), [])
+        self.assertEqual(self.calls("run"), [])
+
+    def test_respawn_refuses_when_two_live_terminals_carry_the_slug(self) -> None:
+        twin = {"address": "t44", "name": SLUG, "cwd": str(self.worktree),
+                "labels": {"dotfiles.worker": SLUG}, "state": "live",
+                "status": {"app": "pi", "state": "idle"}}
+        (self.terms / "second.json").write_text(json.dumps(twin), encoding="utf-8")
+        result = self.spawn("--respawn", "--slug", SLUG, "--brief", str(self.respawn_brief()),
+                            "--role", "impl-sonnet", env=self.respawn_env())
+        message = self.assert_one_error(result, 1)
+        self.assertTrue(message.startswith("refuse: "), message)
+        self.assertIn(f"could not resolve the old terminal for {SLUG}", message)
+        self.assertEqual(self.calls("run"), [])
+        self.assertEqual(self.calls("kill"), [])
+        self.assertEqual(self.sends(), [])
+
+    def test_a_refused_respawn_leaves_the_workers_brief_byte_identical(self) -> None:
+        self.terminal("lead", "t1", labels={}, cwd=self.repo)
+        self.worker_terminal(labels={"dotfiles.worker": "someone-else"})
+        before = self.pinned.read_bytes()
+        result = self.spawn("--respawn", "--slug", SLUG, "--brief", str(self.respawn_brief()),
+                            "--role", "impl-sonnet", env=self.respawn_env())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.pinned.read_bytes(), before)
+        self.assertEqual(sorted(path.name for path in self.pinned.parent.iterdir()),
+                         [f"{SLUG}.base.md", f"{SLUG}.md"],
+                         "no staged brief is left behind")
 
     def test_respawn_refuses_a_terminal_it_does_not_own_before_killing_it(self) -> None:
         self.terminal("lead", "t1", labels={}, cwd=self.repo)

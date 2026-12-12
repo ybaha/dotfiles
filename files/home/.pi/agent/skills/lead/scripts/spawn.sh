@@ -16,6 +16,9 @@ MODEL=""
 ALLOW_OVERRIDE=0
 DRY_RUN=0
 RESPAWN=0
+PIN_TMP=""
+# A staged respawn brief never outlives the run: a refused or failed respawn leaves no temp behind.
+trap '[[ -z "${PIN_TMP:-}" ]] || rm -f -- "$PIN_TMP"' EXIT
 USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|impl-sonnet|complex|review|mech|oc] [--model ID --allow-model-override] [--setup CMD] [--group NAME [--next]] [--no-watch] [--respawn] [--dry-run]'
 SETUP=""
 WATCH=1
@@ -233,8 +236,27 @@ fi
 mkdir -p "$BRIEF_DIR"
 chmod 700 "$BRIEF_DIR" 2>/dev/null || true
 PINNED_BRIEF="$BRIEF_DIR/${SLUG}.md"
-python3 "$BRIEF_PY" pin "$BRIEF" --base "$BASE_SHA" --out "$PINNED_BRIEF" >/dev/null || {
-  echo "error: could not pin the brief to ${PINNED_BRIEF}" >&2
+PIN_STAGE="$PINNED_BRIEF"
+if [[ "$RESPAWN" == 1 ]]; then
+  # The worker's own brief survives a refused respawn: this round's text is pinned to a temp file
+  # and only replaces ${SLUG}.md once the new Pi runs. The pristine brief is kept next to it as
+  # ${SLUG}.base.md, so each round is that base plus its own findings, never round on round.
+  BASE_BRIEF="$BRIEF_DIR/${SLUG}.base.md"
+  if [[ ! -e "$BASE_BRIEF" && -f "$PINNED_BRIEF" ]]; then
+    guard_state_write "$BASE_BRIEF" || exit 1
+    cp -p -- "$PINNED_BRIEF" "$BASE_BRIEF" || {
+      echo "error: could not keep the original brief as ${BASE_BRIEF}; the next round would stack on the last one" >&2
+      exit 1
+    }
+  fi
+  PIN_STAGE="$(mktemp "$BRIEF_DIR/.${SLUG}.md.XXXXXX")" || {
+    echo "error: could not stage a new brief in ${BRIEF_DIR}; check permissions" >&2
+    exit 1
+  }
+  PIN_TMP="$PIN_STAGE"
+fi
+python3 "$BRIEF_PY" pin "$BRIEF" --base "$BASE_SHA" --out "$PIN_STAGE" >/dev/null || {
+  echo "error: could not pin the brief to ${PIN_STAGE}" >&2
   exit 1
 }
 # The stored header must name the pinned sha, not the empty base the brief was authored with.
@@ -245,20 +267,35 @@ WORKSPACE_ID="$SLUG"
 
 if [[ "$RESPAWN" == 1 ]]; then
   # The old Pi and its watcher hold the slug's hc name: both go before the new one starts.
-  OLD_TERMINAL="$(terminal_for_state "$STATE_FILE" 2>/dev/null || true)"
+  # Every hc failure here is fatal: reading "no old terminal" out of an hc error starts a
+  # second Pi in the same worktree.
+  OLD_TERMINAL="$(terminal_for_state "$STATE_FILE" 2>/dev/null)" || {
+    echo "refuse: could not resolve the old terminal for ${SLUG} (none or several named ${SLUG}, or hc ls failed); inspect hc ls, then close.sh ${SLUG} and spawn fresh" >&2
+    exit 1
+  }
   OLD_INFO=""
-  [[ -z "$OLD_TERMINAL" ]] || OLD_INFO="$(hc get "$OLD_TERMINAL" 2>/dev/null || true)"
+  GET_RC=0
+  OLD_INFO="$(hc get "$OLD_TERMINAL" 2>/dev/null)" || GET_RC=$?
+  if [[ "$GET_RC" -eq 3 ]]; then
+    OLD_INFO=""  # hc says the old terminal is not there: nothing to kill
+  elif [[ "$GET_RC" -ne 0 ]]; then
+    echo "refuse: hc get ${OLD_TERMINAL} failed (exit ${GET_RC}), so the old ${SLUG} terminal may still be live; inspect it before retrying" >&2
+    exit 1
+  fi
   if [[ -n "$OLD_INFO" ]]; then
     if ! jq -e --arg slug "$SLUG" --arg cwd "$WT_PATH" '.cwd == $cwd and .labels["dotfiles.worker"] == $slug' <<<"$OLD_INFO" >/dev/null; then
       echo "refuse: terminal ${OLD_TERMINAL} is not ${SLUG} (cwd or dotfiles.worker differs); inspect hc get ${OLD_TERMINAL}, then close.sh ${SLUG}" >&2
       exit 1
     fi
+  fi
+  # The watcher goes first, like close.sh: no notice from the Pi this respawn replaces.
+  stop_watcher "$SLUG"
+  if [[ -n "$OLD_INFO" ]]; then
     if [[ "$(jq -r '.state // empty' <<<"$OLD_INFO")" == live ]]; then
       hc kill "$OLD_TERMINAL" >/dev/null 2>&1 || true
     fi
     hc rm "$OLD_TERMINAL" >/dev/null 2>&1 || true
   fi
-  stop_watcher "$SLUG"
 else
   SETUP_LOG_DIR="$HOME/.pi/agent/state/worktree-setup"
   guard_state_write "$SETUP_LOG_DIR" || exit 1
@@ -294,6 +331,12 @@ CREATE_OUT="$(hc run --bg --no-parent --name "$SLUG" --cwd "$WT_PATH" \
   --label "dotfiles.worker=$SLUG" "$LAUNCH")"
 TERMINAL="$(jq -er '.address' <<<"$CREATE_OUT")"
 if [[ "$RESPAWN" == 1 ]]; then
+  # The worker's own brief is replaced only now: a refused or failed respawn left it untouched.
+  if ! mv -f -- "$PIN_STAGE" "$PINNED_BRIEF"; then
+    echo "error: could not move the respawn brief into ${PINNED_BRIEF}; the new terminal is ${TERMINAL}" >&2
+    exit 1
+  fi
+  PIN_TMP=""
   # Merge, never rewrite: baseSha, fix, plan, adoptedFrom, lead, group and next survive the respawn.
   merge_state_json "$STATE_FILE" \
     --arg terminal "$TERMINAL" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

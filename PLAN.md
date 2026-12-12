@@ -207,6 +207,29 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 - std: accept | P2 | plan.py cmd_next | spawn under the flock without timeout | timeout (LEAD_PLAN_SPAWN_TIMEOUT, default 600 s) → failed spawn.
 - std: accept | P2 | plan.py:648 | stuck plan (dep failed) only says "waiting" | print `blocked: <dep> failed; fix it or run plan.sh done`.
 
+### S5 fix loop
+- spec P0 + std P1: accept | fixloop.py record_round | saves the pre-respawn state, wiping the new terminal/role/model | reload state after respawn and merge only `fix`; test with a spawner that rewrites state.
+- std: accept | P1 | spawn.sh:248 | respawn ownership check fails open on hc errors/ambiguous names → second Pi in the worktree | refuse unless hc says the old terminal is absent (exit 3).
+- spec+std: accept | P1 | spawn.sh:236 | pinned brief overwritten before the ownership check; rounds stack | pin to temp, move into place after hc run succeeds; base brief kept separate (`briefs/<slug>.base.md`).
+- std: accept | P2 | spawn.sh:257 | kills the worker before stopping its watcher → spurious `exited` notice | stop the watcher first.
+- std: accept | P2 | fixloop.py:428 | spawn fails after the new terminal exists → round not recorded, retry kills the new worker | record the round when the state's terminal changed, and say so.
+- std: accept | P2 | fix.sh | no `set -euo pipefail` | add.
+- spec: reject | P2 | README.md | lines missing | the lead adds README lines itself (told the worker not to).
+- spec: reject | P2 | spawn.sh `write_worker_state … || exit 1` | outside the brief | intentional: the S8 guard returns 1 there; continuing would spawn an unregistered worker.
+
+### S7a where.sh
+- std: accept | P1 | where.py:141 plan_lines | plan.refresh runs 2 uncached git calls per task on the main thread (slow /status, 60 s hangs) | derive plan statuses from where's cached branch/merge/head data; short timeouts.
+- std: accept | P2 | where.py:391 | close-all line drawn as a sub-entry and dropped first by the cap | own line outside cap_section.
+- spec+std: accept | P2 | where.py:762/790 | empty head disables the stale check → old pass shows as verified | head unknown → unverified.
+- std: accept | P2 | where.py:863 | plan lines fall into "+N more"; complete plans print forever (never "nothing open") | plan lines first in RUNNING; hide complete plans.
+- spec+std: accept | P2 | where.py:882 | previews moved from ready into RUNNING | put them back next to the verified section.
+- spec: accept | P2 | where.py:120 | plan line hides failed tasks | add `N failed`.
+- spec: accept | P2 | where.py:955 | two ready sections can exceed the budget; tail cut drops RUNNING and doubles the "+N more" note | budget both sections inside the old ready cap; one overflow note.
+- std: accept | P2 | where.py:152 | `PLAN x: unreadable` names no fix | show the error + `(plan.sh ls)`.
+- std: accept | P2 | where.py:148 | glob outside try crashes on an unreadable dir | wrap.
+- std: accept | P2 | test_lead_where.py | truncation, dirty verified, legacy worker untested | add tests.
+- lead (e2e transcript): accept | P2 | where.py | verified slugs are one entry each, so 3 slugs show "a, +2 more (ledger.sh render)" | join slugs on one line like the old READY TO SHIP (≤ 6 then `+N more`); overflow hint `where.sh --max-lines 40`, not ledger.sh.
+
 ## Subagent runs
 
 | Model | Runs |

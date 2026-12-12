@@ -16,6 +16,11 @@ A round that was actually sent records ``fix.round`` and one history entry
 round, so ``review-pack.sh`` reviews the fix diff on its own. The previous done marker and
 verify result go away: the next ``report.sh done`` therefore re-runs verify on the new head.
 
+A respawn brief is built from the pinned brief ``spawn.sh`` keeps as ``<slug>.base.md``, so
+round 4 is base + round-4 findings rather than round 3 with round 4 stacked on it. The round
+itself is recorded from the state as it stands *after* ``spawn.sh`` merged the new terminal
+into it, never from the copy read before the respawn.
+
 Messaging goes through ``tell.sh`` only, never ``hc send``: a watcher terminal
 (``lw-<slug>``, program python) must never receive a prompt. Every failure is one line
 naming the fix and exits 2 (usage/state), 1 (the tool refused) or 3 (parked).
@@ -179,14 +184,20 @@ def base_sha_of(state: Mapping[str, object], slug: str) -> str:
 
 
 def read_pinned_brief(state: Mapping[str, object], slug: str) -> str:
+    """The pristine pinned brief: the ``<slug>.base.md`` a respawn keeps, else the state's brief."""
     pinned = state.get("brief")
     if not isinstance(pinned, str) or not pinned:
         raise FixError(f"worker state for {slug} has no pinned brief; a respawn sends that brief (close.sh {slug} and spawn it again)")
+    # spawn.sh --respawn keeps the original brief as <slug>.base.md: round 4 is then that base
+    # plus round-4 findings, never base + round 3 + round 4.
+    path = Path(pinned)
+    base = path.parent / f"{slug}.base.md"
+    chosen = base if base.is_file() else path
     try:
-        with open(pinned, encoding="utf-8", newline="") as handle:
+        with open(chosen, encoding="utf-8", newline="") as handle:
             return handle.read()
     except OSError as err:
-        raise FixError(f"pinned brief {pinned} is unreadable ({err.strerror or err}); restore it or close.sh {slug} and spawn it again") from err
+        raise FixError(f"pinned brief {chosen} is unreadable ({err.strerror or err}); restore it or close.sh {slug} and spawn it again") from err
 
 
 # --- inputs ------------------------------------------------------------------
@@ -277,19 +288,23 @@ def write_text(path: Path, text: str) -> Path:
     return path
 
 
-def run_tool(argv: Sequence[str]) -> None:
-    """Run tell.sh/spawn.sh; a non-zero exit becomes that tool's own one-line refusal."""
+def run_tool(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Run tell.sh/spawn.sh to the end; a non-zero exit is the caller's to turn into a refusal."""
     name = Path(argv[0]).name
     try:
-        out = subprocess.run(list(argv), capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+        return subprocess.run(list(argv), capture_output=True, text=True, timeout=TOOL_TIMEOUT)
     except subprocess.TimeoutExpired as err:
         raise ToolError(f"error: {name} did not finish in {TOOL_TIMEOUT}s; inspect the worker terminal before retrying") from err
     except (OSError, subprocess.SubprocessError) as err:
         raise ToolError(f"error: could not run {name} ({err}); check that {SKILL} is intact") from err
-    if out.returncode != 0:
-        output = out.stderr if out.stderr.strip() else out.stdout
-        first = next((line.strip() for line in output.splitlines() if line.strip()), "")
-        raise ToolError(first or f"error: {name} failed (exit {out.returncode}); run it by hand for the reason")
+
+
+def refusal(argv: Sequence[str], out: subprocess.CompletedProcess[str]) -> ToolError:
+    """That tool's own one-line refusal, from its stderr (or stdout) and its exit code."""
+    name = Path(argv[0]).name
+    output = out.stderr if out.stderr.strip() else out.stdout
+    first = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    return ToolError(first or f"error: {name} failed (exit {out.returncode}); run it by hand for the reason")
 
 
 # --- ledger and events (best effort, never fatal) ----------------------------
@@ -331,11 +346,14 @@ def emit(root: Path, slug: str, kind: str, summary: str) -> None:
 # --- rounds ------------------------------------------------------------------
 
 
-def record_round(root: Path, slug: str, state: dict[str, object], *, number: int, role: str,
+def record_round(root: Path, slug: str, *, number: int, role: str,
                  findings: str, from_head: str) -> Path:
     """Copy the findings, append history, advance fix.round and drop the stale pass markers."""
     directory = review.slug_dir(review.reviews_root(), slug)
     findings_copy = write_text(directory / f"findings-{number}.md", findings)
+    # A respawn's spawn.sh merges its new terminal/role/model/brief into the same state file
+    # before returning; re-read it under the round lock so only the fix key is written back.
+    state = load_state(root, slug)
     fix = fix_state(state)
     history = history_of(fix)
     history.append({
@@ -425,14 +443,30 @@ def run(slug: str, findings_file: str, *, dry_run: bool) -> int:
             base_sha = base_sha_of(state, slug)
             pinned_brief = read_pinned_brief(state, slug)
             write_text(message_path, respawn_message(pinned_brief, number, role, base_sha, findings))
-            run_tool([str(spawn_sh()), "--respawn", "--slug", slug,
-                      "--brief", str(message_path), "--role", role])
+            respawn = [str(spawn_sh()), "--respawn", "--slug", slug,
+                       "--brief", str(message_path), "--role", role]
+            out = run_tool(respawn)
+            if out.returncode != 0:
+                # spawn.sh merges the new terminal before it prompts and waits for ready: a
+                # changed terminal means the new Pi exists, so the round was sent even though
+                # spawn.sh reported a problem. Only a state that never moved is a real refusal.
+                new_terminal = load_state(root, slug).get("terminal")
+                if new_terminal == state.get("terminal"):
+                    raise refusal(respawn, out)
+                record_round(root, slug, number=number, role=role, findings=findings, from_head=from_head)
+                print(f"fix round {number}/{MAX_ROUNDS} for {slug}: respawned on {role} but spawn.sh"
+                      f" reported a problem; inspect hc read {new_terminal} before retrying",
+                      file=sys.stderr)
+                return 1
             line = f"fix round {number}/{MAX_ROUNDS} for {slug}: respawned on {role} ({model})"
         else:
             write_text(message_path, tell_message(number, findings, check_of(state)))
-            run_tool([str(SCRIPTS / "tell.sh"), slug, "--file", str(message_path)])
+            told = [str(SCRIPTS / "tell.sh"), slug, "--file", str(message_path)]
+            out = run_tool(told)
+            if out.returncode != 0:
+                raise refusal(told, out)
             line = f"fix round {number}/{MAX_ROUNDS} for {slug}: sent to the worker ({role})"
-        record_round(root, slug, state, number=number, role=role, findings=findings, from_head=from_head)
+        record_round(root, slug, number=number, role=role, findings=findings, from_head=from_head)
     print(line)
     return 0
 
