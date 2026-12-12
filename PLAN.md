@@ -230,6 +230,14 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 - std: accept | P2 | test_lead_where.py | truncation, dirty verified, legacy worker untested | add tests.
 - lead (e2e transcript): accept | P2 | where.py | verified slugs are one entry each, so 3 slugs show "a, +2 more (ledger.sh render)" | join slugs on one line like the old READY TO SHIP (≤ 6 then `+N more`); overflow hint `where.sh --max-lines 40`, not ledger.sh.
 
+### S9 e2e + S10 docs/lessons
+- spec+std: accept | P1 | test_lead_e2e.py:339 | step 12 can never fail (`startswith("PLAN ")` never matches) | assert the where.sh output unconditionally (after the S7a fix: verified line lists a, b, c; a complete plan is hidden).
+- spec: accept | P2 | LEAD.md item 6 | does not say "never hc send a worker" | fixed by the lead.
+- spec: reject | P2 | e2e_bin/ vs tests/bin | path differs from PLAN | deliberate (brief): tests/bin/hc is shared by other suites.
+- std: accept | P2 | lessons.py:215 | text starting with `-` is parsed as an option | accept `--` and dash text; test.
+- std: accept | P2 | e2e_bin/hc | bare dict/list annotations | type them.
+- std: accept | P2 | SKILL.md §4 | lost the `--no-watch` guidance for chat/advisor terminals | fixed by the lead.
+
 ## Subagent runs
 
 | Model | Runs |

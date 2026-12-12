@@ -30,7 +30,7 @@ Roles come from `roles.conf` via `pick-model.sh` (`impl` = DeepSeek on OpenCode 
 
 ## 4. Wait (auto-wake)
 
-Do not poll, sleep-loop or promise to "bring the result": after spawning, yield. Workers end with one `report.sh done|need|failed "…"`. A `done` starts `verify.sh` in the background. `lead-inbox.ts` wakes you with **one hidden message** when it matters: a `need`, `failed` (including `verify: …` failures), `stalled`, unexpected `exited`, a solo or `--next` done, the done that completes a group, the last worker finishing, and once more for a done you left unreviewed for 15 min. With a plan, the wake says how many tasks are ready: run `plan.sh next <plan>`. `/autowake off|on` or `LEAD_AUTOWAKE=0` switch it off.
+Pass `--no-watch` for chat, advisor or founder-driven terminals (attach later with `watch.sh <slug> --lead $HC_TERMINAL_ID`). Otherwise do not poll, sleep-loop or promise to "bring the result": after spawning, yield. Workers end with one `report.sh done|need|failed "…"`. A `done` starts `verify.sh` in the background. `lead-inbox.ts` wakes you with **one hidden message** when it matters: a `need`, `failed` (including `verify: …` failures), `stalled`, unexpected `exited`, a solo or `--next` done, the done that completes a group, the last worker finishing, and once more for a done you left unreviewed for 15 min. With a plan, the wake says how many tasks are ready: run `plan.sh next <plan>`. `/autowake off|on` or `LEAD_AUTOWAKE=0` switch it off.
 
 Footer: `N need you · N running · N ready · N unverified` — **ready means verified**.
 
