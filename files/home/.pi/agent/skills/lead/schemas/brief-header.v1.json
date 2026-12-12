@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "brief-header.v1.json",
+  "title": "Worker brief header v1",
+  "description": "The front matter of a worker brief as lib/brief.py to_dict emits it. Single source of truth shared by brief.py, spawn.sh (pinned brief) and the verify result; tests assert the properties match the BriefHeader dataclass.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["slug", "base", "files", "check", "blocked_by", "group", "role", "kind"],
+  "properties": {
+    "slug": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 16 },
+    "base": { "type": "string", "pattern": "^([0-9a-f]{7,40})?$", "description": "empty in the authored brief; spawn.sh pins the resolved commit sha" },
+    "files": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))" },
+      "description": "repo-relative globs the worker may change; ** spans path segments, * and ? never match /"
+    },
+    "check": { "type": "string", "description": "one command that proves the work works; required for kind code" },
+    "blocked_by": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 16 }
+    },
+    "group": { "type": "string", "pattern": "^(|[a-z0-9][a-z0-9_-]*)$", "maxLength": 32 },
+    "role": { "type": "string", "description": "a role from roles.conf; empty means impl" },
+    "kind": { "enum": ["code", "research"] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "code" } } },
+      "then": {
+        "properties": {
+          "files": { "minItems": 1 },
+          "check": { "minLength": 1 }
+        }
+      }
+    }
+  ]
+}

@@ -33,7 +33,6 @@ python3 "$HERE/snapshot_state.py" "$SNAPSHOT_BEFORE" || echo "WARN: could not sn
 # Delete a line when its slice fixes the cause.
 KNOWN=(
   "test_hc_watch|failures=18, errors=1"
-  "test_spawn_roles.sh|FAIL: default"
 )
 
 QUICK=false

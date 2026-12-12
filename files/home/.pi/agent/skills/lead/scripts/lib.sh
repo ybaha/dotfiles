@@ -127,9 +127,12 @@ is_branch_merged_into_base() {
 }
 
 # write_worker_state SLUG TERMINAL WT BASE REPO LEAD LEAD_CWD [GROUP] [NEXT] [LEDGER_PROJECT]
+#                    [BASE_SHA] [BRIEF_PATH] [HEADER_JSON]
+# BASE_SHA/BRIEF_PATH/HEADER_JSON default to null; HEADER_JSON is the brief.py `check` output.
 write_worker_state() {
   local slug="$1" terminal="$2" wt="$3" base="$4" repo="$5" lead="$6" lead_cwd="$7"
   local group="${8:-}" next="${9:-}" ledger_project="${10:-}"
+  local base_sha="${11:-}" brief_path="${12:-}" header_json="${13:-}"
   local dir tmp
   dir="$(state_dir)"
   guard_state_write "${dir}/${slug}.json" || return 1
@@ -138,10 +141,13 @@ write_worker_state() {
   jq -n --arg slug "$slug" --arg terminal "$terminal" --arg wt "$wt" \
     --arg base "$base" --arg repo "$repo" --arg lead "$lead" --arg cwd "$lead_cwd" \
     --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg group "$group" --arg ledger "$ledger_project" \
+    --arg baseSha "$base_sha" --arg brief "$brief_path" --argjson header "${header_json:-null}" \
     --argjson next "$([[ -n "$next" && "$next" != 0 ]] && echo true || echo false)" \
     '{slug:$slug, terminal:$terminal, worktreePath:$wt, base:$base, repoRoot:$repo,
       space:$slug, spawnedAt:$at, lead:{terminal:$lead, cwd:$cwd},
-      group:(if $group == "" then null else $group end), next:$next}
+      group:(if $group == "" then null else $group end), next:$next,
+      baseSha:(if $baseSha == "" then null else $baseSha end),
+      brief:(if $brief == "" then null else $brief end), header:$header}
      + (if $ledger != "" then {ledgerProject:$ledger} else {} end)' >"$tmp"
   mv "$tmp" "${dir}/${slug}.json"
 }

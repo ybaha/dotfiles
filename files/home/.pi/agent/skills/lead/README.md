@@ -9,7 +9,7 @@ wrappers below; nothing outside this skill calls them by path.
 
 ## Commands (`scripts/`, public and stable)
 
-- `spawn.sh` — create a worktree + labeled hc Pi worker, register state, start the watcher (`--dry-run` prints the plan).
+- `spawn.sh` — create a worktree + labeled hc Pi worker, register state, start the watcher (`--dry-run` prints the plan). It validates the brief header, branches from the pinned `base_sha` and sends `W/briefs/<slug>.md`.
 - `prompt.sh` — send one message from a file or `--text` to a running worker.
 - `status.sh` — full open picture for this lead (`--all`), unread inbox (`--inbox [--peek]`), or adopt orphaned workers (`--adopt`).
 - `where.sh` — catch-up view: workers, ledger sections and next actions (thin wrapper for `lib/where.py`).
@@ -30,6 +30,7 @@ wrappers below; nothing outside this skill calls them by path.
 ## Library (`lib/`, python)
 
 - `events.py` — inbox event v1: draft/validate/append (the only inbox writer) and `emit` CLI.
+- `brief.py` — the brief's front matter: `parse`, `validate_for_spawn`, `pin` (base sha), `to_dict`, `glob_match` for `files`, and the `check`/`pin` CLI that `spawn.sh` calls.
 - `ledger.py` — per-project ledger document: flocked atomic JSON, numeric ids, `ls --json` for other tools.
 - `report.py` — worker report CLI behind `report.sh`: detects slug/lead/git counts and writes the done marker.
 - `where.py` — catch-up view behind `where.sh`: workers, ledger, unread events, next actions.
@@ -37,7 +38,7 @@ wrappers below; nothing outside this skill calls them by path.
 
 ## Templates (`templates/`)
 
-- `worker-brief.md` — the brief sent to a worker: context, scope, rules, how to report back.
+- `worker-brief.md` — the brief sent to a worker: front-matter header (`slug`, `files`, `check`, `kind`, …), context, scope, rules, how to report back.
 - `work-order.md` — work-order shape for a slice (`branch`, `files`, `accept`).
 - `review-checklist.md` — lead's review pass before merging a worker's diff.
 - `review-spec.md` — reviewer prompt, spec axis: does the change do exactly its slice.
@@ -47,6 +48,7 @@ wrappers below; nothing outside this skill calls them by path.
 ## Schemas (`schemas/`)
 
 - `inbox-event.v1.json` — the v1 inbox event, shared by `lib/events.py` and `extensions/lead-inbox.ts`.
+- `brief-header.v1.json` — the brief header as `lib/brief.py to_dict` emits it (the shape `spawn.sh` pins and `verify` reads).
 
 ## Other
 
@@ -58,3 +60,5 @@ wrappers below; nothing outside this skill calls them by path.
 - `_isolate.py` — imported first by every python suite: marks the run as a test and points `WORKTREE_WATCHERS_DIR`, `LEDGER_DIR` and the `LEAD_*_DIR` vars at one temp dir.
 - `snapshot_state.py` — writes/compares path+mtime+size of the real `ledger/ plans/ reviews/ lessons/` and `worktree-watchers/*.json`; proves no suite touched them.
 - `test_state_guard.py` — the guard refuses the real state dir from python, `lib.sh` and the `events.py emit` CLI, and permits temp paths.
+- `test_brief.py` — brief header parse/validate/pin, `glob_match`, the schema/field agreement and the `brief.py` CLI.
+- `test_spawn_roles.sh` — dry-run role/model map, header-provided role and group, conflicting flags, invalid-header error.

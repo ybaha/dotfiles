@@ -146,6 +146,22 @@ Accept: `timeout 900 bash L/tests/run.sh`.
 - spec: accept | P2 | test_tell.py:162 | test never has the watcher as the recorded address (the incident) | add that case + refusal when only the watcher is live.
 - spec: accept | P2 | tell.sh:45 | ambiguous name reported as "no live terminal" | say "no unique live terminal".
 
+### S8 test isolation guard
+- std: accept | P1 | lead-inbox.ts assertTestSafe | missing target falls back to resolve() without symlink resolution; python resolves the existing prefix | make TS walk up to the nearest existing ancestor, same as python.
+- std: accept | P2 | ledger.py main | `except OSError` around dispatch turns BrokenPipe into an error | catch StateGuardError only.
+- std+spec: accept | P2 | test_state_guard.py | only events.py emit refusal is tested | one refusal test per call site (ledger.sh, report write_marker, write_worker_state).
+- std: reject | P2 | snapshot_state.py | inbox not snapshotted | deliberate: live watchers append to the real inbox constantly; the guard in events._write_line covers it and is tested. Recorded here as the deviation.
+- std: accept | P2 | test_state_guard.py | a regressed guard would make the test itself write the real inbox | pre-check the guard in-process and skip the subprocess if it would not refuse.
+- std: accept | P2 | lib.sh real_state_root | `eval echo ~user` fallback | use python3 pwd, fail closed.
+- spec: accept | P2 | lib.sh:228 stop_watcher_pid | unguarded rm of pid files | guard it.
+- spec: accept | P2 | run.sh:35 | missing BEFORE snapshot compares against {} | report "no baseline snapshot" instead.
+
+### S3b shared helpers_active
+- spec+std: accept | P2 | watch.py:530 maybe_heuristic_notice | the idle-heuristic helpers branch is untested | add a test that reaches it.
+- spec: accept | P2 | test_hc_watch.py:224 | dropped the "never resumes still gets its exit notice" case | port it with a fresh output file.
+- spec: reject | P2 | test_lead_where.py:352 | edit outside the file list | the lead authorized it in the brief (env restore + move above __main__).
+- std: accept | P2 | watch.py:530,582 | unreadable state → worktreePath '' → premature idle notice | fall back to the worktree path read at startup.
+
 ## Subagent runs
 
 | Model | Runs |

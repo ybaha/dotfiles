@@ -11,6 +11,7 @@ REPO=""
 REPO_NAME=""
 BASE=""
 ROLE="impl"
+ROLE_GIVEN=0
 MODEL=""
 ALLOW_OVERRIDE=0
 DRY_RUN=0
@@ -18,6 +19,7 @@ USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [-
 SETUP=""
 WATCH=1
 GROUP=""
+GROUP_GIVEN=0
 NEXT=""
 
 while [[ $# -gt 0 ]]; do
@@ -27,13 +29,13 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO="${2:?}"; shift 2 ;;
     --repo-name) REPO_NAME="${2:?}"; shift 2 ;;
     --base) BASE="${2:?}"; shift 2 ;;
-    --role) ROLE="${2:?}"; shift 2 ;;
+    --role) ROLE="${2:?}"; ROLE_GIVEN=1; shift 2 ;;
     --model) MODEL="${2:?}"; shift 2 ;;
     --allow-model-override) ALLOW_OVERRIDE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --setup) SETUP="${2:?}"; shift 2 ;;
     --no-watch) WATCH=0; shift ;;
-    --group) GROUP="${2:?}"; shift 2 ;;
+    --group) GROUP="${2:?}"; GROUP_GIVEN=1; shift 2 ;;
     --next) NEXT=1; shift ;;
     --wake) echo "note: --wake is deprecated and ignored; the lead chat auto-wakes (LEAD_AUTOWAKE, /autowake)" >&2; shift ;;
     -h|--help)
@@ -48,6 +50,34 @@ validate_slug "$SLUG"
 [[ -z "$GROUP" ]] || validate_group "$GROUP"
 
 ROLES_FILE="$SCRIPT_DIR/../roles.conf"
+BRIEF_PY="$SCRIPT_DIR/../lib/brief.py"
+[[ -f "$BRIEF" ]] || { echo "brief file not found: $BRIEF" >&2; exit 2; }
+# The header is the contract: it is validated before any side effect (no worktree, no terminal).
+HEADER_JSON="$(python3 "$BRIEF_PY" check "$BRIEF" --slug "$SLUG" --roles "$ROLES_FILE")" || exit 2
+HEADER_ROLE=""
+HEADER_GROUP=""
+if [[ "$HEADER_JSON" == null ]]; then
+  echo "note: brief has no header; verify will only check commits and a clean tree" >&2
+else
+  HEADER_ROLE="$(jq -r '.role // ""' <<<"$HEADER_JSON")"
+  HEADER_GROUP="$(jq -r '.group // ""' <<<"$HEADER_JSON")"
+fi
+if [[ "$ROLE_GIVEN" == 0 && -n "$HEADER_ROLE" ]]; then
+  ROLE="$HEADER_ROLE"
+fi
+if [[ "$GROUP_GIVEN" == 0 && -n "$HEADER_GROUP" ]]; then
+  GROUP="$HEADER_GROUP"
+fi
+if [[ "$ROLE_GIVEN" == 1 && -n "$HEADER_ROLE" && "$HEADER_ROLE" != "$ROLE" ]]; then
+  echo "error: --role $ROLE conflicts with the brief header role $HEADER_ROLE; drop one" >&2
+  exit 2
+fi
+if [[ "$GROUP_GIVEN" == 1 && -n "$HEADER_GROUP" && "$HEADER_GROUP" != "$GROUP" ]]; then
+  echo "error: --group $GROUP conflicts with the brief header group $HEADER_GROUP; drop one" >&2
+  exit 2
+fi
+[[ -z "$GROUP" ]] || validate_group "$GROUP"
+
 ROLE_MODEL="$("$SCRIPT_DIR/pick-model.sh" "$ROLE")" || exit 2  # quota-aware: OpenCode Go roles fall back to Sonnet when nearly used up
 if [[ -n "$MODEL" ]]; then
   [[ "$ALLOW_OVERRIDE" == 1 ]] || { echo "--model requires --allow-model-override; use --role (roles.conf)" >&2; exit 2; }
@@ -55,7 +85,6 @@ if [[ -n "$MODEL" ]]; then
 else
   MODEL="$ROLE_MODEL"
 fi
-[[ -f "$BRIEF" ]] || { echo "brief file not found: $BRIEF" >&2; exit 2; }
 
 if [[ -z "$REPO" ]]; then
   REPO="$(git rev-parse --show-toplevel)"
@@ -68,6 +97,10 @@ for dependency in hc jq python3; do
   command -v "$dependency" >/dev/null || { echo "missing dependency: $dependency" >&2; exit 1; }
 done
 [[ -n "$BASE" ]] || { echo "detached HEAD: supply --base" >&2; exit 1; }
+BASE_SHA="$(git -C "$REPO" rev-parse --verify "${BASE}^{commit}" 2>/dev/null)" || {
+  echo "error: base '${BASE}' is not a commit in ${REPO}; pass --base with the branch, tag or sha to fork from" >&2
+  exit 1
+}
 PI_BIN="$(command -v pi)" || { echo "pi missing from caller PATH" >&2; exit 1; }
 
 if branch_worktree_exists "$REPO" "$SLUG"; then
@@ -107,13 +140,25 @@ if [[ "$DRY_RUN" == 1 ]]; then
   echo "path=${WT_PATH}"
   echo "branch=worktree/${SLUG}"
   echo "base=${BASE}"
+  echo "base_sha=${BASE_SHA}"
+  if [[ "$HEADER_JSON" == null ]]; then echo "header=none"; else echo "header=ok"; fi
   echo "group=${GROUP:-solo}${NEXT:+ (next)}"
   exit 0
 fi
 
 # Existing ~/.herdr/worktrees directories are user data: never replace them.
 [[ ! -e "$WT_PATH" ]] || { echo "worktree path already exists: $WT_PATH" >&2; exit 1; }
-git -C "$REPO" worktree add -b "worktree/${SLUG}" "$WT_PATH" "$BASE"
+# The pinned brief is what the worker reads: base fixed to the sha it was branched from.
+BRIEF_DIR="$(state_dir)/briefs"
+guard_state_write "$BRIEF_DIR" || exit 1
+mkdir -p "$BRIEF_DIR"
+chmod 700 "$BRIEF_DIR" 2>/dev/null || true
+PINNED_BRIEF="$BRIEF_DIR/${SLUG}.md"
+python3 "$BRIEF_PY" pin "$BRIEF" --base "$BASE_SHA" --out "$PINNED_BRIEF" >/dev/null || {
+  echo "error: could not pin the brief to ${PINNED_BRIEF}" >&2
+  exit 1
+}
+git -C "$REPO" worktree add -b "worktree/${SLUG}" "$WT_PATH" "$BASE_SHA"
 WORKSPACE_ID="$SLUG"
 
 SETUP_LOG_DIR="$HOME/.pi/agent/state/worktree-setup"
@@ -148,7 +193,7 @@ CREATE_OUT="$(hc run --bg --no-parent --name "$SLUG" --cwd "$WT_PATH" \
   --label "ovis.workspace=$SLUG" --label "ovis.tab=worker" --label "ovis.pane=$SLUG" \
   --label "dotfiles.worker=$SLUG" "$LAUNCH")"
 TERMINAL="$(jq -er '.address' <<<"$CREATE_OUT")"
-write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD" "$GROUP" "$NEXT" "$LEDGER_PROJECT_NAME"
+write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD" "$GROUP" "$NEXT" "$LEDGER_PROJECT_NAME" "$BASE_SHA" "$PINNED_BRIEF" "$HEADER_JSON"
 # Ledger stays true without the lead remembering: report.sh done|failed and close.sh resolve this item.
 if [[ -n "$LEDGER_PROJECT_NAME" && -f "${LEDGER_DIR:-$HOME/.pi/agent/state/ledger}/${LEDGER_PROJECT_NAME}.json" ]]; then
   "$SCRIPT_DIR/ledger.sh" --project "$LEDGER_PROJECT_NAME" add running \
@@ -181,7 +226,7 @@ else
 fi
 
 PROMPT_RC=0
-if ! "$SCRIPT_DIR/prompt.sh" "$SLUG" --file "$BRIEF"; then
+if ! "$SCRIPT_DIR/prompt.sh" "$SLUG" --file "$PINNED_BRIEF"; then
   echo "WARN: prompt failed; inspect hc read ${TERMINAL} before retrying" >&2
   PROMPT_RC=1
 fi

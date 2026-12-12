@@ -1,3 +1,14 @@
+---
+slug: <kebab-slug>
+base: ""            # filled and pinned by spawn.sh
+files: [<glob>, <glob>]   # every path you may change; verify.sh rejects others
+check: "<one command that proves it works>"
+blocked_by: []
+group: ""
+role: impl
+kind: code          # research = no commits expected
+---
+
 ## Context (from lead session)
 
 - Repo: `<repo-root>`
@@ -27,6 +38,8 @@ Follow `~/.pi/agent/AGENTS.md` and this repo’s `AGENTS.md`. No secrets in prom
 - Never run a dev server/watcher/long process in the foreground: background it with `timeout` and a log file; stop only what you started.
 - Wrap any command that can exceed 2 min in `timeout`; if one blocks >10 min, interrupt it and report.
 - Never `pkill`/`killall` by name; kill only PIDs you started.
+- Bug tasks: first run one command that reproduces the failure and paste its output; the fix is done when that command passes.
+- Do not spawn your own sub-workers, worktrees or reviewer agents; only the lead does.
 - Use only the ports from your brief.
 - Never end a turn with plain text while work remains: call a tool or run `report.sh` (below).
 - Commit WIP before long/risky steps and before ending.
@@ -50,6 +63,8 @@ Recommended next step: …
 ```
 
 ## Tell the lead (last action)
+
+`report.sh done` triggers `verify.sh` automatically: it checks commits ahead, a clean tree, changed files ⊆ `files`, and runs `check`. Run `check` yourself first — a failing verify is reported back as failed.
 
 - `~/.pi/agent/skills/lead/scripts/report.sh done "one-line summary"`
 - `~/.pi/agent/skills/lead/scripts/report.sh need "question?" --rec "your answer" [--opt A --opt B] [--only-you]`, then end your turn and wait
