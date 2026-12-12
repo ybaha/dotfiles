@@ -5,122 +5,68 @@ description: Run one lead session that spawns and reviews labeled hc worktree wo
 
 # Lead (worktree workers)
 
-One Pi session plans work, spawns isolated worktree workers, reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts: `~/.pi/agent/skills/lead/scripts/{spawn.sh,prompt.sh,status.sh,where.sh,ledger.sh,stop.sh,watch.sh,close.sh,report.sh,watch-gc.sh}` (`watch.py` is the watcher and stays in `scripts/`; `lib/` holds the python modules: `events.py` the typed inbox writer, plus `ledger.py`, `report.py`, `where.py`). `tests/run.sh` runs all tests and `README.md` is the file map. `/status` = full open picture; `/inbox` = unread worker events only (`status.sh --inbox [--peek]`).
+One Pi session plans work, spawns isolated worktree workers, verifies and reviews their diffs, merges, and closes terminals. Read `hc --skill` first. A new visible workspace needs an explicit worktree/worker request; routine helpers stay as Pi background subagents. Scripts live in `~/.pi/agent/skills/lead/scripts/` (`README.md` = one line per file; `tests/run.sh` runs every test). Reference for events, wake and state: `docs/agent-stack/LEAD.md` in dotfiles.
 
 ## 1. Role
 
-You manage; you do not write product code in the base repo worktree. One writer per worktree. Each worker may delegate edits to `worker` (Composer) or `worker-oc` (OpenCode Go) subagents inside its own tree.
+You manage, verify and judge; you do not write product code in the base worktree. One writer per worktree. A worker may use edit subagents inside its own tree, but never spawns worktree workers or reviewer agents of its own.
 
 ## 2. Plan
 
-- One bounded deliverable → one work order from `templates/work-order.md`: background and evidence, locked decisions, exact files/lines, out of scope, how to work, verify, constraints, local running/ports, done-when, report format.
-- Commit the work order under the target repo’s `docs/.../work-orders/` (often inside the worker’s tree after spawn).
-- Parallel workers only when file sets do not overlap; give distinct ports per worker.
-
-## Session hygiene
-
-- Keep a `STATUS.md` (from `templates/STATUS.md`) updated at every merge.
-- Compact around 150k tokens.
-- Start a fresh lead for a new phase and read `STATUS.md` first.
-
-## Ledger and /status
-
-- No decision question goes to the founder without `ledger.sh add need "..." --rec "..." --unblocks "..."` first. In chat show only NEW items, numbered with their ledger ids, each with the recommended answer in brackets, then the line: `Reply like: ok 1 3, park 2, defaults for the rest`. On the founder's reply run `ledger.sh reply "<their words>"`.
-- Ask ONLY for: spending money or quota beyond the plan, public statements/publishing, production changes or deploys, irreversible or destructive actions, credentials/access, personal-data decisions, tasks only the founder can do (`only-you`). Everything else: the lead decides, records `ledger.sh add decided "..."` with a one-line undo note, and moves on.
-- At the start of each lead reply after a long gap, or when asked "where are we", use `where.sh` output (`/status`), not memory.
-- Worker `running`/`need` items are kept by the scripts (`spawn.sh`, `report.sh`, `close.sh`); mark advisors yourself. Park with a revive condition (`ledger.sh park ID --revive "..."`) instead of dropping.
-
-```bash
-ledger.sh [--project P] ls|add|answer|park|undo|done|reopen|reply|render
-where.sh [--project P]   # /status — all open work
-status.sh --inbox        # /inbox — unread worker events only
-```
-
-Footer (lead TUI): `N need you · N running · N ready` (zeros omitted; ledger open `need`/`only-you` count toward need you).
+- Read `~/.pi/agent/state/lessons/<project>.md` first (`lessons.sh show`). A lesson that shows up twice becomes a check, a script or a brief rule, not another line of text.
+- Look facts up yourself (code, git, docs, quota). Ask the founder only real choices, in **numbered rounds**: each question has a recommended answer, so "yes" accepts them all. Record each with `ledger.sh add need "…" --rec "…"` first.
+- One bounded deliverable → one brief from `templates/worker-brief.md`. Its front matter is the contract: `slug`, `files` (globs the worker may touch), `check` (one command that proves it), `blocked_by`, `group`, `role`, `kind` (`code` | `research`). `spawn.sh` validates it and pins `base` to a SHA. Bug tasks start with one command that reproduces the failure.
+- Several slices: a plan with dependencies. `plan.sh add <plan> --slug S --brief F [--blocked-by a,b] [--group G] [--role R] [--merge-required]`, then `plan.sh next <plan>` starts every task whose dependencies are verified (idempotent; it passes `--group`/`--next`). `plan.sh ls [<plan>]`, `plan.sh done <plan> <slug>` (manual).
+- Parallel workers only when `files` do not overlap; distinct ports per worker.
 
 ## 3. Spawn
 
 ```bash
-~/.pi/agent/skills/lead/scripts/spawn.sh \
-  --slug <kebab≤16> --brief <file> \
-  [--repo <root>] [--repo-name <name>] [--base <branch>] \
-  [--role impl|impl-sonnet|complex|review|mech]  # default impl; table in roles.conf \
-  [--model <id> --allow-model-override]  # exception only; prints a warning \
-  [--group <name> [--next]]  # parallel phase; --next = wake me when this one finishes \
-  [--setup "cmd"] [--no-watch] [--dry-run]
+spawn.sh --slug <kebab≤16> --brief <file> [--repo <root>] [--base <branch>] \
+  [--role impl|impl-sonnet|complex|review|mech] [--group <name> [--next]] [--no-watch] [--dry-run]
 ```
 
-Roles (`roles.conf`, resolved by `scripts/pick-model.sh`): `impl` DeepSeek V4.1 Flash high on OpenCode Go (default; flat subscription, so use it first), `impl-sonnet` Sonnet high, `complex` Opus high, `review` Sonnet high, `mech` MiniMax M3.1 Flash medium, `oc` = `impl`. When OpenCode Go is below 15% left (5h or 7d), `impl` falls back to Sonnet with a note. Pick `impl-sonnet` up front for subtle UI/UX, security, data migrations, unclear specs, or when a DeepSeek attempt already failed review; `complex` for architecture. Every `impl` result gets a Sonnet review. `--dry-run` prints the resolved role/model/path/branch and creates nothing.
-
-`--repo-name` defaults to the repo basename; generic names like `src` use the parent directory. Setup output goes to `~/.pi/agent/state/worktree-setup/<slug>.log` and is never printed.
-
-Build the brief from `templates/worker-brief.md`. If `<repo>/.herdr/worktree-setup.sh` exists, `spawn.sh` runs it in the new worktree (copy env, install deps, etc.) — never log env contents.
-
-Pick the model by `--role`, not `--model`. `delegate` and `scout` subagent frontmatter pins still win — check `/agents`.
+Roles come from `roles.conf` via `pick-model.sh` (`impl` = DeepSeek on OpenCode Go, falls back to Sonnet under 15 % quota; `impl-sonnet` for subtle UI/security/migrations or after DeepSeek failed review; `complex` = Opus for architecture). Header `role`/`group` apply when the flag is absent; a conflicting flag is an error. `--model X --allow-model-override` is the exception. `<repo>/.herdr/worktree-setup.sh` runs in the new worktree (log in `state/worktree-setup/`, never printed).
 
 ## 4. Wait (auto-wake)
 
-Pass `--no-watch` for conversational or founder-driven terminals (chat, advisor, direct demo chats). Attach a watcher later with `watch.sh <slug> --lead $HC_TERMINAL_ID` only for lead-owned implementation workers.
+Do not poll, sleep-loop or promise to "bring the result": after spawning, yield. Workers end with one `report.sh done|need|failed "…"`. A `done` starts `verify.sh` in the background. `lead-inbox.ts` wakes you with **one hidden message** when it matters: a `need`, `failed` (including `verify: …` failures), `stalled`, unexpected `exited`, a solo or `--next` done, the done that completes a group, the last worker finishing, and once more for a done you left unreviewed for 15 min. With a plan, the wake says how many tasks are ready: run `plan.sh next <plan>`. `/autowake off|on` or `LEAD_AUTOWAKE=0` switch it off.
 
-Otherwise: do not poll, sleep-loop or promise to "bring the result". After spawning, yield. Workers end with exactly one `report.sh done|need|failed "…"` (typed v1 event, see `docs/agent-stack/LEAD.md`); watcher `lw-<slug>` adds `idle`/`stalled`/`failed`/`exited`. Nothing is typed into your chat. Instead `lead-inbox.ts` wakes you with **one hidden message** only when it matters: a `need`, `failed`, `stalled` or unexpected `exited`; a solo or `--next` worker's `done`; the `done` that completes a `--group`; or the last running worker finishing. Mid-group dones, progress and idle never wake. It waits until you are idle and the founder has not typed for 90 s, coalesces bursts (60 s, 20 s for need/failed), keeps ≥ 3 min between wakes and ≤ 8 per hour.
+Footer: `N need you · N running · N ready · N unverified` — **ready means verified**.
 
-- **On a wake:** follow its digest: review finished workers (`hc read --lines 80 <terminal>`, diff), answer `need` items yourself when reversible (`prompt.sh <slug> --text "…"` + `ledger.sh add decided`), and ask the founder only for only-you items. Then continue your plan.
-- **Group a phase:** `spawn.sh --group api-phase` for parallel workers whose results you integrate together; add `--next` to the one whose result unblocks your next step.
-- **Where things show up** — footer `N need you · N running · N ready`; `/status` (`where.sh`); `/inbox` (`status.sh --inbox`, marks seen; `--peek` does not); the feed tab `feed-<lead>`; Telegram/desktop for `blocked`, `error`, unexpected `exited` (`remind notify`, ≤ 1 per worker per 30 min); a hidden one-line note on each founder message.
-- **Stall watchdog** — `working` (or idle without a report, even with a clean tree) and no commit/file/status change for `LEAD_STALL_MIN` (25) min → `stalled`; if the turn ended, ONE nudge to the worker per episode. Never nudges working/blocked terminals or a worker waiting on its `need`.
-- **Off switch** — `/autowake off|on` (per lead) or `LEAD_AUTOWAKE=0`. `--wake` is a deprecated no-op.
-- Lead restarted (new `$HC_TERMINAL_ID`)? The extension adopts this cwd's workers whose old lead chat is gone (`status.sh --adopt`, never from a live lead) and catches up on the last 30 min with one wake; `/reload` loses nothing. For a worker from another cwd or started by hand: `watch.sh <slug> --lead $HC_TERMINAL_ID`.
-- `watch-gc.sh [--kill]` lists stale watchers and orphan inbox files; watchers exit when the worker is gone, after `close.sh`, or after `LEAD_WATCH_TTL_SEC` (12h). `hc wait <terminal>` only for an immediate dependency.
+## 5. Verify, review, fix
 
-## 5. Review
-
-Follow `templates/review-checklist.md`. Send corrections via:
-
-```bash
-~/.pi/agent/skills/lead/scripts/prompt.sh <slug> (--file f | --text "msg")
-```
-
-`spawn.sh` uses `git worktree add` (honoring `--base`) then `hc run --bg --no-parent` with herdr/ovis grouping labels. It preserves the caller-resolved Pi bin in PATH, records the returned terminal address, waits for readiness (up to three `hc wait`s), checks observed Pi status, starts the watcher, then calls `prompt.sh`. This submits once via `hc send`; it never forces blocked dialogs or automatically resends uncertain input. Inspect `hc read` before retrying.
+1. **Verify** (automatic on done, or `verify.sh <slug>`): commits ahead of the pinned base (none for `research`), clean tree, every changed file inside `files`, `check` passes under a timeout. A failure is a `failed` event. Never review or merge an unverified slice.
+2. **Review on two axes**: `review-pack.sh <slug>` writes ONE file (brief, base, log, stat, capped diff, verify result) under `state/reviews/<slug>/pack-<n>.md`. Run two `reviewer-sonnet` subagents in parallel with `templates/review-spec.md` and `templates/review-standards.md` and that pack only. For every finding append one line to `state/reviews/<slug>/verdict.md`: `- accept|reject | P1 | file:line | finding | reason`.
+3. **Fix loop** with the accepted findings in a file: `fix.sh <slug> <findings>`. Rounds 1–2 go to the same worker, round 3 respawns it on `impl-sonnet`, round 4 on `complex`, then it is parked (ledger `need`, `failed` event): revert or re-scope. Each round re-runs verify on done and reviews only the fix diff (`review-pack.sh` starts at the round's head).
+4. **Message a worker only with `tell.sh <slug> "…"`** (or `--file`). Never `hc send` a worker directly: `tell.sh` resolves the worker's Pi terminal and refuses watchers and non-Pi terminals.
+5. After a verified slice: add at most one line with `lessons.sh add <slug> "…"`.
 
 ## 6. Integrate
 
-**Pre-merge ownership gate:** `git diff --name-only <base>...worktree/<slug>` must match the brief's assigned files; stop and ask on anything outside ownership. After merge, diff against the integration base and confirm no other lane's work was reverted (past merges deleted other lanes' specs/files).
+Pre-merge gate: verified, reviewed, and `git diff --name-only <base>...worktree/<slug>` inside the brief's `files`. Merge with `git merge --no-ff` into the local base, rerun the full checks on the combined code, and confirm no other lane's work was reverted. Ask before push or deploy.
 
-Merge `worktree/<slug>` into base with `git merge --no-ff`. Rerun full checks and production build on combined code. Ask the user before push or deploy. Watch web/API deploy compatibility when services ship separately.
+## 7. Ledger and /status
 
-Worker final reports: **verified / failed / skipped / environment-dependent**, with exact commands and base branch.
+- Ask ONLY for: money or quota beyond the plan, publishing, production changes or deploys, irreversible actions, credentials/access, personal data, founder-only tasks (`only-you`). Everything else: decide, `ledger.sh add decided "…"` with an undo note, move on.
+- Show only NEW ledger items, numbered with their ids and the recommended answer, then `Reply like: ok 1 3, park 2, defaults for the rest`; apply the reply with `ledger.sh reply "<their words>"`.
+- After a gap or "where are we": `where.sh` (`/status`), not memory. It splits **verified, waiting for merge** from **done, unverified**, shows ages, plan progress, parked fix loops, and suggests `/skill:close-all` for merged and clean workers. `/inbox` = `status.sh --inbox`.
+- Keep `STATUS.md` (from `templates/STATUS.md`) at every merge; compact around 150k tokens; start a fresh lead per phase.
 
-## 7. Stop and close
+## 8. Stop and close
 
-Interrupt: `stop.sh <slug> [--grace S]` (wait, then tell the lead to `close.sh` or kill). `status.sh` flags **LONG-RUNNING** when elapsed minutes exceed `LEAD_MAX_WORK_MINUTES` (default 90). If a worker ignores `stop.sh`, close its terminal; before spawning a replacement, check whether the branch is already merged.
+`stop.sh <slug> [--grace S]` interrupts; `close.sh <slug> [--force] [--remove-worktree]` refuses unmerged or dirty work unless `--force`, checks terminal ownership, and keeps the branch (and the folder unless merged + clean with `--remove-worktree`). Before respawning by hand, check whether the branch is already merged.
 
-```bash
-~/.pi/agent/skills/lead/scripts/close.sh <slug> [--force]
-```
+## 9. Gotchas
 
-Refuses an unmerged branch or dirty worktree unless `--force`, and always verifies terminal cwd and `dotfiles.worker` ownership. It uses `hc kill` then `hc rm` only for that explicitly approved terminal. It removes registration but retains the worktree and branch: deletion/moving of existing `~/.herdr/worktrees` directories is not authorized. `--force` does not bypass ownership or authorize filesystem deletion.
-
-## 8. Gotchas
-
-- On setup/start/readiness failure, worktree/state may remain. Inspect before retrying; do not automatically delete branches/directories.
-- The watcher is `lw-<slug>` (hc) running `watch.py`; it records `~/.pi/agent/state/worktree-watchers/watch-pid/<slug>.pid`. Stop it with `close.sh` or `watch-gc.sh --kill`, never `pkill`/`killall`. Restart watchers after script updates so they load new code (`close.sh` stops one by PID; `watch.sh <slug>` starts it again; old watchers write legacy lines, which never wake).
-- Inbox state lives under the watcher state dir (`inbox/` incl. `_rejected.jsonl`, `inbox-seen/`, `status/`, `notified/`, `lead-wake/`); `close.sh` and `watch-gc.sh --kill` remove only a slug's own files. `inbox-seen` cursors are line counts per lead terminal (`$HC_TERMINAL_ID`).
-- `hc ls` shows no labels; scripts verify ownership with `hc get`. hc addresses are base 36 (`t3s`), which the scripts accept.
-- `prompt.sh` sends without `--if`, so it works on a `done` terminal; `hc send --if` accepts only `idle|working`, so `--if idle` fails with `status_mismatch` on `done`. `turn` in `hc get` counts finished turns, so it stays 0 during the first one.
-- `delegate` / `scout` ignore caller `model`; frontmatter pins win — check `/agents`.
-- `HC_TERMINAL_ID` is an hc address, not a legacy pane ID. Old state files cannot safely target hc; migrate them manually. After an hc Pi restart, scripts resolve the preserved unique worker name to its new address and recheck ownership; read-only lead listing can fall back to cwd.
-- Do not poll workers with recurring subagents or `stuck-check.sh` loops. Each run wakes the lead and fills its chat (a postmixr lead ran one every 30 min, 83 times). The watcher's stall nudge and `status.sh --inbox` replace it; `schedulingEnabled` is false in `subagents.json`.
-- Shared services and ports belong to other projects — never stop them.
-- No secrets in briefs or work orders.
-- One writer per worktree; ask before push/deploy.
-
-## Templates
-
-- `templates/work-order.md`
-- `templates/worker-brief.md`
-- `templates/review-checklist.md`
+- The watcher `lw-<slug>` is a hidden background process (no tab). Typing into it does nothing except raise a `failed` event that tells you to use `tell.sh`.
+- Restart watchers after script updates (`close.sh` stops one by PID; `watch.sh <slug>` starts it). Never `pkill`/`killall`; `watch-gc.sh [--kill]` for stale ones.
+- `prompt.sh` is a shim for `tell.sh`. hc addresses are base 36 (`t3s`); `hc ls` shows no labels, scripts check ownership with `hc get`.
+- Lead restarted? The extension adopts this cwd's workers whose old lead is gone and catches up 30 min; for other workers `watch.sh <slug> --lead $HC_TERMINAL_ID`.
+- No recurring polling subagents or `stuck-check.sh` loops; the watcher's stall nudge replaces them.
+- Tests: `tests/run.sh` (one-shot, timeouts). Every suite sets `PI_LEAD_TEST=1` and temp state dirs; the libs refuse to write the real `~/.pi/agent/state` in a test run.
+- No secrets in briefs or work orders; shared services and ports belong to other projects.
 
 ## See also
 
-- `/skill:worktree` — single worktree from the current session
-- `docs/agent-stack/HC.md` in dotfiles — terminal/label model and migration mapping
+`templates/` (brief, work order, review prompts, checklist), `/skill:worktree`, `/skill:fsd`, `/skill:close-all`, `docs/agent-stack/HC.md`.
