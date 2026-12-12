@@ -37,6 +37,10 @@ MINUTE = 60
 HOUR = 60 * MINUTE
 DAY = 24 * HOUR
 VERIFY_PART = {"running": "verifying", "none": "not verified", "stale": "stale verify"}
+SECTION_ENTRY_MAX = 6
+GIT_TIMEOUT = 10
+WORKER_HINT = "where.sh --max-lines 40"
+LEDGER_HINT = "ledger.sh render"
 
 
 def die(msg: str) -> None:
@@ -114,6 +118,31 @@ def entry_line(slug: str, parts: list[str], age: str) -> str:
     return f"{slug} ({join_by(', ', parts)})"
 
 
+def section_line(header: str, entries: list[str]) -> str:
+    """One section on one line: at most six entries, then ``, +N more``."""
+    if len(entries) <= SECTION_ENTRY_MAX:
+        return f"{header}: {join_by(', ', entries)}"
+    shown = join_by(", ", entries[:SECTION_ENTRY_MAX])
+    return f"{header}: {shown}, +{len(entries) - SECTION_ENTRY_MAX} more"
+
+
+def finished_entry(
+    root: Path, slug: str, head: str, ahead: int, dirty: int, age: str
+) -> tuple[bool, str]:
+    """(verified?, entry) for a worker with a done marker and a branch that is not merged.
+
+    An unknown branch head cannot be verified: ``verify.status`` would compare against nothing,
+    so the worker is reported unverified and says why instead.
+    """
+    if not head:
+        return False, entry_line(slug, ["head unknown"], age)
+    vstatus = verify.status(root, slug, head)
+    if vstatus == "verified":
+        parts = [f"{ahead} ahead"] + (["dirty"] if dirty else [])
+        return True, entry_line(slug, parts, age)
+    return False, entry_line(slug, [verify_part(root, slug, vstatus)], age)
+
+
 def verify_part(root: Path, slug: str, vstatus: str) -> str:
     """The one word that says why a finished worker does not count as verified."""
     if vstatus == "failed":
@@ -125,11 +154,8 @@ def verify_part(root: Path, slug: str, vstatus: str) -> str:
 
 
 def format_plan_line(name: str, counts: dict[str, int]) -> str:
-    total = counts["total"]
-    if total and counts["verified"] == total:
-        return f"PLAN {name}: complete ({total}/{total})"
-    parts = [f"{counts['verified']}/{total} verified"]
-    for key in ("running", "ready", "blocked"):
+    parts = [f"{counts['verified']}/{counts['total']} verified"]
+    for key in ("running", "ready", "blocked", "failed"):
         if counts[key]:
             parts.append(f"{counts[key]} {key}")
     line = f"PLAN {name}: {join_by(', ', parts)}"
@@ -138,20 +164,56 @@ def format_plan_line(name: str, counts: dict[str, int]) -> str:
     return line
 
 
-def plan_lines(project: str, root: Path) -> list[str]:
-    """One line per plan of this project; statuses are recomputed in memory, never saved."""
+def plan_is_complete(counts: dict[str, int]) -> bool:
+    """A plan with nothing left to do stays silent, so the view can still say nothing open."""
+    return counts["verified"] == counts["total"]
+
+
+def unreadable_plan_line(filename: str, err: object) -> str:
+    """One line for a plan file that will not load; the reason is one clipped line."""
+    reason = str(err).strip().splitlines()
+    return f"PLAN {filename}: unreadable ({trim(reason[0] if reason else 'unknown', 60)}); check with plan.sh ls"
+
+
+def load_plans(project: str) -> tuple[list["plan.Plan"], list[str]]:
+    """This project's plans and one ``unreadable`` line per broken plan file."""
     try:
         directory = plan.plans_dir() / plan.project_dir(project)
     except plan.UsageError:
-        return []
-    lines: list[str] = []
-    for path in sorted(directory.glob("*.json")):
+        return [], []
+    try:
+        paths = sorted(directory.glob("*.json"))
+    except OSError:
+        return [], []
+    loaded: list["plan.Plan"] = []
+    unreadable: list[str] = []
+    for path in paths:
         try:
-            loaded = plan.refresh(plan.load(path), root)
-        except (plan.PlanError, OSError):
-            lines.append(f"PLAN {path.name}: unreadable")
+            loaded.append(plan.load(path))
+        except (plan.PlanError, OSError) as err:
+            unreadable.append(unreadable_plan_line(path.name, err))
+    return loaded, unreadable
+
+
+def plan_lines(
+    plans: list["plan.Plan"], unreadable: list[str], root: Path, heads: dict, cache: "RepoBranchCache"
+) -> list[str]:
+    """One line per plan of this project from the batched git lookups; nothing is ever saved."""
+    lines = list(unreadable)
+    for target in plans:
+        repo, base = str(Path(target.repo)), target.base
+
+        def head_of(slug: str, repo: str = repo) -> str | None:
+            return heads.get((repo, slug)) or None
+
+        def merged_of(slug: str, repo: str = repo, base: str = base) -> bool:
+            return cache.branch_merged(repo, base, slug)
+
+        refreshed = plan.refresh(target, root, head_of=head_of, merged_of=merged_of)
+        counts = plan.summary(refreshed)
+        if plan_is_complete(counts):
             continue
-        lines.append(format_plan_line(loaded.name, plan.summary(loaded)))
+        lines.append(format_plan_line(target.name, counts))
     return lines
 
 
@@ -366,7 +428,7 @@ def allocate_section_caps(max_lines: int, has_stale: bool) -> dict[str, int]:
     return caps
 
 
-def cap_section(header: str, entries: list[str], cap: int) -> tuple[list[str], int]:
+def cap_section(header: str, entries: list[str], cap: int, hint: str) -> tuple[list[str], int]:
     if not entries or cap <= 0:
         return [], len(entries)
     if len(entries) <= cap:
@@ -376,28 +438,30 @@ def cap_section(header: str, entries: list[str], cap: int) -> tuple[list[str], i
     show = entries[: cap - 1]
     hidden = len(entries) - len(show)
     if not show:
-        return [f"{header}: +{hidden} more (ledger.sh render)"], hidden
+        return [f"{header}: +{hidden} more ({hint})"], hidden
     lines = [f"{header}: {show[0]}"]
     lines.extend(f"  {e}" for e in show[1:])
-    lines.append(f"  +{hidden} more (ledger.sh render)")
+    lines.append(f"  +{hidden} more ({hint})")
     return lines, hidden
 
 
-def render_ready_pair(verified: list[str], merged_line: str, unverified: list[str], cap: int) -> tuple[list[str], int]:
-    """The two sections that replaced READY TO SHIP: verified first, so it keeps its lines."""
+def render_ready_pair(verified: list[str], unverified: list[str], cap: int) -> tuple[list[str], int]:
+    """VERIFIED and DONE, UNVERIFIED: one line each, together within the old READY cap.
+
+    Verified goes first so it keeps the last line; a section that does not fit is counted into
+    the one overflow note at the end of the view instead of getting a note of its own.
+    """
     lines: list[str] = []
     hidden = 0
-    if verified:
-        entries = verified + ([merged_line] if merged_line else [])
-        block, lost = cap_section(VERIFIED_HEADER, entries, cap)
-        lines.extend(block)
-        hidden += lost
-    elif merged_line:
-        lines.append(merged_line)
-    if unverified:
-        block, lost = cap_section(UNVERIFIED_HEADER, unverified, cap)
-        lines.extend(block)
-        hidden += lost
+    budget = cap
+    for header, entries in ((VERIFIED_HEADER, verified), (UNVERIFIED_HEADER, unverified)):
+        if not entries:
+            continue
+        if budget > 0:
+            lines.append(section_line(header, entries))
+            budget -= 1
+        else:
+            hidden += len(entries)
     return lines, hidden
 
 
@@ -552,6 +616,23 @@ def branch_head_sha(repo: str, wt: str, base: str, slug: str, cache: RepoBranchC
     return ""
 
 
+def plan_branch_head(repo: str, slug: str) -> str:
+    """Tip of ``worktree/<slug>`` for a plan task; "" when the branch is gone."""
+    if not repo or not Path(repo).is_dir():
+        return ""
+    try:
+        out = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"refs/heads/worktree/{slug}"],
+            capture_output=True,
+            text=True,
+            env=GIT_ENV,
+            timeout=GIT_TIMEOUT,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
 def worktree_dirty(wt: str) -> bool:
     if not wt or not Path(wt).is_dir():
         return False
@@ -659,6 +740,7 @@ def main() -> None:
 
     root = state_dir()
     cache = RepoBranchCache()
+    plans, unreadable_plans = load_plans(proj)
     worker_rows: list[dict] = []
     git_jobs: list[dict] = []
 
@@ -737,6 +819,7 @@ def main() -> None:
                 )
 
     ahead_dirty: dict[str, tuple[int, int, str]] = {}
+    plan_heads: dict[tuple[str, str], str] = {}
 
     def _git_task(job: dict) -> tuple[str, int, int, str]:
         row = job["row"]
@@ -748,12 +831,35 @@ def main() -> None:
             h = branch_head_sha(row["repo"], row["wt"], row["base"], slug, cache)
         return slug, a, d, h
 
-    if git_jobs:
+    def _plan_head_task(repo: str, slug: str) -> tuple[tuple[str, str], str]:
+        return (repo, slug), plan_branch_head(repo, slug)
+
+    # Plan tasks need the same two lookups per task that workers batch here: the branch tip and
+    # ``worktree/*`` merged into the base. Both run in this pool, so plan lines cost no git call
+    # on the main thread and no per-task ``merge-base --is-ancestor`` at all.
+    plan_head_jobs: list[tuple[str, str]] = []
+    plan_cache_jobs: list[tuple[str, str]] = []
+    for target in plans:
+        repo, base = str(Path(target.repo)), target.base
+        if (repo, base) not in plan_cache_jobs:
+            plan_cache_jobs.append((repo, base))
+        for task in target.tasks:
+            if (repo, task.slug) not in plan_head_jobs:
+                plan_head_jobs.append((repo, task.slug))
+
+    if git_jobs or plan_head_jobs or plan_cache_jobs:
         with ThreadPoolExecutor(max_workers=8) as ex:
-            futs = [ex.submit(_git_task, j) for j in git_jobs]
-            for fut in as_completed(futs):
+            worker_futs = [ex.submit(_git_task, j) for j in git_jobs]
+            head_futs = [ex.submit(_plan_head_task, repo, slug) for repo, slug in plan_head_jobs]
+            cache_futs = [ex.submit(cache.load, repo, base) for repo, base in plan_cache_jobs]
+            for fut in as_completed(worker_futs):
                 slug, a, d, h = fut.result()
                 ahead_dirty[slug] = (a, d, h)
+            for fut in as_completed(head_futs):
+                key, sha = fut.result()
+                plan_heads[key] = sha
+            for fut in as_completed(cache_futs):
+                fut.result()
 
     now = time.time()
 
@@ -787,12 +893,10 @@ def main() -> None:
         if has_done and not merged and has_branch and ahead > 0:
             age_seconds = done_age_seconds(done_marker_file(slug, root), now)
             age = format_age(age_seconds)
-            vstatus = verify.status(root, slug, head or None)
-            if vstatus == "verified":
-                parts = [f"{ahead} ahead"] + (["dirty"] if dirty else [])
-                verified_parts.append((age_order(age_seconds), entry_line(slug, parts, age)))
+            is_verified, entry = finished_entry(root, slug, head, ahead, dirty, age)
+            if is_verified:
+                verified_parts.append((age_order(age_seconds), entry))
             else:
-                entry = entry_line(slug, [verify_part(root, slug, vstatus)], age)
                 unverified_parts.append((age_order(age_seconds), entry))
         if live and merged and has_branch and not dirty and left_its_spawn(row["base_sha"], head, has_done):
             merged_clean_slugs.append(slug)
@@ -856,12 +960,12 @@ def main() -> None:
         merged_line = slug_list_line("merged and clean:", merged_clean_slugs) + " → /skill:close-all"
 
     running_entries: list[str] = []
+    # Plan lines come first: a plan is what the lead acts on next.
+    running_entries.extend(plan_lines(plans, unreadable_plans, root, plan_heads, cache))
     worker_bits = list(running_worker_slugs) + list(running_idle_slugs)
     if worker_bits:
         running_entries.append(join_by(", ", worker_bits))
     running_entries.extend(ln for _, ln in running_ledger)
-    running_entries.extend(plan_lines(proj, root))
-    running_entries.extend(preview_lines)
     running_entries.extend(reminder_lines)
 
     parked_entries = [ln for _, ln in parked_ledger]
@@ -872,7 +976,8 @@ def main() -> None:
     stale_kept = stale_line if stale_line and max_lines >= 5 else ""
 
     caps = allocate_section_caps(max_lines, bool(stale_kept))
-    dropped_total = 0
+    dropped_worker = 0
+    dropped_ledger = 0
     body: list[str] = []
 
     if ledger_unreadable:
@@ -885,6 +990,7 @@ def main() -> None:
         or merged_line
         or unverified_entries
         or running_entries
+        or preview_lines
         or parked_entries
         or decided_items
     )
@@ -899,7 +1005,7 @@ def main() -> None:
         overflow = ""
         if len(led) > slots:
             keep = max(0, slots - 1)
-            overflow = f"+{len(led) - keep} more (ledger.sh render)"
+            overflow = f"+{len(led) - keep} more ({LEDGER_HINT})"
             led = led[:keep]
         entries = led + w_lines
         if overflow:
@@ -907,42 +1013,56 @@ def main() -> None:
         needs_block = [f"NEEDS YOU: {entries[0]}"] + [f"  {e}" for e in entries[1:]]
         body.extend(needs_block[: max(caps["needs"], 1)])
     elif ledger_need_entries or worker_need_lines:
-        dropped_total += len(ledger_need_entries) + len(worker_need_lines)
+        dropped_ledger += len(ledger_need_entries)
+        dropped_worker += len(worker_need_lines)
 
-    if caps["ready"] and (verified_entries or merged_line or unverified_entries):
-        pair_lines, hidden = render_ready_pair(verified_entries, merged_line, unverified_entries, caps["ready"])
-        dropped_total += hidden
+    pair_entries = bool(verified_entries or unverified_entries)
+    if pair_entries:
+        pair_lines, hidden = render_ready_pair(verified_entries, unverified_entries, caps["ready"])
+        dropped_worker += hidden
         body.extend(pair_lines)
-    elif verified_entries or merged_line or unverified_entries:
-        dropped_total += len(verified_entries) + len(unverified_entries) + (1 if merged_line else 0)
+    if merged_line:
+        # Its own line, never a sub-entry: several merged workers are one close-all call.
+        body.append(merged_line)
+    if preview_lines:
+        # The previews belong next to the finished branches, not among the running work.
+        if caps["ready"]:
+            body.extend(preview_lines)
+        else:
+            dropped_worker += len(preview_lines)
 
     if caps["running"] and running_entries:
-        run_block, hidden = cap_section("RUNNING", running_entries, caps["running"])
-        dropped_total += hidden
+        run_block, hidden = cap_section("RUNNING", running_entries, caps["running"], WORKER_HINT)
+        dropped_worker += hidden
         body.extend(run_block)
     elif running_entries:
-        dropped_total += len(running_entries)
+        dropped_worker += len(running_entries)
 
     if caps["parked"] and parked_entries:
-        park_block, hidden = cap_section("PARKED", parked_entries, caps["parked"])
-        dropped_total += hidden
+        park_block, hidden = cap_section("PARKED", parked_entries, caps["parked"], LEDGER_HINT)
+        dropped_ledger += hidden
         body.extend(park_block)
     elif parked_entries:
-        dropped_total += len(parked_entries)
+        dropped_ledger += len(parked_entries)
 
     if caps["decided"] and decided_items:
         body.append(format_decided_line(decided_items))
     elif decided_items:
-        dropped_total += 1
+        dropped_ledger += 1
 
-    if dropped_total > 0:
-        body.append(f"+{dropped_total} more, run ledger.sh render")
-    if stale_kept and len(body) < max_lines:
+    # One overflow note at the end: the tail cut folds into the same count, never a second note.
+    # A bigger --max-lines shows everything, ledger.sh render only the ledger items.
+    dropped_total = dropped_worker + dropped_ledger
+    hint = WORKER_HINT if dropped_worker else LEDGER_HINT
+    note = f"+{dropped_total} more, run {hint}" if dropped_total else ""
+    if stale_kept and len(body) + (1 if note else 0) < max_lines:
         body.append(stale_kept)
+    if note:
+        body.append(note)
     if len(body) > max_lines:
-        # The two ready sections can add a line each over the budget: cut from the tail and
-        # leave one note that says where the rest is.
-        body = body[: max_lines - 1] + [f"+{len(body) - max_lines + 1} more, run ledger.sh render"]
+        removed = body[max_lines - 1:]
+        hidden_now = dropped_total + len(removed) - (1 if note else 0)
+        body = body[: max_lines - 1] + [f"+{hidden_now} more, run {hint}"]
 
     for line in body:
         print(line)

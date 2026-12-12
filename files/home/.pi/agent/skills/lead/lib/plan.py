@@ -37,7 +37,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
@@ -418,13 +418,28 @@ def _branch_moved(root: Path, task: Task, head: str, state: Mapping[str, object]
     return isinstance(base_sha, str) and base_sha != head
 
 
-def _derive(plan: Plan, task: Task, root: Path) -> Status:
-    """The status the world reports for one task; settled statuses never go backwards."""
-    head = branch_head(plan.repo, task.slug)
+HeadLookup = Callable[[str], "str | None"]
+MergedLookup = Callable[[str], bool]
+
+
+def _derive(
+    plan: Plan,
+    task: Task,
+    root: Path,
+    head_of: HeadLookup | None = None,
+    merged_of: MergedLookup | None = None,
+) -> Status:
+    """The status the world reports for one task; settled statuses never go backwards.
+
+    ``head_of`` and ``merged_of`` replace the two git calls per task with lookups the caller
+    already batched (``where.py`` does, off the main thread); without them each task asks git.
+    A missing branch head is ``None``: the branch does not exist.
+    """
+    head = head_of(task.slug) if head_of is not None else branch_head(plan.repo, task.slug)
     state = events.load_state(root, task.slug)
     merged = (
         head is not None
-        and is_merged(plan.repo, task.slug, plan.base)
+        and (merged_of(task.slug) if merged_of is not None else is_merged(plan.repo, task.slug, plan.base))
         and _branch_moved(root, task, head, state)
     )
     if task.status in SETTLED:
@@ -441,11 +456,17 @@ def _derive(plan: Plan, task: Task, root: Path) -> Status:
     return Status.PENDING
 
 
-def refresh(plan: Plan, root: Path) -> Plan:
+def refresh(
+    plan: Plan,
+    root: Path,
+    *,
+    head_of: HeadLookup | None = None,
+    merged_of: MergedLookup | None = None,
+) -> Plan:
     """Recompute every task status from the world (worker state, done marker, verify, git)."""
     state_root = Path(root)
     for task in plan.tasks:
-        task.status = _derive(plan, task, state_root)
+        task.status = _derive(plan, task, state_root, head_of, merged_of)
     return plan
 
 

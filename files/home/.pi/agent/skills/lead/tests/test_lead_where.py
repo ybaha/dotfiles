@@ -21,6 +21,15 @@ sys.path.insert(0, str(HERE.parent / 'lib'))
 import verify  # noqa: E402  (the result format where.py reads; write tests through it)
 
 
+def load_where():
+    """where.py as a module, for the helpers that are easier to call than to run."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('where_mod', HERE.parent / 'lib' / 'where.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class WhereTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -93,6 +102,15 @@ class WhereTests(unittest.TestCase):
         directory.mkdir(exist_ok=True)
         (directory / f'{slug}.running').write_text(f'{os.getpid()}\n')
 
+    def finished_worker(self, slug, addr, ahead=1, age_s=0, verified=True):
+        """A worker with a done marker; without a verify result it reads as not verified."""
+        wt = self.make_wt(slug, ahead=ahead)
+        self.worker(slug, addr, status='done', wt=wt)
+        self.write_done(slug, age_s=age_s)
+        if verified:
+            self.write_verify(slug, head=self.branch_head(slug))
+        return wt
+
     def write_plan(self, name, tasks, project='myproj', raw=None):
         directory = self.plans / project
         directory.mkdir(parents=True, exist_ok=True)
@@ -122,10 +140,20 @@ class WhereTests(unittest.TestCase):
         }
         (self.ledger / f'{project}.json').write_text(json.dumps(doc))
 
-    def run_where(self, *args, cwd=None):
+    def run_where(self, *args, cwd=None, env=None):
         return subprocess.run([str(SCRIPTS / 'where.sh'), *args],
-                              capture_output=True, text=True, env=self.env,
+                              capture_output=True, text=True, env=env or self.env,
                               cwd=cwd or str(self.repo), timeout=60)
+
+    def shim_env(self, **scripts):
+        """PATH with a shim dir in front of the fake bin dir: {name: shell body}."""
+        directory = Path(self.tmp.name) / 'shim'
+        directory.mkdir(exist_ok=True)
+        for name, body in scripts.items():
+            path = directory / name
+            path.write_text('#!/bin/sh\n' + body)
+            path.chmod(0o755)
+        return {**self.env, 'PATH': f'{directory}:{self.env["PATH"]}'}
 
     def make_wt(self, slug, ahead=1, dirty=False, merged=False):
         wt = Path(self.tmp.name) / f'wt-{slug}'
@@ -254,13 +282,58 @@ class WhereTests(unittest.TestCase):
         self.write_plan('r', [('a', 'verified', ()), ('b', 'pending', ('a',))])
         self.assertIn('PLAN r: 1/2 verified, 1 ready (plan.sh next r)', self.run_where().stdout)
 
-    def test_plan_line_complete(self):
+    def test_plan_line_complete_is_not_shown(self):
+        """A plan with nothing left to do stays silent, so the view can still say nothing open."""
         self.write_plan('q', [('x', 'verified', ()), ('y', 'verified', ('x',))])
-        self.assertIn('PLAN q: complete (2/2)', self.run_where().stdout)
+        self.assertEqual(self.run_where().stdout.strip(), 'nothing open')
 
     def test_unreadable_plan_line(self):
         self.write_plan('broken', [], raw='{not json')
-        self.assertIn('PLAN broken.json: unreadable', self.run_where().stdout)
+        out = self.run_where().stdout
+        self.assertIn('PLAN broken.json: unreadable (', out)
+        self.assertIn('); check with plan.sh ls', out)
+        self.assertEqual(out.count('PLAN broken.json:'), 1)
+
+    def test_plan_line_shows_failed(self):
+        self.worker('x', 't2', status='idle', fix={'round': 2, 'parked': True, 'history': []})
+        self.write_plan('f', [('x', 'pending', ())])
+        self.assertIn('PLAN f: 0/1 verified, 1 failed', self.run_where().stdout)
+
+    def test_plan_lines_come_first_in_running(self):
+        """A plan is what the lead acts on next: its line leads RUNNING, before workers and ledger."""
+        self.worker('b', 't2', status='working')
+        self.worker('w', 't3', status='working')
+        self.write_ledger([{'id': 1, 'kind': 'running', 'text': 'bg', 'status': 'open', 'updated_at': 1}])
+        self.write_plan('p', [('a', 'verified', ()), ('b', 'running', ('a',))])
+        lines = self.run_where().stdout.splitlines()
+        head = next(i for i, ln in enumerate(lines) if ln.startswith('RUNNING:'))
+        self.assertIn('PLAN p: 1/2 verified, 1 running', lines[head])
+        self.assertEqual(lines[head + 1].strip(), 'b, w')
+        self.assertEqual(lines[head + 2].strip(), '#1 bg')
+
+    def test_plan_lines_use_batched_git_lookups(self):
+        """Four tasks: the plan must not run its own git per task (no merge-base, one head each)."""
+        import shlex
+        import shutil
+        log = Path(self.tmp.name) / 'git.log'
+        slugs = ('a', 'b', 'c', 'd')
+        for slug in slugs:
+            subprocess.run(['git', '-C', str(self.repo), 'branch', f'worktree/{slug}'],
+                           check=True, env=self.env, capture_output=True)
+            self.worker(slug, f't-{slug}', status='working')
+        self.write_plan('p', [(slug, 'pending', ()) for slug in slugs])
+        shim = f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\nexec {shlex.quote(shutil.which("git"))} "$@"\n'
+        out = self.run_where(env=self.shim_env(git=shim)).stdout
+        self.assertIn('PLAN p: 0/4 verified, 4 running', out)
+        calls = log.read_text().splitlines()
+        self.assertEqual([ln for ln in calls if 'merge-base' in ln], [], 'plan.py ran its own merge check')
+        for slug in slugs:
+            heads = [ln for ln in calls if f'refs/heads/worktree/{slug}' in ln]
+            self.assertEqual(len(heads), 1, f'{slug}: {heads}')
+
+    def test_plans_path_that_is_a_file_is_ignored(self):
+        (self.plans / 'myproj').write_text('not a directory\n')
+        self.assertEqual(self.run_where().stdout.strip(), 'nothing open')
 
     def test_parked_fix_loop_in_needs_you(self):
         wt = self.make_wt('loop', ahead=1)
@@ -510,6 +583,127 @@ class WhereTests(unittest.TestCase):
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
         self.assertLessEqual(len(lines), 15)
         self.assertTrue(any('more, run ledger.sh render' in ln for ln in lines))
+
+    def test_merged_and_clean_is_its_own_line(self):
+        self.finished_worker('vf', 't2')
+        wt = self.make_wt('mc', ahead=1, merged=True)
+        base_sha = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD^1'],
+                                  capture_output=True, text=True, env=self.env,
+                                  check=True).stdout.strip()
+        self.worker('mc', 't3', status='idle', wt=wt, base_sha=base_sha)
+        lines = [ln for ln in self.run_where().stdout.splitlines() if ln.strip()]
+        self.assertIn('VERIFIED, WAITING FOR MERGE: vf (1 ahead, 0m)', lines)
+        self.assertIn('merged and clean: mc → /skill:close-all', lines)
+
+    def test_merged_and_clean_is_never_dropped_first(self):
+        """A tight budget drops the section before the one close-all call."""
+        self.finished_worker('vf', 't2')
+        wt = self.make_wt('mc', ahead=1, merged=True)
+        base_sha = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD^1'],
+                                  capture_output=True, text=True, env=self.env,
+                                  check=True).stdout.strip()
+        self.worker('mc', 't3', status='idle', wt=wt, base_sha=base_sha)
+        lines = [ln for ln in self.run_where('--max-lines', '6').stdout.splitlines() if ln.strip()]
+        self.assertIn('merged and clean: mc → /skill:close-all', lines)
+        self.assertFalse([ln for ln in lines if ln.startswith('VERIFIED, WAITING FOR MERGE:')])
+
+    def test_three_verified_workers_share_one_line(self):
+        for i, slug in enumerate(('a', 'b', 'c')):
+            self.finished_worker(slug, f't{2 + i}')
+        out = self.run_where().stdout
+        self.assertIn(
+            'VERIFIED, WAITING FOR MERGE: a (1 ahead, 0m), b (1 ahead, 0m), c (1 ahead, 0m)', out)
+        self.assertEqual(len([ln for ln in out.splitlines() if ln.startswith('VERIFIED, WAITING FOR MERGE:')]), 1)
+        self.assertNotIn('more', out)
+
+    def test_verified_and_unverified_share_the_ready_budget(self):
+        for i, slug in enumerate(('v1', 'v2', 'v3', 'v4')):
+            self.finished_worker(slug, f't{2 + i}')
+        for i, slug in enumerate(('u1', 'u2', 'u3')):
+            self.finished_worker(slug, f't{6 + i}', verified=False)
+        lines = [ln for ln in self.run_where('--max-lines', '7').stdout.splitlines() if ln.strip()]
+        self.assertEqual(lines, [
+            'VERIFIED, WAITING FOR MERGE: v1 (1 ahead, 0m), v2 (1 ahead, 0m),'
+            ' v3 (1 ahead, 0m), v4 (1 ahead, 0m)',
+            '+3 more, run where.sh --max-lines 40',
+        ])
+
+    def test_many_finished_workers_keep_one_overflow_note(self):
+        for i, slug in enumerate(('v1', 'v2', 'v3', 'v4')):
+            self.finished_worker(slug, f't{2 + i}')
+        for i, slug in enumerate(('u1', 'u2', 'u3')):
+            self.finished_worker(slug, f't{6 + i}', verified=False)
+        lines = [ln for ln in self.run_where('--max-lines', '5').stdout.splitlines() if ln.strip()]
+        self.assertLessEqual(len(lines), 5)
+        self.assertEqual([ln for ln in lines if 'more' in ln], ['+7 more, run where.sh --max-lines 40'])
+
+    def test_max_lines_three_verified_and_unverified(self):
+        self.finished_worker('vf', 't2')
+        self.finished_worker('un', 't3', verified=False)
+        lines = [ln for ln in self.run_where('--max-lines', '3').stdout.splitlines() if ln.strip()]
+        self.assertLessEqual(len(lines), 3)
+        self.assertEqual([ln for ln in lines if 'more' in ln], ['+2 more, run where.sh --max-lines 40'])
+
+    def test_tail_cut_folds_into_one_note(self):
+        """A view over its budget loses lines from the tail, not a second ``+N more`` note."""
+        for i, slug in enumerate(('v1', 'v2', 'v3')):
+            self.finished_worker(slug, f't{2 + i}')
+        self.finished_worker('u1', 't5', verified=False)
+        wt = self.make_wt('mc', ahead=1, merged=True)
+        base_sha = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD^1'],
+                                  capture_output=True, text=True, env=self.env,
+                                  check=True).stdout.strip()
+        self.worker('mc', 't6', status='idle', wt=wt, base_sha=base_sha)
+        items = [{'id': i, 'kind': 'need', 'text': f'q{i}', 'status': 'open',
+                  'asked_at': i, 'updated_at': i} for i in range(1, 13)]
+        items += [{'id': 20 + i, 'kind': 'parked', 'text': f'p{i}', 'status': 'open', 'updated_at': 1}
+                  for i in range(3)]
+        items += [{'id': 30 + i, 'kind': 'running', 'text': f'r{i}', 'status': 'open', 'updated_at': 1}
+                  for i in range(4)]
+        items.append({'id': 40, 'kind': 'decided', 'text': 'd', 'status': 'open', 'updated_at': 1})
+        self.write_ledger(items, next_id=50)
+        env = self.shim_env(previewctl='echo "myproj one"\necho "myproj two"\n')
+        lines = [ln for ln in self.run_where(env=env).stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 15)
+        self.assertEqual([ln for ln in lines if 'more, run' in ln], [lines[-1]])
+
+    def test_verified_dirty_worker_says_dirty(self):
+        wt = self.make_wt('vd', ahead=1, dirty=True)
+        self.worker('vd', 't2', status='done', wt=wt)
+        self.write_done('vd', age_s=0)
+        self.write_verify('vd', head=self.branch_head('vd'))
+        self.assertIn('VERIFIED, WAITING FOR MERGE: vd (1 ahead, dirty, 0m)', self.run_where().stdout)
+
+    def test_worker_without_base_sha_needs_a_done_marker(self):
+        """A state file from before ``baseSha``: only the done marker says the branch is finished."""
+        wt = self.make_wt('leg', ahead=1, merged=True)
+        self.worker('leg', 't2', status='idle', wt=wt)
+        self.assertNotIn('close-all', self.run_where().stdout)
+        self.write_done('leg', age_s=0)
+        self.assertIn('merged and clean: leg → /skill:close-all', self.run_where().stdout)
+
+    def test_unknown_head_is_unverified_never_a_verify_call(self):
+        ok, entry = load_where().finished_entry(self.root, 'unk', '', 3, 0, '1h')
+        self.assertFalse(ok)
+        self.assertEqual(entry, 'unk (head unknown, 1h)')
+
+    def test_finished_entry_verified_and_unverified(self):
+        where = load_where()
+        head = 'a' * 40
+        self.write_verify('ok', head=head)
+        self.assertEqual(where.finished_entry(self.root, 'ok', head, 2, 1, ''),
+                         (True, 'ok (2 ahead, dirty)'))
+        self.assertEqual(where.finished_entry(self.root, 'nover', 'b' * 40, 1, 0, '5m'),
+                         (False, 'nover (not verified, 5m)'))
+
+    def test_preview_sits_next_to_the_finished_sections(self):
+        self.finished_worker('vf', 't2')
+        self.worker('run', 't3', status='working')
+        env = self.shim_env(previewctl='echo "myproj https://myproj.tail.ts.net"\n')
+        lines = [ln for ln in self.run_where(env=env).stdout.splitlines() if ln.strip()]
+        preview = lines.index('preview: myproj https://myproj.tail.ts.net')
+        self.assertLess(lines.index('VERIFIED, WAITING FOR MERGE: vf (1 ahead, 0m)'), preview)
+        self.assertLess(preview, next(i for i, ln in enumerate(lines) if ln.startswith('RUNNING:')))
 
 
 class HelpersActiveTests(unittest.TestCase):
