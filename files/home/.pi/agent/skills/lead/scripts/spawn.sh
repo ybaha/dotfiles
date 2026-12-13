@@ -11,13 +11,19 @@ REPO=""
 REPO_NAME=""
 BASE=""
 ROLE="impl"
+ROLE_GIVEN=0
 MODEL=""
 ALLOW_OVERRIDE=0
 DRY_RUN=0
-USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|impl-sonnet|complex|review|mech|oc] [--model ID --allow-model-override] [--setup CMD] [--group NAME [--next]] [--no-watch] [--dry-run]'
+RESPAWN=0
+PIN_TMP=""
+# A staged respawn brief never outlives the run: a refused or failed respawn leaves no temp behind.
+trap '[[ -z "${PIN_TMP:-}" ]] || rm -f -- "$PIN_TMP"' EXIT
+USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|impl-sonnet|complex|review|mech|oc] [--model ID --allow-model-override] [--setup CMD] [--group NAME [--next]] [--no-watch] [--respawn] [--dry-run]'
 SETUP=""
 WATCH=1
 GROUP=""
+GROUP_GIVEN=0
 NEXT=""
 
 while [[ $# -gt 0 ]]; do
@@ -27,13 +33,14 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO="${2:?}"; shift 2 ;;
     --repo-name) REPO_NAME="${2:?}"; shift 2 ;;
     --base) BASE="${2:?}"; shift 2 ;;
-    --role) ROLE="${2:?}"; shift 2 ;;
+    --role) ROLE="${2:?}"; ROLE_GIVEN=1; shift 2 ;;
     --model) MODEL="${2:?}"; shift 2 ;;
     --allow-model-override) ALLOW_OVERRIDE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --respawn) RESPAWN=1; shift ;;
     --setup) SETUP="${2:?}"; shift 2 ;;
     --no-watch) WATCH=0; shift ;;
-    --group) GROUP="${2:?}"; shift 2 ;;
+    --group) GROUP="${2:?}"; GROUP_GIVEN=1; shift 2 ;;
     --next) NEXT=1; shift ;;
     --wake) echo "note: --wake is deprecated and ignored; the lead chat auto-wakes (LEAD_AUTOWAKE, /autowake)" >&2; shift ;;
     -h|--help)
@@ -48,6 +55,39 @@ validate_slug "$SLUG"
 [[ -z "$GROUP" ]] || validate_group "$GROUP"
 
 ROLES_FILE="$SCRIPT_DIR/../roles.conf"
+BRIEF_PY="$SCRIPT_DIR/../lib/brief.py"
+for dependency in hc jq python3; do
+  command -v "$dependency" >/dev/null || { echo "missing dependency: $dependency" >&2; exit 1; }
+done
+[[ -f "$BRIEF" ]] || { echo "brief file not found: $BRIEF" >&2; exit 2; }
+# The header is the contract: it is validated before any side effect (no worktree, no terminal).
+HEADER_JSON="$(python3 "$BRIEF_PY" check "$BRIEF" --slug "$SLUG" --roles "$ROLES_FILE")" || exit 2
+HEADER_ROLE=""
+HEADER_GROUP=""
+if [[ "$HEADER_JSON" == null ]]; then
+  echo "note: brief has no header; verify will only check commits and a clean tree" >&2
+else
+  HEADER_ROLE="$(jq -r '.role // ""' <<<"$HEADER_JSON")"
+  HEADER_GROUP="$(jq -r '.group // ""' <<<"$HEADER_JSON")"
+fi
+if [[ "$ROLE_GIVEN" == 0 && -n "$HEADER_ROLE" ]]; then
+  ROLE="$HEADER_ROLE"
+fi
+if [[ "$GROUP_GIVEN" == 0 && -n "$HEADER_GROUP" ]]; then
+  GROUP="$HEADER_GROUP"
+fi
+# A fresh spawn must not silently contradict the approved brief. A --respawn escalates the role on
+# purpose (fix round 3/4) and keeps the state's group, so the header is informational there.
+if [[ "$RESPAWN" == 0 && "$ROLE_GIVEN" == 1 && -n "$HEADER_ROLE" && "$HEADER_ROLE" != "$ROLE" ]]; then
+  echo "error: --role $ROLE conflicts with the brief header role $HEADER_ROLE; drop one" >&2
+  exit 2
+fi
+if [[ "$RESPAWN" == 0 && "$GROUP_GIVEN" == 1 && -n "$HEADER_GROUP" && "$HEADER_GROUP" != "$GROUP" ]]; then
+  echo "error: --group $GROUP conflicts with the brief header group $HEADER_GROUP; drop one" >&2
+  exit 2
+fi
+[[ -z "$GROUP" ]] || validate_group "$GROUP"
+
 ROLE_MODEL="$("$SCRIPT_DIR/pick-model.sh" "$ROLE")" || exit 2  # quota-aware: OpenCode Go roles fall back to Sonnet when nearly used up
 if [[ -n "$MODEL" ]]; then
   [[ "$ALLOW_OVERRIDE" == 1 ]] || { echo "--model requires --allow-model-override; use --role (roles.conf)" >&2; exit 2; }
@@ -55,31 +95,71 @@ if [[ -n "$MODEL" ]]; then
 else
   MODEL="$ROLE_MODEL"
 fi
-[[ -f "$BRIEF" ]] || { echo "brief file not found: $BRIEF" >&2; exit 2; }
 
-if [[ -z "$REPO" ]]; then
-  REPO="$(git rev-parse --show-toplevel)"
-fi
-if [[ -z "$BASE" ]]; then
-  BASE="$(git -C "$REPO" branch --show-current)"
-fi
-
-for dependency in hc jq python3; do
-  command -v "$dependency" >/dev/null || { echo "missing dependency: $dependency" >&2; exit 1; }
-done
-[[ -n "$BASE" ]] || { echo "detached HEAD: supply --base" >&2; exit 1; }
 PI_BIN="$(command -v pi)" || { echo "pi missing from caller PATH" >&2; exit 1; }
+STATE_FILE="$(state_file_for "$SLUG")"
 
-if branch_worktree_exists "$REPO" "$SLUG"; then
-  echo "branch worktree/${SLUG} already exists in repo" >&2
-  exit 1
-fi
-if agent_name_exists "$SLUG"; then
-  echo "hc terminal named ${SLUG} already exists" >&2
-  exit 1
+if [[ "$RESPAWN" == 1 ]]; then
+  # --respawn continues an existing worker: same slug, same worktree, same branch, same pinned base.
+  [[ -z "$REPO" && -z "$BASE" ]] || {
+    echo "error: --repo/--base cannot change on --respawn; it continues worktree/${SLUG} from the pinned baseSha" >&2
+    exit 2
+  }
+  [[ -f "$STATE_FILE" ]] || {
+    echo "error: no worker state for ${SLUG}; --respawn continues an existing worker (spawn.sh --slug ${SLUG} --brief FILE for a new one)" >&2
+    exit 1
+  }
+  WT_PATH="$(jq -r '.worktreePath // empty' "$STATE_FILE")"
+  [[ -n "$WT_PATH" && -d "$WT_PATH" ]] || {
+    echo "error: worktree ${WT_PATH:-unknown} for ${SLUG} is missing; --respawn needs the existing worktree (restore it, or close.sh ${SLUG} and spawn fresh)" >&2
+    exit 1
+  }
+  REPO="$(jq -r '.repoRoot // empty' "$STATE_FILE")"
+  if [[ -z "$REPO" ]]; then
+    REPO="$(git -C "$WT_PATH" rev-parse --path-format=absolute --git-common-dir 2>/dev/null | xargs -r dirname)" || true
+  fi
+  [[ -n "$REPO" ]] || {
+    echo "error: worker state for ${SLUG} has no repoRoot and ${WT_PATH} is not a git worktree; close.sh ${SLUG} and spawn fresh" >&2
+    exit 1
+  }
+  BASE="$(jq -r '.base // empty' "$STATE_FILE")"
+  BASE="${BASE:-master}"
+  BASE_SHA="$(jq -r '.baseSha // empty' "$STATE_FILE")"
+  [[ -n "$BASE_SHA" ]] || {
+    echo "error: worker state for ${SLUG} has no baseSha; --respawn continues only a worker spawned with a pinned base (close.sh ${SLUG} and spawn fresh)" >&2
+    exit 1
+  }
+  branch_worktree_exists "$REPO" "$SLUG" || {
+    echo "error: branch worktree/${SLUG} is missing from ${REPO}; --respawn continues the same branch (restore it, or close.sh ${SLUG} and spawn fresh)" >&2
+    exit 1
+  }
+  STATE_GROUP="$(jq -r '.group // empty' "$STATE_FILE")"
+  [[ -n "$GROUP" || -z "$STATE_GROUP" ]] || GROUP="$STATE_GROUP"
 else
-  rc=$?
-  [[ "$rc" -eq 1 ]] || { echo "hc inventory failed; no worktree created" >&2; exit 1; }
+  if [[ -z "$REPO" ]]; then
+    REPO="$(git rev-parse --show-toplevel)"
+  fi
+  if [[ -z "$BASE" ]]; then
+    BASE="$(git -C "$REPO" branch --show-current)"
+  fi
+
+  [[ -n "$BASE" ]] || { echo "detached HEAD: supply --base" >&2; exit 1; }
+  BASE_SHA="$(git -C "$REPO" rev-parse --verify "${BASE}^{commit}" 2>/dev/null)" || {
+    echo "error: base '${BASE}' is not a commit in ${REPO}; pass --base with the branch, tag or sha to fork from" >&2
+    exit 1
+  }
+
+  if branch_worktree_exists "$REPO" "$SLUG"; then
+    echo "branch worktree/${SLUG} already exists in repo" >&2
+    exit 1
+  fi
+  if agent_name_exists "$SLUG"; then
+    echo "hc terminal named ${SLUG} already exists" >&2
+    exit 1
+  else
+    rc=$?
+    [[ "$rc" -eq 1 ]] || { echo "hc inventory failed; no worktree created" >&2; exit 1; }
+  fi
 fi
 
 resolve_repo_name() {
@@ -94,11 +174,35 @@ resolve_repo_name() {
     *) printf '%s\n' "$base" ;;
   esac
 }
-REPO_NAME="$(resolve_repo_name)"
-WT_PATH="$HOME/.herdr/worktrees/${REPO_NAME}/${SLUG}"
+# merge_state_json FILE JQ-FILTER [jq args...]: atomic in-place merge under the worker's state
+# lock (adds keys, never drops any), so a respawn cannot swallow a concurrent fix round.
+merge_state_json() {
+  local file="$1" filter="${2:?}" slug
+  shift 2
+  slug="$(basename "${file%.json}")"
+  [[ "$(state_file_for "$slug")" == "$file" ]] \
+    || { echo "refuse: ${file} is not a worker state file" >&2; return 1; }
+  update_worker_state "$slug" "$filter" "$@"
+}
+
+if [[ "$RESPAWN" == 0 ]]; then
+  REPO_NAME="$(resolve_repo_name)"
+  WT_PATH="$HOME/.herdr/worktrees/${REPO_NAME}/${SLUG}"
+fi
 LEAD_TERMINAL="${HC_TERMINAL_ID:-}"
 LEAD_CWD="$PWD"
-LEDGER_PROJECT_NAME="$("$SCRIPT_DIR/ledger.sh" project 2>/dev/null || true)"
+if [[ "$RESPAWN" == 1 ]]; then
+  # The registration keeps its lead; use it when this shell has no lead terminal of its own.
+  if [[ -z "$LEAD_TERMINAL" ]]; then
+    LEAD_TERMINAL="$(jq -r '.lead.terminal // empty' "$STATE_FILE")"
+    LEAD_CWD="$(jq -r '.lead.cwd // empty' "$STATE_FILE")"
+    LEAD_CWD="${LEAD_CWD:-$PWD}"
+  fi
+  LEDGER_PROJECT_NAME="$(jq -r '.ledgerProject // empty' "$STATE_FILE")"
+  [[ -n "$LEDGER_PROJECT_NAME" ]] || LEDGER_PROJECT_NAME="$(basename "$REPO")"
+else
+  LEDGER_PROJECT_NAME="$("$SCRIPT_DIR/ledger.sh" project 2>/dev/null || true)"
+fi
 
 if [[ "$DRY_RUN" == 1 ]]; then
   echo "dry-run: no worktree or terminal created"
@@ -107,30 +211,107 @@ if [[ "$DRY_RUN" == 1 ]]; then
   echo "path=${WT_PATH}"
   echo "branch=worktree/${SLUG}"
   echo "base=${BASE}"
+  echo "base_sha=${BASE_SHA}"
+  if [[ "$HEADER_JSON" == null ]]; then echo "header=none"; else echo "header=ok"; fi
   echo "group=${GROUP:-solo}${NEXT:+ (next)}"
+  if [[ "$RESPAWN" == 1 ]]; then
+    echo "respawn=1 (same worktree and branch; the old terminal and watcher are stopped, then a ${MODEL} Pi gets the pinned brief)"
+  fi
   exit 0
 fi
 
-# Existing ~/.herdr/worktrees directories are user data: never replace them.
-[[ ! -e "$WT_PATH" ]] || { echo "worktree path already exists: $WT_PATH" >&2; exit 1; }
-git -C "$REPO" worktree add -b "worktree/${SLUG}" "$WT_PATH" "$BASE"
+if [[ "$RESPAWN" == 0 ]]; then
+  # Existing ~/.herdr/worktrees directories are user data: never replace them.
+  [[ ! -e "$WT_PATH" ]] || { echo "worktree path already exists: $WT_PATH" >&2; exit 1; }
+fi
+BRIEF_DIR="$(state_dir)/briefs"
+guard_state_write "$BRIEF_DIR" || exit 1
+if [[ "$RESPAWN" == 0 ]]; then
+  git -C "$REPO" worktree add -b "worktree/${SLUG}" "$WT_PATH" "$BASE_SHA"
+fi
+# The pinned brief is what the worker reads: base fixed to the sha it was branched from.
+# A fresh spawn writes it only after the worktree add succeeded, so a failed add leaves no orphan brief.
+mkdir -p "$BRIEF_DIR"
+chmod 700 "$BRIEF_DIR" 2>/dev/null || true
+PINNED_BRIEF="$BRIEF_DIR/${SLUG}.md"
+PIN_STAGE="$PINNED_BRIEF"
+if [[ "$RESPAWN" == 1 ]]; then
+  # The worker's own brief survives a refused respawn: this round's text is pinned to a temp file
+  # and only replaces ${SLUG}.md once the new Pi runs. The pristine brief is kept next to it as
+  # ${SLUG}.base.md, so each round is that base plus its own findings, never round on round.
+  BASE_BRIEF="$BRIEF_DIR/${SLUG}.base.md"
+  if [[ ! -e "$BASE_BRIEF" && -f "$PINNED_BRIEF" ]]; then
+    guard_state_write "$BASE_BRIEF" || exit 1
+    cp -p -- "$PINNED_BRIEF" "$BASE_BRIEF" || {
+      echo "error: could not keep the original brief as ${BASE_BRIEF}; the next round would stack on the last one" >&2
+      exit 1
+    }
+  fi
+  PIN_STAGE="$(mktemp "$BRIEF_DIR/.${SLUG}.md.XXXXXX")" || {
+    echo "error: could not stage a new brief in ${BRIEF_DIR}; check permissions" >&2
+    exit 1
+  }
+  PIN_TMP="$PIN_STAGE"
+fi
+python3 "$BRIEF_PY" pin "$BRIEF" --base "$BASE_SHA" --out "$PIN_STAGE" >/dev/null || {
+  echo "error: could not pin the brief to ${PIN_STAGE}" >&2
+  exit 1
+}
+# The stored header must name the pinned sha, not the empty base the brief was authored with.
+if [[ "$HEADER_JSON" != null ]]; then
+  HEADER_JSON="$(jq -c --arg sha "$BASE_SHA" '.base = $sha' <<<"$HEADER_JSON")"
+fi
 WORKSPACE_ID="$SLUG"
 
-SETUP_LOG_DIR="$HOME/.pi/agent/state/worktree-setup"
-mkdir -p "$SETUP_LOG_DIR"
-chmod 700 "$SETUP_LOG_DIR" 2>/dev/null || true
-SETUP_LOG="$SETUP_LOG_DIR/${SLUG}.log"
-( umask 077; : >"$SETUP_LOG" )
-if [[ -f "$REPO/.herdr/worktree-setup.sh" ]]; then
-  if ! (cd "$WT_PATH" && REPO_ROOT="$REPO" bash "$REPO/.herdr/worktree-setup.sh" >>"$SETUP_LOG" 2>&1); then
-    echo "setup failed; log: $SETUP_LOG" >&2
+if [[ "$RESPAWN" == 1 ]]; then
+  # The old Pi and its watcher hold the slug's hc name: both go before the new one starts.
+  # Every hc failure here is fatal: reading "no old terminal" out of an hc error starts a
+  # second Pi in the same worktree.
+  OLD_TERMINAL="$(terminal_for_state "$STATE_FILE" 2>/dev/null)" || {
+    echo "refuse: could not resolve the old terminal for ${SLUG} (none or several named ${SLUG}, or hc ls failed); inspect hc ls, then close.sh ${SLUG} and spawn fresh" >&2
+    exit 1
+  }
+  OLD_INFO=""
+  GET_RC=0
+  OLD_INFO="$(hc get "$OLD_TERMINAL" 2>/dev/null)" || GET_RC=$?
+  if [[ "$GET_RC" -eq 3 ]]; then
+    OLD_INFO=""  # hc says the old terminal is not there: nothing to kill
+  elif [[ "$GET_RC" -ne 0 ]]; then
+    echo "refuse: hc get ${OLD_TERMINAL} failed (exit ${GET_RC}), so the old ${SLUG} terminal may still be live; inspect it before retrying" >&2
     exit 1
   fi
-fi
-if [[ -n "$SETUP" ]]; then
-  if ! (cd "$WT_PATH" && bash -c "$SETUP" >>"$SETUP_LOG" 2>&1); then
-    echo "setup failed; log: $SETUP_LOG" >&2
-    exit 1
+  if [[ -n "$OLD_INFO" ]]; then
+    if ! jq -e --arg slug "$SLUG" --arg cwd "$WT_PATH" '.cwd == $cwd and .labels["dotfiles.worker"] == $slug' <<<"$OLD_INFO" >/dev/null; then
+      echo "refuse: terminal ${OLD_TERMINAL} is not ${SLUG} (cwd or dotfiles.worker differs); inspect hc get ${OLD_TERMINAL}, then close.sh ${SLUG}" >&2
+      exit 1
+    fi
+  fi
+  # The watcher goes first, like close.sh: no notice from the Pi this respawn replaces.
+  stop_watcher "$SLUG"
+  if [[ -n "$OLD_INFO" ]]; then
+    if [[ "$(jq -r '.state // empty' <<<"$OLD_INFO")" == live ]]; then
+      hc kill "$OLD_TERMINAL" >/dev/null 2>&1 || true
+    fi
+    hc rm "$OLD_TERMINAL" >/dev/null 2>&1 || true
+  fi
+else
+  SETUP_LOG_DIR="$HOME/.pi/agent/state/worktree-setup"
+  guard_state_write "$SETUP_LOG_DIR" || exit 1
+  mkdir -p "$SETUP_LOG_DIR"
+  chmod 700 "$SETUP_LOG_DIR" 2>/dev/null || true
+  SETUP_LOG="$SETUP_LOG_DIR/${SLUG}.log"
+  ( umask 077; : >"$SETUP_LOG" )
+  if [[ -f "$REPO/.herdr/worktree-setup.sh" ]]; then
+    if ! (cd "$WT_PATH" && REPO_ROOT="$REPO" bash "$REPO/.herdr/worktree-setup.sh" >>"$SETUP_LOG" 2>&1); then
+      echo "setup failed; log: $SETUP_LOG" >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$SETUP" ]]; then
+    if ! (cd "$WT_PATH" && bash -c "$SETUP" >>"$SETUP_LOG" 2>&1); then
+      echo "setup failed; log: $SETUP_LOG" >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -147,11 +328,35 @@ CREATE_OUT="$(hc run --bg --no-parent --name "$SLUG" --cwd "$WT_PATH" \
   --label "ovis.workspace=$SLUG" --label "ovis.tab=worker" --label "ovis.pane=$SLUG" \
   --label "dotfiles.worker=$SLUG" "$LAUNCH")"
 TERMINAL="$(jq -er '.address' <<<"$CREATE_OUT")"
-write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD" "$GROUP" "$NEXT" "$LEDGER_PROJECT_NAME"
-# Ledger stays true without the lead remembering: report.sh done|failed and close.sh resolve this item.
-if [[ -n "$LEDGER_PROJECT_NAME" && -f "${LEDGER_DIR:-$HOME/.pi/agent/state/ledger}/${LEDGER_PROJECT_NAME}.json" ]]; then
-  "$SCRIPT_DIR/ledger.sh" --project "$LEDGER_PROJECT_NAME" add running \
-    "worker ${SLUG} running${GROUP:+ (group ${GROUP})}" --ref "$SLUG" >/dev/null 2>&1 || true
+if [[ "$RESPAWN" == 1 ]]; then
+  # The worker's own brief is replaced only now: a refused or failed respawn left it untouched.
+  if ! mv -f -- "$PIN_STAGE" "$PINNED_BRIEF"; then
+    echo "error: could not move the respawn brief into ${PINNED_BRIEF}; the new terminal is ${TERMINAL}" >&2
+    exit 1
+  fi
+  PIN_TMP=""
+  # Merge, never rewrite: baseSha, fix, plan, adoptedFrom, lead, group and next survive the respawn.
+  merge_state_json "$STATE_FILE" \
+    '. + {terminal:$terminal, spawnedAt:$at, respawnedAt:$at, role:$role, model:$model,
+           brief:$brief, header:$header}' \
+    --arg terminal "$TERMINAL" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg role "$ROLE" --arg model "$MODEL" --arg brief "$PINNED_BRIEF" \
+    --argjson header "$HEADER_JSON" || {
+    echo "error: could not update ${STATE_FILE} after the respawn; the new terminal is ${TERMINAL}" >&2
+    exit 1
+  }
+else
+  write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD" "$GROUP" "$NEXT" "$LEDGER_PROJECT_NAME" "$BASE_SHA" "$PINNED_BRIEF" "$HEADER_JSON" || exit 1
+  # Role and model are part of the worker's identity: fix.sh escalates a worker by round.
+  merge_state_json "$STATE_FILE" '. + {role:$role, model:$model}' --arg role "$ROLE" --arg model "$MODEL" || {
+    echo "error: could not record role ${ROLE} in ${STATE_FILE}" >&2
+    exit 1
+  }
+  # Ledger stays true without the lead remembering: report.sh done|failed and close.sh resolve this item.
+  if [[ -n "$LEDGER_PROJECT_NAME" && -f "${LEDGER_DIR:-$HOME/.pi/agent/state/ledger}/${LEDGER_PROJECT_NAME}.json" ]]; then
+    "$SCRIPT_DIR/ledger.sh" --project "$LEDGER_PROJECT_NAME" add running \
+      "worker ${SLUG} running${GROUP:+ (group ${GROUP})}" --ref "$SLUG" >/dev/null 2>&1 || true
+  fi
 fi
 
 # hc wait ends when Pi first reports; a second wait covers a report that was not yet "idle" (still starting).
@@ -180,7 +385,7 @@ else
 fi
 
 PROMPT_RC=0
-if ! "$SCRIPT_DIR/prompt.sh" "$SLUG" --file "$BRIEF"; then
+if ! "$SCRIPT_DIR/prompt.sh" "$SLUG" --file "$PINNED_BRIEF"; then
   echo "WARN: prompt failed; inspect hc read ${TERMINAL} before retrying" >&2
   PROMPT_RC=1
 fi

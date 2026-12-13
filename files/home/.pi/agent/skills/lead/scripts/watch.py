@@ -10,6 +10,10 @@ the inbox (``extensions/lead-inbox.ts``). ``blocked``/``error``/unexpected
 watchdog nudges the *worker* terminal once per episode. ``report.sh`` writes the
 ``done`` marker and worker events; exited with a done marker is silent (status
 only). Writes PID under ``$STATE/watch-pid/``.
+
+Every write under the state dir (status, notified, pid, tmp files) first asks
+``lib/statepath.py``: in a test run (``PI_LEAD_TEST=1``) a write into the founder's real state dir
+is one refused line and exit 3, never a stray file.
 """
 import argparse
 import hashlib
@@ -23,8 +27,10 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
+import activity  # noqa: E402
 import events  # noqa: E402
+import statepath  # noqa: E402
 
 SETTLE = 5.0
 MAX_NOTICES = 100
@@ -38,6 +44,13 @@ STALL_POLL = float(os.environ.get('LEAD_STALL_POLL_SEC', 60))
 NOTIFY_GAP = int(os.environ.get('LEAD_NOTIFY_GAP_SEC', 1800))
 NOTIFY_CMD = shlex.split(os.environ.get('LEAD_NOTIFY_CMD', 'remind notify'))
 FOUNDER_NOTIFY_KINDS = frozenset(('blocked', 'error', 'exited'))
+# Typed input into the watcher itself means the sender missed tell.sh; report it, throttled.
+STDIN_GAP = 600.0
+WATCHER_NAME = 'lw-{}'
+STDIN_MSG = 'message for {slug} went to its watcher {name}; resend with tell.sh {slug}'
+GUARD_EXIT = 3
+# Set by guard_write, so the ``finally`` cleanup does not repeat the refusal it already logged.
+guard_refused = False
 SLUG_RE = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
 NUDGE_TEXT = ('You look stalled (no file or commit change for {n} min). Say what you wait on. '
               'If a command hangs, interrupt it. Never run servers in the foreground. Commit WIP.')
@@ -57,6 +70,22 @@ WAITING_KINDS = ('need', 'failed', 'done')
 
 def log(text):
     print(f'[{time.strftime("%H:%M:%S")}] {text}', file=sys.stderr, flush=True)
+
+
+def guard_write(path):
+    """Refuse a state write into the founder's real state dir during a test run.
+
+    One line, then exit: the watcher's root is the state file's dir, so a test that forgot to point
+    ``WORKTREE_WATCHERS_DIR`` at a temp dir stops before it creates a pid or status file. The flag
+    keeps the ``finally`` cleanup from logging the same refusal a second time.
+    """
+    global guard_refused
+    try:
+        statepath.guard_write(path)
+    except statepath.StateGuardError as err:
+        log(str(err))
+        guard_refused = True
+        raise SystemExit(GUARD_EXIT)
 
 
 def hc(*args, timeout=130):
@@ -99,6 +128,56 @@ class Stream:
         self.proc.stdout.close()
 
 
+def drain_stdin(fd: int) -> bool | None:
+    """Read whatever is already typed into our own terminal.
+
+    True when bytes were drained, False when the fd is quiet, None at end of input (stop checking).
+    """
+    drained = False
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], 0)
+        except (OSError, ValueError):
+            return drained
+        if not ready:
+            return drained
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            return drained
+        if not chunk:
+            # Bytes and end of input in the same call: report the bytes now instead of losing them,
+            # so the notice is emitted. A pipe or hung-up tty stays readable at EOF, so the next
+            # call returns None and the caller stops checking.
+            return True if drained else None
+        drained = True
+
+
+def notice_due(now: float, last: float, gap: float = STDIN_GAP) -> bool:
+    """At most one notice per ``gap`` seconds."""
+    return now - last >= gap
+
+
+def check_typed_input(fd: int, root: Path, slug: str, last_notice: float,
+                      now: float) -> tuple[int, float]:
+    """The main-loop stdin step: report input typed into the watcher itself, throttled.
+
+    Returns the possibly disabled fd (-1 once stdin is done) and the last notice time, so a
+    message the sender typed into the watcher tab is never silently dropped.
+    """
+    if fd < 0:
+        return fd, last_notice
+    typed = drain_stdin(fd)
+    if typed is None:
+        return -1, last_notice
+    if not typed or not notice_due(now, last_notice):
+        return fd, last_notice
+    msg = STDIN_MSG.format(slug=slug, name=WATCHER_NAME.format(slug))
+    inbox_append(root, slug, 'failed', msg)
+    log(f'typed input ignored: {msg}')
+    return fd, now
+
+
 def state_of(event):
     if 'terminals' in event:
         return 'snapshot', {
@@ -112,13 +191,6 @@ def state_of(event):
     if params.get('type') == 'finished':
         return 'finished', None
     return None, None
-
-
-def agents_running(address):
-    screen = hc('read', '--lines', '10', address, timeout=30)
-    tail = [line for line in screen.stdout.splitlines() if line.strip()][-6:]
-    return screen.returncode == 0 and any(
-        re.fullmatch(r'\s*[1-9]\d* running agents?\s*', line) for line in tail)
 
 
 def git_counts(state):
@@ -234,6 +306,7 @@ def skip_duplicate_idle(root, slug, msg):
 
 def write_status(root, slug, state):
     directory = Path(root) / 'status'
+    guard_write(directory)
     try:
         if directory.is_symlink():
             return
@@ -335,6 +408,11 @@ def lead_of(state_file):
         return {}, ''
 
 
+def worker_worktree(state, startup_worktree):
+    """The worker worktree from the freshly read state, else the one read at startup."""
+    return state.get('worktreePath') or startup_worktree or ''
+
+
 def founder_notify_text(slug, kind, project):
     verbs = {'blocked': 'is blocked', 'error': 'hit an error', 'exited': 'exited without a report'}
     verb = verbs.get(kind, kind)
@@ -351,6 +429,7 @@ def notify_founder(root, slug, kind, project=''):
     root = Path(root)
     notified_dir = root / 'notified'
     path = notified_dir / f'{slug}.json'
+    guard_write(path)
     now = int(time.time())
     try:
         if path.is_file() and not path.is_symlink():
@@ -407,6 +486,7 @@ def proc_start_ticks(pid=None):
 
 
 def install_pid_file(pid_path, slug):
+    guard_write(pid_path)
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     if pid_path.is_symlink():
         log(f'refuse: symlinked watcher PID file {pid_path}')
@@ -416,6 +496,7 @@ def install_pid_file(pid_path, slug):
 
 
 def remove_pid_file(pid_path):
+    guard_write(pid_path)
     try:
         if not pid_path.is_file() or pid_path.is_symlink():
             return
@@ -442,6 +523,10 @@ def main():
     root = Path(args.state).parent
     marker_path, pid_path = marker_paths(args.state, args.slug)
     install_pid_file(pid_path, args.slug)
+    # The state file may become unreadable later; the path read now still tells us where
+    # this worker's background subagents write their task output.
+    startup_worktree = str(lead_of(args.state)[0].get('worktreePath') or '')
+    no_worktree_logged = False
 
     last_marker_body = None
     heuristic_sent = set()
@@ -463,6 +548,20 @@ def main():
         notify_founder(root, args.slug, kind, project)
         return False
 
+    def helpers_active():
+        """True while this worker's Pi background subagents still write output.
+
+        An unknown worktree path cannot be checked, so it counts as not active.
+        """
+        nonlocal no_worktree_logged
+        worktree = worker_worktree(lead_of(args.state)[0], startup_worktree)
+        if not worktree:
+            if not no_worktree_logged:
+                no_worktree_logged = True
+                log('no worktreePath; helper check skipped')
+            return False
+        return activity.helpers_active(worktree)
+
     def maybe_marker_notice():
         """A new marker is only activity: report.sh already wrote the inbox event."""
         nonlocal last_marker_body
@@ -479,7 +578,8 @@ def main():
             return False
         if time.monotonic() - idle_since < args.quiet:
             return False
-        if agents_running(address):
+        # Its background subagents keep working after the turn ends: not idle yet.
+        if helpers_active():
             idle_since = time.monotonic()
             return False
         state, _ = lead_of(args.state)
@@ -498,11 +598,17 @@ def main():
 
     stream = Stream('--label', f'dotfiles.worker={args.slug}')
     status, worker, was_working, sent, pending = {}, None, False, 0, None
+    stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
+    last_stdin_notice: float = float('-inf')
     try:
         while sent < MAX_NOTICES:
             if time.monotonic() - last_change >= args.ttl:
                 log(f'no state change for {int(args.ttl)}s; exiting')
                 return 0
+
+            if stdin_fd >= 0:
+                stdin_fd, last_stdin_notice = check_typed_input(
+                    stdin_fd, root, args.slug, last_stdin_notice, time.monotonic())
 
             wait = TIMER_POLL
             if pending is not None:
@@ -524,7 +630,7 @@ def main():
 
             if event is None:
                 if pending is not None and time.monotonic() >= pending[1]:
-                    if agents_running(worker):
+                    if helpers_active():
                         log('turn ended with background agents still running; waiting for the next done')
                         pending = None
                         continue
@@ -593,7 +699,8 @@ def main():
         return 0
     finally:
         stream.close()
-        remove_pid_file(pid_path)
+        if not guard_refused:
+            remove_pid_file(pid_path)
 
 
 if __name__ == '__main__':

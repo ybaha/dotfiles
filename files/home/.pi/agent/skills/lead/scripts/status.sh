@@ -70,6 +70,7 @@ show_inbox() {
     printf '%s' "$lines" | sort -s -k1,1
   fi
   if [[ "$PEEK" != true && "$updates" != "{}" ]]; then
+    guard_state_write "$seen_dir" || return 1
     mkdir -p "$seen_dir"
     (
       flock 9

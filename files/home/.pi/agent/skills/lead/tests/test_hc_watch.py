@@ -1,4 +1,6 @@
 """Exercise the lead completion watcher against a fake hc event stream; never contact a running terminal."""
+import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -7,8 +9,7 @@ import tempfile
 import time
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / 'files/home/.pi/agent/skills/lead/scripts'
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 WATCH = SCRIPTS / 'watch.py'
 REPORT_DONE = SCRIPTS / 'report-done.sh'
 LIB = SCRIPTS / 'lib.sh'
@@ -95,12 +96,15 @@ class WatchTests(unittest.TestCase):
         self.git('commit', '-q', '--allow-empty', '-m', 'work')
         self.state_dir = self.root / 'state'
         self.state = self.state_dir / 'fix.json'
+        self.subagents = self.root / 'subagents'
+        self.subagents.mkdir()
         self.write_state(lead='t2h')
         self.env = dict(
             os.environ,
             PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
             FAKE_HC_DIR=str(self.root),
             WORKTREE_WATCHERS_DIR=str(self.state_dir),
+            PI_SUBAGENTS_TMP=str(self.subagents),
         )
 
     def git(self, *args):
@@ -185,27 +189,84 @@ class WatchTests(unittest.TestCase):
                         {'sleep': 0.7}])
         self.assertEqual(len(self.sends()), 1)
 
+    def helper_output(self, worktree=None, age_sec=0.0):
+        """One Pi background subagent task output file (activity.helpers_active reads these)."""
+        folder = self.subagents / (worktree or str(self.wt)).strip('/').replace('/', '-')
+        tasks = folder / 'sess' / 'tasks'
+        tasks.mkdir(parents=True, exist_ok=True)
+        path = tasks / 'a.output'
+        path.write_text('x')
+        if age_sec:
+            stamp = time.time() - age_sec
+            os.utime(path, (stamp, stamp))
+        return path
+
+    def inbox_events(self, kind):
+        inbox = self.state_dir / 'inbox' / 'fix.jsonl'
+        if not inbox.exists():
+            return []
+        return [e for e in (json.loads(line) for line in inbox.read_text().splitlines() if line.strip())
+                if e.get('kind') == kind]
+
+    def idle_events(self):
+        return self.inbox_events('idle')
+
+    def load_watch(self):
+        spec = importlib.util.spec_from_file_location('lead_watch_ww', WATCH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     def test_no_done_notice_while_background_agents_still_run(self):
-        busy = '● Agents\n└─ ⠏ worker-sol (twin) task\n──────\nClaude / sonnet · medium   Ctx 3%\nUsage  Codex 95%\n2 running agents\n[hc] incomplete'
-        (self.root / 'screens.json').write_text(json.dumps([busy, '']))
+        self.helper_output()
         pause = {'sleep': 0.6}
-        self.run_watch([snapshot('idle'), status('working'), status('done'), pause,
-                        status('working'), status('done'), {'sleep': 0.7}], settle='0.2')
-        sends = self.sends()
-        self.assertEqual(len(sends), 1)
-        self.assertNotIn('running agent', sends[0][2])
+        result = self.run_watch([snapshot('idle'), status('working'), status('done'), pause,
+                                 status('working'), status('done'), {'sleep': 0.7}], settle='0.2')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('background agents still running', result.stderr)
+        self.assertEqual(self.idle_events(), [])
 
-    def test_one_running_agent_counts_and_a_worker_that_never_resumes_still_gets_its_exit_notice(self):
-        (self.root / 'screens.json').write_text(json.dumps(['1 running agent']))
-        self.run_watch([snapshot('idle'), status('working'), status('done'), {'sleep': 0.6}, finished()], settle='0.2')
-        sends = self.sends()
-        self.assertEqual(len(sends), 1)
-        self.assertIn('has exited', sends[0][2])
+    def test_stale_helper_output_still_gets_the_idle_notice(self):
+        self.helper_output(age_sec=600)
+        pause = {'sleep': 0.7}
+        self.run_watch([snapshot('idle'), status('working'), status('done'), pause], settle='0.2')
+        self.assertEqual(len(self.idle_events()), 1)
 
-    def test_agent_words_elsewhere_on_the_screen_do_not_hold_a_notice(self):
-        (self.root / 'screens.json').write_text(json.dumps(['I will run 2 running agents tests\nthe footer\n0 running agents']))
-        self.run_watch([snapshot('idle'), status('working'), status('done'), {'sleep': 0.7}])
-        self.assertEqual(len(self.sends()), 1)
+    def test_helper_output_from_another_worktree_does_not_hold_a_notice(self):
+        self.helper_output(worktree='/somewhere/else/worker')
+        pending = {'sleep': 0.7}
+        self.run_watch([snapshot('idle'), status('working'), status('done'), pending], settle='0.2')
+        self.assertEqual(len(self.idle_events()), 1)
+
+    def test_idle_heuristic_waits_for_fresh_background_agent_output(self):
+        """No done/settle path: the idle timer itself asks the helper check first."""
+        output = self.helper_output()
+        pause = {'sleep': 0.7}
+        fresh = self.run_watch([snapshot('idle'), pause], settle='0.2', quiet='0.25')
+        self.assertEqual(fresh.returncode, 1, fresh.stderr)
+        self.assertNotIn('background agents still running', fresh.stderr)
+        self.assertEqual(self.idle_events(), [])
+        stamp = time.time() - 600
+        os.utime(output, (stamp, stamp))
+        stale = self.run_watch([snapshot('idle'), pause], settle='0.2', quiet='0.25')
+        self.assertEqual(stale.returncode, 1, stale.stderr)
+        self.assertEqual(len(self.idle_events()), 1)
+
+    def test_worker_that_never_resumes_while_helpers_run_still_gets_its_exit_notice(self):
+        self.helper_output()
+        result = self.run_watch(
+            [snapshot('idle'), status('working'), status('done'), {'sleep': 0.6}, finished()], settle='0.2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('background agents still running', result.stderr)
+        self.assertEqual(self.idle_events(), [])
+        self.assertEqual(len(self.inbox_events('exited')), 1)
+
+    def test_worker_worktree_falls_back_to_the_startup_state(self):
+        watch_module = self.load_watch()
+        self.assertEqual(watch_module.worker_worktree({'worktreePath': '/now'}, '/startup'), '/now')
+        self.assertEqual(watch_module.worker_worktree({}, '/startup'), '/startup')
+        self.assertEqual(watch_module.worker_worktree({'worktreePath': ''}, '/startup'), '/startup')
+        self.assertEqual(watch_module.worker_worktree({}, ''), '')
 
     def test_two_marker_versions_each_notify_once(self):
         pause = {'sleep': 0.7}

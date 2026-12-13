@@ -39,6 +39,35 @@ resolve_state_fields() {
 state_file_for() { printf '%s/%s.json' "$(state_dir)" "$1"; }
 usage_die() { echo "$1" >&2; exit 2; }
 
+# The logged-in user's real lead state dir, from passwd ($HOME can be faked by tests).
+# Returns 1 when no home can be found: callers fail closed rather than guess.
+real_state_root() {
+  local home=""
+  home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)" || true
+  if [[ -z "$home" ]]; then
+    home="$(python3 -c 'import os,pwd;print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null)" || true
+  fi
+  [[ -n "$home" ]] || return 1
+  realpath -m -- "$home/.pi/agent/state"
+}
+
+# guard_state_write PATH: refuse a state write into the real state dir during a test run.
+# Mirrors lib/statepath.py guard_write; returns 1 with one stderr line so callers can fail the command.
+guard_state_write() {
+  local path="$1" root target
+  [[ "${PI_LEAD_TEST:-}" == 1 ]] || return 0
+  if ! root="$(real_state_root)" || [[ -z "$root" ]]; then
+    echo "refuse: test run (PI_LEAD_TEST=1) cannot find the real state dir (no passwd home); point WORKTREE_WATCHERS_DIR, LEDGER_DIR, LEAD_PLANS_DIR, LEAD_REVIEWS_DIR, LEAD_LESSONS_DIR at a temp dir" >&2
+    return 1
+  fi
+  target="$(realpath -m -- "$path")"
+  if [[ "$target" == "$root" || "$target" == "$root"/* ]]; then
+    echo "refuse: test run (PI_LEAD_TEST=1) tried to write the real state dir: $path; point WORKTREE_WATCHERS_DIR, LEDGER_DIR, LEAD_PLANS_DIR, LEAD_REVIEWS_DIR, LEAD_LESSONS_DIR at a temp dir" >&2
+    return 1
+  fi
+  return 0
+}
+
 LEAD_MATCH_JQ='.lead.terminal == $p or .lead.cwd == $c'
 
 matches_lead() {
@@ -103,22 +132,49 @@ is_branch_merged_into_base() {
 }
 
 # write_worker_state SLUG TERMINAL WT BASE REPO LEAD LEAD_CWD [GROUP] [NEXT] [LEDGER_PROJECT]
+#                    [BASE_SHA] [BRIEF_PATH] [HEADER_JSON]
+# BASE_SHA/BRIEF_PATH/HEADER_JSON default to null; HEADER_JSON is the brief.py `check` output.
 write_worker_state() {
   local slug="$1" terminal="$2" wt="$3" base="$4" repo="$5" lead="$6" lead_cwd="$7"
   local group="${8:-}" next="${9:-}" ledger_project="${10:-}"
+  local base_sha="${11:-}" brief_path="${12:-}" header_json="${13:-}"
   local dir tmp
   dir="$(state_dir)"
+  guard_state_write "${dir}/${slug}.json" || return 1
   mkdir -p "$dir"
   tmp="${dir}/.${slug}.json.$$"
   jq -n --arg slug "$slug" --arg terminal "$terminal" --arg wt "$wt" \
     --arg base "$base" --arg repo "$repo" --arg lead "$lead" --arg cwd "$lead_cwd" \
     --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg group "$group" --arg ledger "$ledger_project" \
+    --arg baseSha "$base_sha" --arg brief "$brief_path" --argjson header "${header_json:-null}" \
     --argjson next "$([[ -n "$next" && "$next" != 0 ]] && echo true || echo false)" \
     '{slug:$slug, terminal:$terminal, worktreePath:$wt, base:$base, repoRoot:$repo,
       space:$slug, spawnedAt:$at, lead:{terminal:$lead, cwd:$cwd},
-      group:(if $group == "" then null else $group end), next:$next}
+      group:(if $group == "" then null else $group end), next:$next,
+      baseSha:(if $baseSha == "" then null else $baseSha end),
+      brief:(if $brief == "" then null else $brief end), header:$header}
      + (if $ledger != "" then {ledgerProject:$ledger} else {} end)' >"$tmp"
   mv "$tmp" "${dir}/${slug}.json"
+}
+
+# update_worker_state SLUG JQ_FILTER [jq args...]: one guarded merge of an existing worker state.
+# The read/filter/write/rename runs under <state>/<slug>.json.lock, the same file fixloop.py holds
+# for a whole round, so a merge never re-reads a copy a concurrent round is rewriting.
+# LEAD_STATE_LOCKED names a lock the caller already holds (fixloop.py around its own
+# spawn.sh --respawn): flocking it again would wait on our own ancestor forever.
+update_worker_state() {
+  local slug="$1" filter="${2:?}"
+  shift 2
+  local file lock tmp
+  file="$(state_file_for "$slug")"
+  lock="${file}.lock"
+  guard_state_write "$file" || return 1
+  [[ -f "$file" && ! -L "$file" ]] || { echo "state missing: $file" >&2; return 1; }
+  tmp="${file}.$$"
+  (
+    [[ "${LEAD_STATE_LOCKED:-}" == "$lock" ]] || flock -x 9 || exit 1
+    jq "$@" "$filter" "$file" >"$tmp" && mv "$tmp" "$file" || { rm -f "$tmp"; exit 1; }
+  ) 9>>"$lock"
 }
 
 validate_group() {
@@ -139,7 +195,7 @@ pid_start_ticks() {
 }
 
 read_watcher_pid_file() {
-  local slug="$1" file pid line ticks stored ticks_now
+  local slug="$1" file pid line stored ticks_now
   file="$(watcher_pid_file "$slug")"
   [[ -e "$file" ]] || return 1
   if [[ -L "$file" ]]; then
@@ -200,10 +256,12 @@ stop_watcher_pid() {
     return 1
   fi
   if ! pid="$(read_watcher_pid_file "$slug" 2>/dev/null || true)" || [[ -z "${pid:-}" ]]; then
+    guard_state_write "$file" || return 1
     rm -f "$file"
     return 0
   fi
   if watch_py_cmdline_ok "$pid" "$slug"; then
+    guard_state_write "$file" || return 1
     kill "$pid" 2>/dev/null || rc=$?
     for _ in 1 2 3 4 5; do
       kill -0 "$pid" 2>/dev/null || break
@@ -245,6 +303,19 @@ watcher_terminal() {
   info="$(hc get "$address")" || return 2
   jq -e --arg s "$slug" '.labels["dotfiles.watcher"] == $s' <<<"$info" >/dev/null && printf '%s' "$address"
   return 0
+}
+
+# stop_watcher SLUG: stop a worker's completion watcher for good: its PID file (stop_watcher_pid)
+# and its hidden hc terminal lw-<slug> (kill, wait, rm). Used by close.sh and spawn.sh --respawn.
+stop_watcher() {
+  local slug="$1" watcher
+  stop_watcher_pid "$slug" || true
+  watcher="$(watcher_terminal "$slug" || true)"
+  if [[ -n "$watcher" ]]; then
+    hc kill "$watcher" >/dev/null 2>&1 || true
+    hc wait "$watcher" --timeout 15 >/dev/null 2>&1 || true
+    hc rm "$watcher" >/dev/null 2>&1 || true
+  fi
 }
 
 feed_leadkey() {
@@ -324,17 +395,18 @@ inbox_append() {
   local slug="$1" kind="$2" summary="$3" sha="${4:-}"
   local -a args=(emit --slug "$slug" --kind "$kind" --summary "$summary")
   [[ -z "$sha" ]] || args+=(--sha "$sha")
-  python3 "$_LEAD_SCRIPT_DIR/events.py" "${args[@]}"
+  python3 "$_LEAD_SCRIPT_DIR/../lib/events.py" "${args[@]}"
 }
 
 # adopt_workers LEAD CWD: after a lead restart (new $HC_TERMINAL_ID), re-point workers that an earlier
 # lead chat in the same cwd registered, when that terminal is gone or no longer a live Pi chat.
 # Never takes a worker from a live Pi lead or from another machine. Carries the /inbox cursor over.
 adopt_workers() {
-  local lead="$1" cwd="$2" dir want f slug old old_cwd info rc tmp seen_dir old_seen new_seen n
+  local lead="$1" cwd="$2" dir want f slug old old_cwd info rc seen_dir old_seen new_seen n
   [[ "$lead" =~ $LOCAL_TERMINAL_RE && -n "$cwd" ]] || return 0
   dir="$(state_dir)"
   [[ -d "$dir" ]] || return 0
+  guard_state_write "$dir" || return 1
   want="$(realpath -m -- "$cwd")"
   seen_dir="$(inbox_seen_dir)"
   for f in "$dir"/*.json; do
@@ -354,10 +426,9 @@ adopt_workers() {
         continue # hc could not answer: never guess
       fi
     fi
-    tmp="${f}.adopt.$$"
-    jq --arg lead "$lead" --arg old "$old" \
+    update_worker_state "$slug" \
       '.lead.terminal = $lead | .adoptedFrom = (((.adoptedFrom // []) + (if $old == "" then [] else [$old] end)) | unique)' \
-      "$f" >"$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; continue; }
+      --arg lead "$lead" --arg old "$old" || continue
     old_seen="$seen_dir/$(HC_TERMINAL_ID="$old" lead_key).json"
     new_seen="$seen_dir/$(HC_TERMINAL_ID="$lead" lead_key).json"
     if [[ -n "$old" && -f "$old_seen" && ! -L "$old_seen" ]]; then
@@ -381,8 +452,10 @@ clean_slug_state() {
   local slug="$1" dir seen tmp f
   validate_slug "$slug"
   dir="$(state_dir)"
+  guard_state_write "$dir" || return 1
   rm -f -- "$(inbox_file "$slug")" "$dir/status/$slug.json" "$dir/notified/$slug.json"
   seen="$(inbox_seen_dir)"
+  guard_state_write "$seen" || return 1
   if [[ -d "$seen" && ! -L "$seen" ]]; then
     for f in "$seen"/*.json; do
       [[ -f "$f" && ! -L "$f" ]] || continue

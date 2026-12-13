@@ -8,6 +8,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 const here = dirname(fileURLToPath(import.meta.url));
+// Test isolation: a test must never write the founder's real ~/.pi/agent/state.
+process.env.PI_LEAD_TEST = "1";
+process.env.WORKTREE_WATCHERS_DIR ??= mkdtempSync(join(tmpdir(), "lead-test-watchers-"));
+process.env.LEDGER_DIR ??= mkdtempSync(join(tmpdir(), "lead-test-ledger-"));
 const extensionPath = join(here, "../files/home/.pi/agent/extensions/lead-inbox.ts");
 const schemaPath = join(here, "../files/home/.pi/agent/skills/lead/schemas/inbox-event.v1.json");
 const mod = await import(pathToFileURL(extensionPath).href);
@@ -97,7 +101,7 @@ test("schema, Python and TS agree on fields, enums and limits", () => {
 	// Python side: events.py exposes the same names (checked against the same schema file in test_lead_events.py).
 	const py = execFileSync(
 		"python3",
-		["-c", "import sys, json; sys.path.insert(0, sys.argv[1]); import events; print(json.dumps({'fields': list(events.FIELDS), 'kinds': [k.value for k in events.Kind], 'sources': [s.value for s in events.Source], 'limits': events.LIMITS}))", join(here, "../files/home/.pi/agent/skills/lead/scripts")],
+		["-c", "import sys, json; sys.path.insert(0, sys.argv[1]); import events; print(json.dumps({'fields': list(events.FIELDS), 'kinds': [k.value for k in events.Kind], 'sources': [s.value for s in events.Source], 'limits': events.LIMITS}))", join(here, "../files/home/.pi/agent/skills/lead/lib")],
 		{ encoding: "utf-8", timeout: 20_000 },
 	);
 	const got = JSON.parse(py);

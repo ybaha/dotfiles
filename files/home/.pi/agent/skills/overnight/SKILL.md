@@ -21,15 +21,17 @@ If the user already answered some of these, ask only for the rest. Write the ans
 ## 2. Run
 
 - Use `/skill:lead` for workers. No `--wake` needed: the lead chat auto-wakes (hidden message) on need/failed/stalled, group completion and the last worker finishing. Use `--group` per phase and `--next` for the worker that unblocks the next step. Check `/autowake` is on and `LEAD_AUTOWAKE` is not `0`.
-- Spawn, review diffs, merge approved branches into LOCAL base only (unless the user allowed more).
+- Prefer a plan: `plan.sh add` per lane with `--blocked-by`, then `plan.sh next <plan>` on every wake that says tasks are ready. It never starts a task twice.
+- Only verified slices count: `verify.sh` runs on every done. Review each with `review-pack.sh` + the two reviewer prompts, then `fix.sh` for accepted findings (it escalates and parks by itself). Merge verified + reviewed branches into LOCAL base only (unless the user allowed more).
+- Message workers only with `tell.sh`; never `hc send` a worker.
 - Anything that needs a decision, a credential, a login, money, or something on the "no" list: add one line to the brief's **Needs you** list and continue with other lanes. Do not ask and wait.
-- A stuck or failing lane: retry once with a corrected prompt; then mark it blocked and move on.
+- A stuck or failing lane: let `fix.sh` run its rounds; a parked lane goes to **Needs you** and you move on.
 - Never print secrets. Never force input through a blocked permission dialog.
 - Optional safety net: `remind in <duration> --to "$HC_TERMINAL_ID" "Check overnight lanes"` (see `/skill:remind`) in case the hourly wake cap is hit. Do not poll or sleep.
 
 ## 3. Brief
 
-Keep `~/.pi/agent/state/morning-brief-<YYYY-MM-DD>.md` (date of the morning) up to date as you go, from `~/.pi/agent/skills/overnight/morning-brief.template.md`. At the end or at the time limit, finalize it. Short, plain English, exact commands for every "verified". Sections: Done, Failed or skipped, Blocked, Needs you, Where things are, Next step.
+Keep `~/.pi/agent/state/morning-brief-<YYYY-MM-DD>.md` (date of the morning) up to date as you go, from `~/.pi/agent/skills/overnight/morning-brief.template.md`. At the end or at the time limit, finalize it. Short, plain English, exact commands for every "verified" (a slice is verified only with a passing `verify.sh` result). Add one lesson per verified slice with `lessons.sh add`. Sections: Done, Failed or skipped, Blocked, Needs you, Where things are, Next step.
 
 ## 4. Notify
 

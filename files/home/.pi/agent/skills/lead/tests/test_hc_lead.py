@@ -1,4 +1,5 @@
 """Exercise lead scripts against a fake hc; never contact a running terminal."""
+import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import json
 import os
 from pathlib import Path
@@ -6,8 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / 'files/home/.pi/agent/skills/lead/scripts'
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 
 FAKE_HC = '''#!/usr/bin/env python3
 import json, os, sys
@@ -77,6 +77,7 @@ class LeadTests(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.root / 'home'),
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                         WORKTREE_WATCHERS_DIR=str(self.root / 'state'),
+                        LEDGER_DIR=str(self.root / 'home/.pi/agent/state/ledger'),
                         FAKE_HC_DIR=str(self.root), HC_TERMINAL_ID='t1')
         self.git('init', '-b', 'master')
         self.git('config', 'user.name', 'Test')

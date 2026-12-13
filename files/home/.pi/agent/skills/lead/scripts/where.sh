@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec python3 "$(dirname "${BASH_SOURCE[0]}")/where.py" "$@"
+exec python3 "$(dirname "${BASH_SOURCE[0]}")/../lib/where.py" "$@"

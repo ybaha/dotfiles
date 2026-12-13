@@ -1,4 +1,5 @@
 """Tests for lead feed.sh and ensure_feed. Never contact real hc terminals."""
+import _isolate  # noqa: F401  (first: sets PI_LEAD_TEST and temp state dirs)
 import json
 import os
 import re
@@ -9,9 +10,10 @@ import time
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / 'files/home/.pi/agent/skills/lead/scripts'
-CLOSE_ALL = ROOT / 'files/home/.pi/agent/skills/close-all/scripts'
+HERE = Path(__file__).resolve().parent
+SKILL = HERE.parent
+SCRIPTS = SKILL / 'scripts'
+CLOSE_ALL = SKILL.parent / 'close-all' / 'scripts'
 
 FAKE_HC = '''#!/usr/bin/env python3
 import json, os, sys

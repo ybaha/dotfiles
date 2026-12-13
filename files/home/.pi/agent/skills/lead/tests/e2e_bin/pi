@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake `pi` for the end-to-end lead test: the worker chat does nothing, the test plays the worker.
+exit 0
