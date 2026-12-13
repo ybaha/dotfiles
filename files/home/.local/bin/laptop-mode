@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# laptop-mode: switch this Linux laptop between a headless dev server and a normal desktop.
+#   laptop-mode status            show the current mode
+#   laptop-mode server [--now]    boot to text mode, keep only what remote dev needs
+#   laptop-mode desktop [--now]   undo everything `server` changed
+# Only startup settings change; nothing is uninstalled. Without --now the change applies on the
+# next boot (the lid setting applies at once). `server` records what it turned off, and
+# `desktop` turns exactly that back on.
+# Never touched: Tailscale (and Tailscale SSH), NetworkManager, user services (hc, preview hub,
+# scheduled jobs keep running because the account lingers), disk encryption.
+set -euo pipefail
+
+STATE_DIR=/var/lib/laptop-mode
+STATE="$STATE_DIR/server.state"
+LID_CONF=/etc/systemd/logind.conf.d/40-laptop-mode-server.conf
+# Desktop-only system services that are safe to switch off on a headless dev box.
+OPTIONAL_UNITS=(bluetooth.service cups.service cups.socket cups.path avahi-daemon.service avahi-daemon.socket fprintd.service)
+
+die() { echo "laptop-mode: $*" >&2; exit 2; }
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+need_root() {
+  [[ $EUID -eq 0 ]] && return
+  command -v sudo >/dev/null || die "needs root and sudo is missing"
+  exec sudo --preserve-env=LAPTOP_MODE_USER "$0" "$@"
+}
+
+unit_state() { systemctl is-enabled "$1" 2>/dev/null || true; }
+
+status() {
+  local target dm lid
+  target=$(systemctl get-default)
+  dm=$(systemctl is-active display-manager.service 2>/dev/null || true)
+  lid=$(cat /etc/systemd/logind.conf.d/*.conf 2>/dev/null | grep -E '^\s*HandleLidSwitch=' | tail -1 | cut -d= -f2)
+  if [[ -f "$STATE" ]]; then echo "mode: server (since $(stat -c %y "$STATE" | cut -d. -f1))"; else echo "mode: desktop"; fi
+  echo "boots to: $target   login screen now: ${dm:-inactive}   lid on battery: ${lid:-suspend (default)}"
+  local u line=""
+  for u in "${OPTIONAL_UNITS[@]}"; do line+="${u%.service}($(unit_state "$u")) "; done
+  echo "optional: $line"
+  echo "kept: tailscaled $(systemctl is-active tailscaled 2>/dev/null)  user-linger $(loginctl show-user "${LAPTOP_MODE_USER:-${SUDO_USER:-$USER}}" -p Linger --value 2>/dev/null)"
+}
+
+server() {
+  local now=$1
+  [[ -f "$STATE" ]] && { echo "already in server mode"; status; return; }
+  local user="${LAPTOP_MODE_USER:-${SUDO_USER:-}}"
+  [[ -n "$user" ]] || die "run as your normal user (it uses sudo), or set LAPTOP_MODE_USER"
+  [[ "$(loginctl show-user "$user" -p Linger --value 2>/dev/null)" == yes ]] \
+    || die "user $user does not linger; run 'loginctl enable-linger $user' first or hc and user services stop at logout"
+  systemctl is-active --quiet tailscaled || die "tailscaled is not running; refusing to cut off remote access"
+
+  mkdir -p "$STATE_DIR"
+  # Written as we go, so a failure halfway still leaves a state that `desktop` can undo.
+  echo "default=$(systemctl get-default)" >"$STATE"
+  local u
+  for u in "${OPTIONAL_UNITS[@]}"; do
+    if [[ "$(unit_state "$u")" == enabled ]]; then
+      systemctl disable --quiet "$u"
+      echo "unit=$u" >>"$STATE"
+      [[ "$now" == 1 ]] && systemctl stop "$u" 2>/dev/null || true
+    fi
+  done
+  systemctl set-default multi-user.target >/dev/null
+  mkdir -p "$(dirname "$LID_CONF")"
+  printf '[Login]\n# laptop-mode server: keep running with the lid shut, on battery too.\nHandleLidSwitch=ignore\nHandleLidSwitchDocked=ignore\n' >"$LID_CONF"
+  systemctl kill -s HUP systemd-logind   # logind re-reads its config on SIGHUP; sessions are kept
+  if [[ "$now" == 1 ]]; then
+    systemctl stop display-manager.service 2>/dev/null || true
+    echo "server mode on now (desktop stopped)"
+  else
+    echo "server mode on; the desktop stops at the next boot (or run: laptop-mode server --now)"
+  fi
+  status
+}
+
+desktop() {
+  local now=$1
+  [[ -f "$STATE" ]] || { echo "already in desktop mode"; status; return; }
+  local default="graphical.target" line
+  while IFS= read -r line; do
+    case "$line" in
+      default=*) default="${line#default=}" ;;
+      unit=*) systemctl enable --quiet "${line#unit=}"; [[ "$now" == 1 ]] && systemctl start "${line#unit=}" 2>/dev/null || true ;;
+    esac
+  done <"$STATE"
+  systemctl set-default "$default" >/dev/null
+  rm -f "$LID_CONF"
+  systemctl kill -s HUP systemd-logind
+  rm -f "$STATE"
+  if [[ "$now" == 1 ]]; then
+    systemctl start display-manager.service
+    echo "desktop mode on now"
+  else
+    echo "desktop mode on; the desktop starts at the next boot (or run: laptop-mode desktop --now)"
+  fi
+  status
+}
+
+cmd="${1:-status}"; shift || true
+now=0
+for a in "$@"; do
+  case "$a" in
+    --now) now=1 ;;
+    -h|--help) usage ;;
+    *) die "unknown option: $a (try --help)" ;;
+  esac
+done
+case "$cmd" in
+  status) status ;;
+  server) need_root server "$@"; server "$now" ;;
+  desktop) need_root desktop "$@"; desktop "$now" ;;
+  -h|--help|help) usage ;;
+  *) die "unknown command: $cmd (status | server [--now] | desktop [--now])" ;;
+esac

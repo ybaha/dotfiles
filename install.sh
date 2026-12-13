@@ -121,6 +121,8 @@ link_pi_paths() {
   link_path .local/bin/pi-dotfiles-push
   link_path .local/bin/pi-sessions-report
   link_path .local/bin/remind
+  link_path .local/bin/laptop-mode
+  link_path .local/bin/guest-user
 }
 
 if [[ "$pi_only" == true ]]; then

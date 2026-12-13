@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# guest-user: give someone their own limited account on this machine, reachable over Tailscale.
+#   guest-user add NAME --key "ssh-ed25519 AAAA... them@laptop" [--cpu 400%] [--mem 8G]
+#   guest-user lock NAME       block logins and end their sessions (home folder is kept)
+#   guest-user unlock NAME     allow logins again
+#   guest-user status [NAME]   show guests, limits and the shared folder (sudo shows lock state)
+# How it works: guests log in with their SSH key to sshd on port 2222 of this machine's Tailscale
+# address (your own access stays Tailscale SSH on port 22, untouched). Guests get no password,
+# no admin rights, a private home, CPU/memory limits, no access to your localhost services or the
+# rest of your tailnet, a shared /srv/shared folder (group "pair") and a shared terminal: `pair`.
+set -euo pipefail
+
+SHARED=/srv/shared
+PAIR_GROUP=pair
+GUEST_GROUP=guests
+PORT=2222
+GUEST_LO_PORTS="4000-4099"   # localhost ports guests may use for their own dev servers
+PAIR_BIN=/usr/local/bin/pair
+SSHD_CONF=/etc/ssh/sshd_config.d/50-guest-user.conf
+SSHD_DROPIN=/etc/systemd/system/sshd.service.d/50-guest-user.conf
+NFT_FILE=/etc/guest-user/guest-net.nft
+NFT_UNIT=/etc/systemd/system/guest-user-net.service
+OWNER="${GUEST_OWNER:-${SUDO_USER:-$USER}}"
+
+die() { echo "guest-user: $*" >&2; exit 2; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+need_root() { [[ $EUID -eq 0 ]] || exec sudo --preserve-env=GUEST_OWNER "$0" "$@"; }
+valid_name() { [[ "$1" =~ ^[a-z][a-z0-9_-]{1,30}$ ]] || die "bad name '$1' (lowercase letters, digits, - or _)"; }
+valid_key() { [[ "$1" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com)\ [A-Za-z0-9+/=]{40,}(\ .*)?$ ]] || die "that is not an SSH public key (expected 'ssh-ed25519 AAAA... name')"; }
+slice_conf() { echo "/etc/systemd/system/user-$(id -u "$1").slice.d/50-guest-limits.conf"; }
+guests() { getent group "$GUEST_GROUP" | cut -d: -f4 | tr ',' '\n' | grep . || true; }
+ts_ip() { tailscale ip -4 2>/dev/null | head -1; }
+
+write_pair() {
+  cat >"$PAIR_BIN" <<EOF
+#!/usr/bin/env bash
+# pair: one terminal that you and the guest both see and type in. Detach: Ctrl-b then d.
+# The shared terminal always runs as the guest (never as $OWNER), so the guest never gets
+# $OWNER's files or rights. The guest runs \`pair\` first; then $OWNER runs \`pair\` to join.
+set -euo pipefail
+owner=$OWNER
+me=\$(id -un)
+if [[ "\$me" == "\$owner" ]]; then
+  socks=( $SHARED/.pair-* )
+  [[ -S "\${socks[0]}" ]] || { echo "pair: no shared terminal yet; ask the guest to run 'pair' first" >&2; exit 1; }
+  sock=\${socks[0]}
+  [[ \${#socks[@]} -eq 1 || -n "\${1:-}" ]] || { echo "pair: several guests; run: pair NAME" >&2; exit 1; }
+  [[ -z "\${1:-}" ]] || sock=$SHARED/.pair-\$1
+  exec tmux -S "\$sock" attach -t pair
+fi
+sock=$SHARED/.pair-\$me
+tmux -S "\$sock" has-session -t pair 2>/dev/null || tmux -S "\$sock" new-session -d -s pair -c $SHARED
+chgrp $PAIR_GROUP "\$sock"; chmod 660 "\$sock"
+tmux -S "\$sock" server-access -a "\$owner" 2>/dev/null || true
+exec tmux -S "\$sock" attach -t pair
+EOF
+  chmod 755 "$PAIR_BIN"
+}
+
+write_net() {
+  # Guests may reach the internet, but not this machine's localhost services (except DNS and
+  # their own port range) and not the tailnet. Replies on their own SSH session are allowed.
+  local uids=() u
+  while IFS= read -r u; do uids+=("$(id -u "$u")"); done < <(guests)
+  mkdir -p "$(dirname "$NFT_FILE")"
+  {
+    echo "table inet guest_user"
+    echo "delete table inet guest_user"
+    echo "table inet guest_user {"
+    echo "  chain out {"
+    echo "    type filter hook output priority 0; policy accept;"
+    if [[ ${#uids[@]} -gt 0 ]]; then
+      local set; set=$(IFS=,; echo "${uids[*]}")
+      echo "    meta skuid != { $set } accept"
+      echo "    ct state established,related accept"
+      echo "    oifname \"lo\" meta l4proto { tcp, udp } th dport 53 accept"
+      echo "    oifname \"lo\" tcp dport $GUEST_LO_PORTS accept"
+      echo "    oifname \"lo\" drop"
+      echo "    oifname \"tailscale0\" drop"
+      echo "    ip daddr 100.64.0.0/10 drop"
+      echo "    ip6 daddr fd7a:115c:a1e0::/48 drop"
+    fi
+    echo "  }"
+    echo "}"
+  } >"$NFT_FILE"
+  cat >"$NFT_UNIT" <<EOF
+[Unit]
+Description=guest-user network limits (guests cannot reach localhost services or the tailnet)
+Before=sshd.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f $NFT_FILE
+ExecStop=/usr/bin/nft delete table inet guest_user
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+write_sshd() {
+  local ip=$1
+  cat >"$SSHD_CONF" <<EOF
+# guest-user: this sshd serves only guest accounts, keys only, on the Tailscale address.
+# (The owner logs in with Tailscale SSH on port 22, which tailscaled handles, not this sshd.)
+Port $PORT
+ListenAddress $ip
+AllowGroups $GUEST_GROUP
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+X11Forwarding no
+AllowAgentForwarding no
+PermitTunnel no
+GatewayPorts no
+EOF
+  mkdir -p "$(dirname "$SSHD_DROPIN")"
+  cat >"$SSHD_DROPIN" <<'EOF'
+# guest-user: sshd binds the Tailscale address, so start after tailscaled and retry until it is up.
+[Unit]
+After=tailscaled.service guest-user-net.service
+Wants=tailscaled.service guest-user-net.service
+StartLimitIntervalSec=0
+[Service]
+Restart=on-failure
+RestartSec=5
+EOF
+}
+
+add() {
+  local name=$1 key=$2 cpu=$3 mem=$4 ip
+  [[ "$name" != "$OWNER" && "$OWNER" != root ]] || die "run as your normal user (it uses sudo), and not for your own account"
+  command -v tmux >/dev/null || die "tmux is missing (pacman -S tmux)"
+  command -v nft >/dev/null || die "nft is missing (pacman -S nftables)"
+  ip=$(ts_ip); [[ -n "$ip" ]] || die "Tailscale has no IPv4 address; is tailscaled up?"
+
+  if id "$name" >/dev/null 2>&1; then
+    echo "account $name exists; refreshing its settings"
+    id -nG "$name" | tr ' ' '\n' | grep -qx -E 'wheel|sudo|docker|libvirt|kvm|adm|sys' && die "$name has admin-like groups; remove them by hand first"
+  else
+    useradd --create-home --shell /bin/bash "$name"
+  fi
+  usermod -p '*' "$name"                    # no password at all; SSH key only
+  chmod 700 "/home/$name"
+  [[ "$(stat -c %a "/home/$OWNER")" == 700 ]] || { chmod 700 "/home/$OWNER"; echo "made /home/$OWNER private (was readable by others)"; }
+  install -d -m 700 -o "$name" -g "$name" "/home/$name/.ssh"
+  grep -qxF "$key" "/home/$name/.ssh/authorized_keys" 2>/dev/null || echo "$key" >>"/home/$name/.ssh/authorized_keys"
+  chown "$name:$name" "/home/$name/.ssh/authorized_keys"; chmod 600 "/home/$name/.ssh/authorized_keys"
+
+  groupadd -f "$GUEST_GROUP"; usermod -aG "$GUEST_GROUP" "$name"
+  groupadd -f "$PAIR_GROUP"; usermod -aG "$PAIR_GROUP" "$OWNER"; usermod -aG "$PAIR_GROUP" "$name"
+  install -d -m 2770 -o root -g "$PAIR_GROUP" "$SHARED"
+  command -v setfacl >/dev/null && setfacl -d -m "g:$PAIR_GROUP:rwX" "$SHARED"
+  write_pair
+
+  local conf; conf=$(slice_conf "$name")
+  mkdir -p "$(dirname "$conf")"
+  printf '[Slice]\n# guest-user limits, so a guest cannot slow down the owner'"'"'s agents\nCPUQuota=%s\nMemoryMax=%s\nTasksMax=2048\n' "$cpu" "$mem" >"$conf"
+
+  write_net
+  write_sshd "$ip"
+  sshd -t || { rm -f "$SSHD_CONF"; die "sshd rejected the config; removed it, nothing else changed in sshd"; }
+  systemctl daemon-reload
+  systemctl enable --now guest-user-net.service >/dev/null
+  systemctl restart guest-user-net.service
+  systemctl enable sshd.service >/dev/null 2>&1
+  systemctl restart sshd.service
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    ufw allow in on tailscale0 to any port "$PORT" proto tcp comment guest-user >/dev/null
+  fi
+
+  echo "ready: $name (cpu $cpu, memory $mem, shared folder $SHARED, shared terminal: pair)"
+  echo "note: you joined group $PAIR_GROUP; open a new SSH session before using $SHARED or pair"
+  cat <<EOF
+
+Tailscale (admin console), two steps:
+1. Users -> Invite users -> the guest's email (free plan: up to 6 users).
+2. Access controls: let the guest reach only this machine's port $PORT. Add to "grants":
+     { "src": ["GUEST-EMAIL"], "dst": ["$ip"], "ip": ["tcp:$PORT"] }
+   If your policy still has the default allow-all grant/ACL (src "*"), change that src to
+   ["autogroup:admin"] first (plus any tags you rely on), or the guest could reach everything.
+Then the guest connects with: ssh -p $PORT $name@$ip
+EOF
+}
+
+set_lock() {
+  local name=$1 mode=$2
+  id "$name" >/dev/null 2>&1 || die "no account $name"
+  [[ "$name" != "$OWNER" ]] || die "refusing to change your own account"
+  guests | grep -qx "$name" || die "$name is not a guest account"
+  if [[ "$mode" == lock ]]; then
+    usermod --expiredate 1 "$name"
+    loginctl terminate-user "$name" 2>/dev/null || true
+    local left; left=$(pgrep -u "$name" -c || true)
+    [[ "${left:-0}" == 0 ]] || echo "note: $left process(es) of $name still running; end them with: sudo loginctl kill-user $name"
+    echo "locked $name (home folder kept)"
+  else
+    usermod --expiredate '' "$name"; echo "unlocked $name"
+  fi
+}
+
+status() {
+  local names=("$@") n
+  [[ ${#names[@]} -gt 0 ]] || mapfile -t names < <(guests)
+  [[ ${#names[@]} -gt 0 ]] || { echo "no guest accounts"; return; }
+  for n in "${names[@]}"; do
+    id "$n" >/dev/null 2>&1 || { echo "$n: no such account"; continue; }
+    local state="run with sudo to see" lim exp
+    if [[ $EUID -eq 0 ]]; then
+      exp=$(chage -l "$n" | awk -F': ' '/Account expires/{print $2}')
+      [[ "$exp" == never ]] && state=active || state="locked"
+    fi
+    lim=$(grep -h -E '^(CPUQuota|MemoryMax)=' "$(slice_conf "$n")" 2>/dev/null | paste -sd' ')
+    echo "$n: $state  limits: ${lim:-none}  sessions: $(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$n" '$3==u' | wc -l)"
+  done
+  echo "shared: $SHARED ($(stat -c '%A %G' "$SHARED" 2>/dev/null || echo missing))  sshd: $(systemctl is-active sshd)  net limits: $(systemctl is-active guest-user-net 2>/dev/null)"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  add)
+    [[ $# -ge 1 ]] || die 'usage: guest-user add NAME --key "ssh-ed25519 AAAA..." [--cpu 400%] [--mem 8G]'
+    name=$1; shift; key=""; cpu=400%; mem=8G
+    valid_name "$name"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --key) key="${2:?--key needs the guest public key}"; shift 2 ;;
+        --cpu) cpu="${2:?--cpu needs a value like 400%}"; shift 2 ;;
+        --mem) mem="${2:?--mem needs a value like 8G}"; shift 2 ;;
+        *) die "unknown option: $1" ;;
+      esac
+    done
+    [[ -n "$key" ]] || die 'add needs --key "ssh-ed25519 AAAA..." (the guest makes one with: ssh-keygen -t ed25519)'
+    valid_key "$key"
+    [[ "$cpu" =~ ^[0-9]+%$ ]] || die "--cpu must look like 400% (100% = one core)"
+    [[ "$mem" =~ ^[0-9]+[KMGT]$ ]] || die "--mem must look like 8G"
+    need_root add "$name" --key "$key" --cpu "$cpu" --mem "$mem"; add "$name" "$key" "$cpu" "$mem" ;;
+  lock|unlock) [[ $# -eq 1 ]] || die "usage: guest-user $cmd NAME"; valid_name "$1"; need_root "$cmd" "$1"; set_lock "$1" "$cmd" ;;
+  status) status "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *) die "unknown command: $cmd (add | lock | unlock | status)" ;;
+esac
