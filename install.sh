@@ -123,6 +123,9 @@ link_pi_paths() {
   link_path .local/bin/remind
   link_path .local/bin/laptop-mode
   link_path .local/bin/guest-user
+  link_path .local/bin/machine-hygiene
+  link_path .config/systemd/user/machine-hygiene.service
+  link_path .config/systemd/user/machine-hygiene.timer
 }
 
 if [[ "$pi_only" == true ]]; then

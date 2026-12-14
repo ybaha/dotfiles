@@ -1,0 +1,6 @@
+[Unit]
+Description=List stale dev servers and browsers (read-only; see journalctl --user -u machine-hygiene)
+[Service]
+Type=oneshot
+Nice=19
+ExecStart=%h/.local/bin/machine-hygiene
