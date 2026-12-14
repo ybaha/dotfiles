@@ -44,9 +44,10 @@ VERIFY_PART = {
 }
 SECTION_ENTRY_MAX = 6
 GIT_TIMEOUT = 10
-# Pi sessions are large: read the newest few files of a worker, and only the first few MB of each.
+# Pi sessions are large: read a worker's newest few files, each streamed with a cheap prefilter.
+# A session line with a tool call always spells the call name exactly this way (compact JSON).
 SESSION_FILE_MAX = 8
-SESSION_BYTES_MAX = 2 * 1024 * 1024
+AGENT_CALL_MARK = '"name":"Agent"'
 WORKER_HINT = "where.sh --max-lines 40"
 LEDGER_HINT = "ledger.sh render"
 
@@ -156,7 +157,7 @@ def sessions_dir(worktree: str, root: Path | None = None) -> Path | None:
 
 def line_agent_calls(line: str) -> int:
     """Agent tool calls in one session line (an assistant message may carry several)."""
-    if "Agent" not in line:
+    if AGENT_CALL_MARK not in line:
         return 0
     try:
         entry = json.loads(line)
@@ -176,15 +177,17 @@ def line_agent_calls(line: str) -> int:
 
 
 def file_agent_calls(path: Path) -> int:
-    """Agent tool calls in one session file, streamed line by line under a byte cap."""
+    """Agent tool calls in one session file: streamed whole, lines without the mark are skipped.
+
+    Not the head or a byte window: a 5 MB session can end with the helpers that matter, and the
+    substring prefilter keeps a whole-file pass cheap.
+    """
     total = 0
-    consumed = 0
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
-                consumed += len(line)
-                if consumed > SESSION_BYTES_MAX:
-                    break
+                if AGENT_CALL_MARK not in line:
+                    continue
                 total += line_agent_calls(line)
     except OSError:
         return 0

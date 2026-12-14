@@ -381,9 +381,10 @@ class WhereTests(unittest.TestCase):
 
     @staticmethod
     def agent_message(*names):
-        """One assistant message carrying the given tool calls."""
+        """One assistant message carrying the given tool calls, written like Pi writes it."""
         content = [{'type': 'toolCall', 'name': name, 'id': f'c{i}'} for i, name in enumerate(names)]
-        return json.dumps({'type': 'message', 'message': {'role': 'assistant', 'content': content}})
+        return json.dumps({'type': 'message', 'message': {'role': 'assistant', 'content': content}},
+                          separators=(',', ':'))
 
     def test_running_line_counts_the_agents_its_session_launched(self):
         wt = self.make_wt('helpers', ahead=1)
@@ -395,6 +396,25 @@ class WhereTests(unittest.TestCase):
         ])
         out = self.run_where().stdout
         self.assertIn('RUNNING: helpers · 3 helpers', out)
+
+    def test_an_agent_call_after_the_first_two_megabytes_is_counted(self):
+        wt = self.make_wt('big', ahead=1)
+        self.worker('big', 't2', status='working', wt=wt)
+        padding = [json.dumps({'type': 'message', 'message': {'role': 'user', 'content': 'x' * 4000}})
+                   for _ in range(600)]
+        self.assertGreater(sum(len(line) + 1 for line in padding), 2 * 1024 * 1024)
+        self.write_session(wt, padding + [self.agent_message('Agent')])
+        out = self.run_where().stdout
+        self.assertIn('RUNNING: big · 1 helpers', out)
+
+    def test_the_word_agent_in_a_message_is_not_an_agent_call(self):
+        wt = self.make_wt('talk', ahead=1)
+        self.worker('talk', 't2', status='working', wt=wt)
+        text_only = json.dumps({'type': 'message', 'message': {
+            'role': 'assistant', 'content': [{'type': 'text', 'text': 'Agent Agent'}]}})
+        self.write_session(wt, [text_only])
+        out = self.run_where().stdout
+        self.assertIn('RUNNING: talk · 0 helpers', out)
 
     def test_no_session_dir_omits_the_helpers_suffix(self):
         wt = self.make_wt('nodir', ahead=1)
