@@ -52,6 +52,7 @@ class WhereTests(unittest.TestCase):
             'LEAD_PLANS_DIR': str(self.plans),
             'HC_TERMINAL_ID': LEAD,
             'PATH': f'{FAKE_HC_BIN}:{os.environ["PATH"]}',
+            'PI_SESSIONS_DIR': str(Path(self.tmp.name) / 'sessions'),
         }
         self.terms = {LEAD: {'name': 'lead', 'status': 'idle', 'state': 'live'}}
         self.flush_hc()
@@ -369,6 +370,66 @@ class WhereTests(unittest.TestCase):
         self.worker('run', 't2', status='working')
         out = self.run_where().stdout
         self.assertIn('RUNNING: run', out)
+
+    def write_session(self, wt, lines, name='s1.jsonl'):
+        """One Pi session file in the folder Pi would use for this cwd."""
+        folder = Path(self.env['PI_SESSIONS_DIR']) / ('--' + str(wt).strip('/').replace('/', '-') + '--')
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_text(''.join(line + '\n' for line in lines))
+        return path
+
+    @staticmethod
+    def agent_message(*names):
+        """One assistant message carrying the given tool calls."""
+        content = [{'type': 'toolCall', 'name': name, 'id': f'c{i}'} for i, name in enumerate(names)]
+        return json.dumps({'type': 'message', 'message': {'role': 'assistant', 'content': content}})
+
+    def test_running_line_counts_the_agents_its_session_launched(self):
+        wt = self.make_wt('helpers', ahead=1)
+        self.worker('helpers', 't2', status='working', wt=wt)
+        self.write_session(wt, [
+            self.agent_message('Agent', 'Agent'),
+            'not json at all',  # a torn line never counts and never raises
+            self.agent_message('read', 'Agent'),
+        ])
+        out = self.run_where().stdout
+        self.assertIn('RUNNING: helpers · 3 helpers', out)
+
+    def test_no_session_dir_omits_the_helpers_suffix(self):
+        wt = self.make_wt('nodir', ahead=1)
+        self.worker('nodir', 't2', status='working', wt=wt)
+        out = self.run_where().stdout
+        self.assertIn('RUNNING: nodir', out)
+        self.assertNotIn('helpers', out)
+
+    def test_a_worker_with_no_agent_calls_reads_zero_helpers(self):
+        wt = self.make_wt('solo', ahead=1)
+        self.worker('solo', 't2', status='working', wt=wt)
+        self.write_session(wt, [self.agent_message('read', 'bash')])
+        out = self.run_where().stdout
+        self.assertIn('RUNNING: solo · 0 helpers', out)
+
+    def test_sessions_older_than_the_spawn_are_not_counted(self):
+        wt = self.make_wt('old', ahead=1)
+        self.worker('old', 't2', status='working', wt=wt)
+        state = json.loads((self.root / 'old.json').read_text())
+        state['spawnedAt'] = '2026-01-02T00:00:00Z'
+        (self.root / 'old.json').write_text(json.dumps(state))
+        path = self.write_session(wt, [self.agent_message('Agent')], name='s0.jsonl')
+        os.utime(path, (1000000000, 1000000000))  # 2001: before the worker existed
+        self.write_session(wt, [self.agent_message('Agent', 'Agent')], name='s1.jsonl')
+        out = self.run_where().stdout
+        self.assertIn('RUNNING: old · 2 helpers', out)
+
+    def test_done_worker_line_carries_the_helper_count_too(self):
+        wt = self.make_wt('fin', ahead=1)
+        self.worker('fin', 't2', status='done', wt=wt)
+        self.write_done('fin')
+        self.write_verify('fin', head=self.branch_head('fin'))
+        self.write_session(wt, [self.agent_message('Agent')])
+        out = self.run_where().stdout
+        self.assertIn('fin (1 ahead, 0m) · 1 helpers', out)
 
     def test_running_header_ledger_item_only(self):
         self.write_ledger([{'id': 7, 'kind': 'running', 'text': 'bg task', 'status': 'open', 'updated_at': 1}])

@@ -44,6 +44,9 @@ VERIFY_PART = {
 }
 SECTION_ENTRY_MAX = 6
 GIT_TIMEOUT = 10
+# Pi sessions are large: read the newest few files of a worker, and only the first few MB of each.
+SESSION_FILE_MAX = 8
+SESSION_BYTES_MAX = 2 * 1024 * 1024
 WORKER_HINT = "where.sh --max-lines 40"
 LEDGER_HINT = "ledger.sh render"
 
@@ -101,6 +104,16 @@ def done_age_seconds(path: Path, now: float) -> float | None:
     return max(0.0, now - stamped)
 
 
+def stamp_seconds(raw: object) -> float | None:
+    """Seconds since the epoch for a state timestamp (``2026-01-02T03:04:05Z``); None if unreadable."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return datetime.strptime(raw, DONE_AT_FORMAT).replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
 def format_age(seconds: float | None) -> str:
     """``40m`` under an hour, ``2h`` under two days, else ``2d``; unknown omits the age."""
     if seconds is None:
@@ -121,6 +134,90 @@ def entry_line(slug: str, parts: list[str], age: str) -> str:
     if age:
         parts = [*parts, age]
     return f"{slug} ({join_by(', ', parts)})"
+
+
+def sessions_root() -> Path:
+    """Where Pi stores its session files (``PI_SESSIONS_DIR`` overrides it, for tests)."""
+    raw = os.environ.get("PI_SESSIONS_DIR")
+    return Path(raw) if raw else Path.home() / ".pi/agent/sessions"
+
+
+def sessions_dir(worktree: str, root: Path | None = None) -> Path | None:
+    """Pi's session folder for a worker cwd, or None when there is none.
+
+    Pi names the folder after the cwd: ``/home/x/wt`` becomes ``--home-x-wt--`` under the sessions
+    root. A worker that never ran (or a machine where Pi was not used) simply has no folder.
+    """
+    if not worktree:
+        return None
+    directory = (root or sessions_root()) / ("--" + worktree.strip("/").replace("/", "-") + "--")
+    return directory if directory.is_dir() else None
+
+
+def line_agent_calls(line: str) -> int:
+    """Agent tool calls in one session line (an assistant message may carry several)."""
+    if "Agent" not in line:
+        return 0
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return 0  # a torn last line of a session being written right now
+    message = entry.get("message") if isinstance(entry, dict) else None
+    if not isinstance(message, dict):
+        return 0
+    content = message.get("content")
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        1
+        for item in content
+        if isinstance(item, dict) and item.get("type") == "toolCall" and item.get("name") == "Agent"
+    )
+
+
+def file_agent_calls(path: Path) -> int:
+    """Agent tool calls in one session file, streamed line by line under a byte cap."""
+    total = 0
+    consumed = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                consumed += len(line)
+                if consumed > SESSION_BYTES_MAX:
+                    break
+                total += line_agent_calls(line)
+    except OSError:
+        return 0
+    return total
+
+
+def agent_calls(worktree: str, since: float | None = None) -> int | None:
+    """Agent tool calls in a worker's Pi sessions, or None when the session folder is missing.
+
+    Only files written after ``since`` (the worker's ``spawnedAt``) are read: an older session in the
+    same cwd belongs to a previous worker and its helpers are not this worker's delegation.
+    """
+    directory = sessions_dir(worktree)
+    if directory is None:
+        return None
+    try:
+        paths = sorted(directory.glob("*.jsonl"))
+    except OSError:
+        return None
+    selected = []
+    for path in paths:
+        try:
+            if since is None or path.stat().st_mtime >= since:
+                selected.append(path)
+        except OSError:
+            continue
+    return sum(file_agent_calls(path) for path in selected[-SESSION_FILE_MAX:])
+
+
+def helpers_suffix(worktree: str, spawned_at: float | None) -> str:
+    """``· N helpers`` for a worker line: how many subagents its own session launched."""
+    count = agent_calls(worktree, spawned_at)
+    return "" if count is None else f" · {count} helpers"
 
 
 def section_line(header: str, entries: list[str]) -> str:
@@ -813,6 +910,7 @@ def main() -> None:
                 "repo": repo,
                 "base": base,
                 "base_sha": data.get("baseSha") if isinstance(data.get("baseSha"), str) else "",
+                "spawned_at": stamp_seconds(data.get("spawnedAt")),
                 "fix": data.get("fix"),
                 "ahead": 0,
                 "dirty": 0,
@@ -905,6 +1003,7 @@ def main() -> None:
             age_seconds = done_age_seconds(done_marker_file(slug, root), now)
             age = format_age(age_seconds)
             is_verified, entry = finished_entry(root, slug, head, ahead, dirty, age)
+            entry += helpers_suffix(row["wt"], row["spawned_at"])
             if is_verified:
                 verified_parts.append((age_order(age_seconds), entry))
             else:
@@ -913,13 +1012,15 @@ def main() -> None:
             merged_clean_slugs.append(slug)
 
         if hc_status == "working":
-            running_worker_slugs.append(slug)
+            running_worker_slugs.append(slug + helpers_suffix(row["wt"], row["spawned_at"]))
         elif hc_status in ("idle", "done"):
             if not has_done and not merged and ahead > 0:
                 if helpers_active(row["wt"]):
-                    running_worker_slugs.append(slug)
+                    running_worker_slugs.append(slug + helpers_suffix(row["wt"], row["spawned_at"]))
                 else:
-                    running_idle_slugs.append(f"{slug} (idle, no report)")
+                    running_idle_slugs.append(
+                        f"{slug} (idle, no report{helpers_suffix(row['wt'], row['spawned_at'])})"
+                    )
 
     worker_need_lines: list[str] = []
     if error_slugs:
