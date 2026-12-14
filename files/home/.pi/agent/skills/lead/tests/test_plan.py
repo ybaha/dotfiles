@@ -55,6 +55,14 @@ with open(os.path.join(root, slug + ".json"), "w", encoding="utf-8") as handle:
                "base": base, "baseSha": base_sha}, handle)
 if os.environ.get("LEAD_SPAWN_FAIL_AFTER") == slug:
     sys.exit(4)  # fails after the branch and the state exist, like a real wonky spawn
+if os.environ.get("LEAD_SPAWN_UNDELIVERED") == slug:
+    # like the real spawn.sh: the worktree and terminal exist, the brief never reached the worker
+    brief = argv[argv.index("--brief") + 1]
+    print("slug=" + slug)
+    print("terminal=t-" + slug)
+    print("ERROR: " + slug + " did not receive its brief (no turn started within 1 s);"
+          " run: tell.sh " + slug + " --file " + brief)
+    sys.exit(1)
 '''
 
 
@@ -96,6 +104,7 @@ class PlanCase(unittest.TestCase):
         )
         self.env.pop("LEAD_SPAWN_FAIL", None)
         self.env.pop("LEAD_SPAWN_FAIL_AFTER", None)
+        self.env.pop("LEAD_SPAWN_UNDELIVERED", None)
         self.env.pop("LEAD_SPAWN_SLEEP", None)
         self.env.pop("LEAD_PLAN_SPAWN_TIMEOUT", None)
 
@@ -546,6 +555,35 @@ class NextTests(PlanCase):
         )
         self.assertEqual(self.statuses(), {"a": "failed", "b": "pending"})
         self.assertEqual(len(self.spawns()), 1)
+
+    def test_a_worker_that_did_not_get_its_brief_is_running_not_failed(self):
+        """spawn.sh exits 1 but the worktree and terminal exist: never advise deleting the branch."""
+        self.add_task("a")
+        self.add_task("b", "--blocked-by", "a")
+        env = dict(self.env, LEAD_SPAWN_UNDELIVERED="a")
+        out = self.run_plan("next", "demo", env=env)
+        self.assertEqual(out.returncode, 1)
+        brief = self.briefs / "a.md"
+        self.assertEqual(
+            out.stdout,
+            "slug=a\n"
+            "terminal=t-a\n"
+            "started a (impl) without its brief\n"
+            "the worktree and terminal exist, so the task stays running; deliver the brief with:\n"
+            f"ERROR: a did not receive its brief (no turn started within 1 s);"
+            f" run: tell.sh a --file {brief}\n"
+            "waiting b (after a)\n",
+        )
+        self.assertNotIn("delete the branch", out.stdout)
+        self.assertEqual(self.statuses(), {"a": "running", "b": "pending"})
+        self.assertIsNone(self.store()["tasks"][0].get("reason"))
+
+        # The next run neither respawns a nor calls it failed; b waits on it.
+        again = self.run_plan("next", "demo")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(again.stdout, "waiting b (after a)\nnothing ready; running: a\n")
+        self.assertEqual(len(self.spawns()), 1)
+        self.assertEqual(self.statuses(), {"a": "running", "b": "pending"})
 
     def test_a_failed_spawn_leaves_the_task_pending_and_exits_1(self):
         self.add_task("a")
