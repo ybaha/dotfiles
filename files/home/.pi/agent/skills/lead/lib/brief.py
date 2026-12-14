@@ -15,7 +15,7 @@ Schema: ``../schemas/brief-header.v1.json`` (tests assert it matches the datacla
 
 CLI (used by scripts/spawn.sh):
   brief.py check FILE [--slug S] [--roles FILE]  # header as compact JSON, or null
-  brief.py pin FILE --base SHA --out PATH        # write the brief with base pinned
+  brief.py pin FILE --base SHA --out PATH [--worktree W --main M --branch B]
 """
 from __future__ import annotations
 
@@ -338,14 +338,87 @@ def read_roles(path: str | os.PathLike[str]) -> set[str]:
 
 # --- pinning and file globs ---------------------------------------------------
 
+WHERE_MARKER: Final = "## Where you work (added by spawn.sh)"
 
-def pin(text: str, base_sha: str) -> str:
+
+def where_section(worktree: str, main: str, branch: str) -> str:
+    """The block ``spawn.sh`` adds: where the worker writes, and that the main checkout is read-only."""
+    return (
+        f"{WHERE_MARKER}\n"
+        f"- Your worktree: `{worktree}` (branch `{branch}`). Create, edit and commit files only here."
+        " Use paths relative to it.\n"
+        f"- The main checkout `{main}` is read-only for you: you may read files there (for example"
+        " untracked data the brief points to), but never create, edit or delete anything in it."
+        f" If the brief gives an absolute path inside `{main}` for a file you must change, change the"
+        " same relative path inside your worktree instead.\n\n"
+    )
+
+
+def _strip_where_section(text: str) -> str:
+    """``text`` without a ``WHERE_MARKER`` block, so a respawn replaces it instead of adding one."""
+    if WHERE_MARKER not in text:
+        return text
+    lines = text.split("\n")
+    kept: list[str] = []
+    index = 0
+    while index < len(lines):
+        if lines[index].rstrip("\r").strip() != WHERE_MARKER:
+            kept.append(lines[index])
+            index += 1
+            continue
+        index += 1
+        while index < len(lines):
+            line = lines[index]
+            index += 1
+            if not line.strip():  # the blank line that closes the section
+                break
+    return "\n".join(kept)
+
+
+def with_where_section(text: str, worktree: str, main: str, branch: str) -> str:
+    """``text`` with the worktree section right after the header block (or first, without a header).
+
+    Idempotent: the section already there is removed before the new one goes in, so pinning the same
+    brief twice (a respawn pins the pristine base brief) never leaves two of them.
+    """
+    body = _strip_where_section(text)
+    newline = "\r\n" if "\r\n" in body else "\n"
+    section = where_section(worktree, main, branch)
+    if newline != "\n":
+        section = section.replace("\n", newline)
+    lines = [line.rstrip("\r") for line in body.split("\n")]
+    closing = -1
+    if lines and lines[0] == "---":
+        for index in range(1, len(lines)):
+            if lines[index].strip() == "---":
+                closing = index
+                break
+    if closing < 0:
+        return section + body.lstrip("\r\n")
+    head = newline.join(lines[: closing + 1])
+    rest = newline.join(lines[closing + 1 :]).lstrip("\r\n")
+    return f"{head}{newline}{newline}{section}{rest}"
+
+
+def pin(text: str, base_sha: str, *, worktree: str = "", main: str = "", branch: str = "") -> str:
     """``text`` with its header ``base:`` value replaced by ``base_sha``; every other byte kept.
 
     Only the ``base`` line changes (a trailing comment on it belongs to the old value and goes),
     and it keeps its own line ending: a CRLF brief stays CRLF. A brief without front matter is
     returned unchanged.
+
+    With ``worktree``, ``main`` and ``branch`` it also carries one ``WHERE_MARKER`` section that says
+    where the worker writes and that the main checkout is read-only; pinning again replaces that
+    section instead of stacking a second one.
     """
+    pinned = _pin_base(text, base_sha)
+    if worktree and main and branch:
+        return with_where_section(pinned, worktree, main, branch)
+    return pinned
+
+
+def _pin_base(text: str, base_sha: str) -> str:
+    """``pin`` without the worktree section: the header's ``base:`` line points at ``base_sha``."""
     if parse(text)[0] is None:
         return text
     if not BASE_RE.match(base_sha):
@@ -412,8 +485,8 @@ def _check(path: str, slug: str | None, roles_file: str | None) -> int:
     return 0
 
 
-def _pin(path: str, base_sha: str, out_path: str) -> int:
-    pinned = pin(_read_text(path), base_sha)
+def _pin(path: str, base_sha: str, out_path: str, worktree: str, main: str, branch: str) -> int:
+    pinned = pin(_read_text(path), base_sha, worktree=worktree, main=main, branch=branch)
     out = Path(out_path)
     statepath.guard_write(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -440,11 +513,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     pin_cmd.add_argument("file")
     pin_cmd.add_argument("--base", required=True)
     pin_cmd.add_argument("--out", required=True)
+    pin_cmd.add_argument("--worktree", default="", help="the worker's worktree path (adds the where-you-work section)")
+    pin_cmd.add_argument("--main", default="", help="the main checkout path, read-only for the worker")
+    pin_cmd.add_argument("--branch", default="", help="the worker's branch")
     args = parser.parse_args(argv)
+    where = (args.worktree, args.main, args.branch) if args.cmd == "pin" else ("", "", "")
+    if any(where) and not all(where):
+        parser.error("--worktree, --main and --branch go together")
     try:
         if args.cmd == "check":
             return _check(args.file, args.slug, args.roles)
-        return _pin(args.file, args.base, args.out)
+        return _pin(args.file, args.base, args.out, *where)
     except (BriefError, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
