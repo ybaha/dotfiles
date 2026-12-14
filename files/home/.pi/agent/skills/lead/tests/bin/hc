@@ -4,6 +4,11 @@
 {"terminals": {"t1": {"name": "w", "status": "idle", "status_ms": 0, "send_rc": 0}},
  "events": [ ... json lines printed by `hc events` ... ]}
 Sends are appended to $FAKE_HC_DIR/sends.jsonl as {"to", "text"}.
+
+Like the real (clap) hc, `send` takes its text after `--` when it starts with a dash:
+`hc send t1 -- "--- brief"` works, `hc send t1 "--- brief"` exits 2 as an unknown option.
+A send that lands starts the terminal: its status becomes "working" and its `turn` grows by one,
+unless the terminal sets "starts": false (the brief was pasted but no turn began).
 """
 import json
 import os
@@ -11,7 +16,8 @@ import sys
 import time
 
 root = os.environ['FAKE_HC_DIR']
-state = json.load(open(os.path.join(root, 'state.json')))
+state_path = os.path.join(root, 'state.json')
+state = json.load(open(state_path))
 terms = state.get('terminals', {})
 args = sys.argv[1:]
 cmd = args[0] if args else ''
@@ -24,6 +30,13 @@ def find(ref):
     return None, None
 
 
+def save():
+    tmp = state_path + '.%d' % os.getpid()
+    with open(tmp, 'w') as handle:
+        json.dump(state, handle)
+    os.replace(tmp, state_path)
+
+
 if cmd == 'ls':
     print(json.dumps({'terminals': [
         {'address': a, 'name': t.get('name'), 'state': t.get('state', 'live'), 'status': t.get('status')}
@@ -33,14 +46,28 @@ elif cmd == 'get':
     if t is None:
         sys.exit(3)  # like hc: not_found
     print(json.dumps({'address': addr, 'name': t.get('name'), 'state': t.get('state', 'live'),
-                      'status': {'state': t.get('status'), 'app': t.get('app')}, 'status_ms': t.get('status_ms', 0)}))
+                      'status': {'state': t.get('status'), 'app': t.get('app')},
+                      'status_ms': t.get('status_ms', 0), 'turn': t.get('turn', 0)}))
 elif cmd == 'send':
-    addr, t = find(args[1])
+    rest = args[1:]
+    if '--' in rest:
+        rest = [item for item in rest if item != '--']
+    elif len(rest) > 1 and rest[1].startswith('-'):
+        sys.stderr.write("error: unexpected argument '%s' found\n\nUsage: hc send <target> [--] <text>\n"
+                         % rest[1])
+        sys.exit(2)
+    if len(rest) < 2:
+        sys.exit(2)
+    addr, t = find(rest[0])
     time.sleep(float(os.environ.get('FAKE_HC_SEND_SLEEP', 0)))
     rc = (t or {}).get('send_rc', 0 if t else 1)
     if rc == 0:
         with open(os.path.join(root, 'sends.jsonl'), 'a') as handle:
-            handle.write(json.dumps({'to': addr, 'text': args[2]}) + '\n')
+            handle.write(json.dumps({'to': addr, 'text': rest[1]}) + '\n')
+        if t.get('starts', True):
+            t['status'] = 'working'
+            t['turn'] = int(t.get('turn', 0)) + 1
+            save()
     sys.exit(rc)
 elif cmd == 'events':
     for event in state.get('events', []):

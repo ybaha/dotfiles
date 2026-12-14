@@ -79,9 +79,10 @@ fi
 [[ -n "${TEXT//[[:space:]]/}" ]] || usage_die "$USAGE"
 
 # hc send pastes the text and presses Enter; never force a blocked dialog.
+# `--` ends hc's options: a brief starts with `---`, which clap would reject as an unknown flag.
 # Its stderr is folded into the one refusal line, so a failure is never silent.
 HC_ERR=""
-if ! HC_ERR="$(hc send "$TERMINAL" "$TEXT" 2>&1 >/dev/null)"; then
+if ! HC_ERR="$(hc send "$TERMINAL" -- "$TEXT" 2>&1 >/dev/null)"; then
   HC_ERR="${HC_ERR%%$'\n'*}"
   echo "refuse: hc send to ${TERMINAL} failed${HC_ERR:+ (${HC_ERR})}; inspect hc get/read ${TERMINAL} before retrying" >&2
   exit 1
