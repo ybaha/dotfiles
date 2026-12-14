@@ -55,6 +55,9 @@ SIGTERM_EXIT: Final = 143
 NO_HEADER_REASON: Final = "no brief header: not verified"
 MAX_PASSES: Final = 2  # checks per run: the first pass plus the one a queued rerun can add
 KINDS: Final[tuple[str, ...]] = tuple(item.value for item in brief.Kind)
+# The verifier runs next to a lead that commits and merges: a git call that takes index.lock (status
+# refreshes the index) can make that commit fail. Optional locks off, as lib/where.py does.
+GIT_ENV: Final[dict[str, str]] = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 
 
 class VerifyError(ValueError):
@@ -259,7 +262,9 @@ def _worktree(state: Mapping[str, object], slug: str) -> str:
 def _git(worktree: str, *args: str) -> str | None:
     """Stripped stdout of a git command, or None when it failed."""
     try:
-        done = subprocess.run(["git", "-C", worktree, *args], capture_output=True, text=True, timeout=120)
+        done = subprocess.run(
+            ["git", "-C", worktree, *args], capture_output=True, text=True, timeout=120, env=GIT_ENV
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout.strip() if done.returncode == 0 else None
@@ -267,7 +272,7 @@ def _git(worktree: str, *args: str) -> str | None:
 
 def _git_raw(worktree: str, *args: str) -> str | None:
     try:
-        done = subprocess.run(["git", "-C", worktree, *args], capture_output=True, timeout=120)
+        done = subprocess.run(["git", "-C", worktree, *args], capture_output=True, timeout=120, env=GIT_ENV)
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None

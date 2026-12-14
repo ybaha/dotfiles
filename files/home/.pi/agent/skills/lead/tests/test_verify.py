@@ -262,6 +262,27 @@ class FailureTests(VerifyCase):
                          self.result()["reasons"])
 
 
+class GitLockTests(VerifyCase):
+    """The verifier must not take index.lock while a lead commits or merges next door."""
+
+    def test_every_git_call_runs_with_optional_locks_off(self):
+        calls = []
+        real = subprocess.run
+
+        def spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return real(*args, **kwargs)
+
+        with mock.patch.object(verify.subprocess, "run", spy):
+            verify.dirty_paths(self.wt)
+            verify.changed_paths(self.wt, self.base_sha)
+            verify._git(self.wt, "rev-parse", "HEAD")
+        self.assertTrue(calls)
+        for args, kwargs in calls:
+            self.assertEqual(kwargs.get("env", {}).get("GIT_OPTIONAL_LOCKS"), "0", args)
+        self.assertEqual(verify.GIT_ENV["GIT_OPTIONAL_LOCKS"], "0")
+
+
 class KindTests(VerifyCase):
     """Commits and the check are owed by ``code`` alone; research and review may skip both."""
 
