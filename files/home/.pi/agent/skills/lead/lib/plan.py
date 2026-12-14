@@ -751,6 +751,37 @@ def _started_label(task: Task) -> str:
     return f"{task.role}, {task.group}" if task.group else task.role
 
 
+def _echo_spawn(done: subprocess.CompletedProcess[str] | None, skip: str | None = None) -> None:
+    """spawn.sh's own output, reprinted as if it had inherited the terminal.
+
+    The spawn is captured so its last line can be read: a failed delivery still created the
+    worktree and the terminal, and that ERROR line carries the fix. ``skip`` drops the one line the
+    caller prints itself, so the fix is never shown twice.
+    """
+    if done is None:
+        return
+    out = [line for line in (done.stdout or "").splitlines() if line != skip]
+    if out:
+        print("\n".join(out))
+    if done.stderr:
+        print(done.stderr, end="" if done.stderr.endswith("\n") else "\n", file=sys.stderr)
+
+
+def undelivered_brief(done: subprocess.CompletedProcess[str] | None) -> str | None:
+    """The spawn.sh line that says the brief never reached the worker, or None.
+
+    That exit 1 is not a failed spawn: the worktree, the branch and the terminal exist and the
+    worker is sitting at its start screen, so the task is spawned and needs one ``tell.sh`` call.
+    Calling it failed would advise deleting a branch a live worker is using.
+    """
+    if done is None:
+        return None
+    for line in (done.stdout or "").splitlines():
+        if line.startswith("ERROR: ") and "did not receive its brief" in line:
+            return line
+    return None
+
+
 def _spawn_failure(done: subprocess.CompletedProcess[str] | None, limit: float) -> str | None:
     """Why one spawn call failed, or None when it succeeded (``None`` done means it timed out)."""
     if done is None:
@@ -786,10 +817,32 @@ def cmd_next(args: argparse.Namespace) -> int:
                     print(f"would start {task.slug}")
                     continue
                 try:
-                    done = subprocess.run(_spawn_cmd(plan, task, task.slug in dependents), timeout=limit)
-                except subprocess.TimeoutExpired:
+                    done = subprocess.run(
+                        _spawn_cmd(plan, task, task.slug in dependents),
+                        timeout=limit,
+                        capture_output=True,
+                        text=True,
+                    )
+                except subprocess.TimeoutExpired as expired:
                     done = None
+                    partial = expired.stdout or ""
+                    if isinstance(partial, bytes):
+                        partial = partial.decode("utf-8", "replace")
+                    if partial:
+                        print(partial, end="" if partial.endswith("\n") else "\n")
                 failure = _spawn_failure(done, limit)
+                undelivered = undelivered_brief(done)
+                _echo_spawn(done, skip=undelivered)
+                if undelivered is not None:
+                    # Spawned, not started: the worker exists but never got its brief.
+                    task.status = Status.RUNNING
+                    task.reason = None
+                    save(path, plan)
+                    print(f"started {task.slug} ({_started_label(task)}) without its brief")
+                    print("the worktree and terminal exist, so the task stays running; deliver the brief with:")
+                    print(undelivered)
+                    rc = 1
+                    continue
                 if failure is None:
                     task.status = Status.RUNNING
                     save(path, plan)

@@ -45,6 +45,8 @@ VERSION: Final = 1
 DEFAULT_TIMEOUT: Final = 900
 REASON_MAX: Final = 160
 OUTSIDE_MAX: Final = 50
+MAIN_WRITE_MAX: Final = 5
+MAIN_WRITE_REASON: Final = "wrote into the main checkout instead of its worktree"
 LOG_TAIL: Final = 60
 KILL_GRACE: Final = 5
 RUNNING_SUFFIX: Final = ".running"
@@ -53,6 +55,9 @@ SIGTERM_EXIT: Final = 143
 NO_HEADER_REASON: Final = "no brief header: not verified"
 MAX_PASSES: Final = 2  # checks per run: the first pass plus the one a queued rerun can add
 KINDS: Final[tuple[str, ...]] = tuple(item.value for item in brief.Kind)
+# The verifier runs next to a lead that commits and merges: a git call that takes index.lock (status
+# refreshes the index) can make that commit fail. Optional locks off, as lib/where.py does.
+GIT_ENV: Final[dict[str, str]] = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 
 
 class VerifyError(ValueError):
@@ -257,7 +262,9 @@ def _worktree(state: Mapping[str, object], slug: str) -> str:
 def _git(worktree: str, *args: str) -> str | None:
     """Stripped stdout of a git command, or None when it failed."""
     try:
-        done = subprocess.run(["git", "-C", worktree, *args], capture_output=True, text=True, timeout=120)
+        done = subprocess.run(
+            ["git", "-C", worktree, *args], capture_output=True, text=True, timeout=120, env=GIT_ENV
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout.strip() if done.returncode == 0 else None
@@ -265,7 +272,7 @@ def _git(worktree: str, *args: str) -> str | None:
 
 def _git_raw(worktree: str, *args: str) -> str | None:
     try:
-        done = subprocess.run(["git", "-C", worktree, *args], capture_output=True, timeout=120)
+        done = subprocess.run(["git", "-C", worktree, *args], capture_output=True, timeout=120, env=GIT_ENV)
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
@@ -287,15 +294,18 @@ def resolve_base(state: Mapping[str, object], worktree: str, slug: str) -> str:
     return merge_base
 
 
-def dirty_paths(worktree: str) -> list[str]:
+def dirty_paths(worktree: str, *, untracked_all: bool = False) -> list[str]:
     """Changed paths, minus the ``.herdr-*`` labels and ``.changelog/pending.md`` (as lib.sh does).
 
     ``-z`` gives NUL-separated entries, so a path with a space, a quote or non-ASCII characters
     arrives verbatim instead of quoted and split. Each entry opens with the two status columns
     and a space (``XY path``), and a rename or copy carries its original path as the next field:
-    the entry's own path is the one recorded.
+    the entry's own path is the one recorded. ``untracked_all`` (
+    ``-uall``) expands an untracked directory into its files, so a glob like ``src/*.py`` can match
+    what sits inside it.
     """
-    raw = _git_raw(worktree, "status", "--porcelain", "-z")
+    args = ["status", "--porcelain", "-z"] + (["-uall"] if untracked_all else [])
+    raw = _git_raw(worktree, *args)
     if raw is None:
         raise VerifyError(f"cannot read git status in {worktree}; check the worktree")
     fields = raw.split("\0")
@@ -321,6 +331,44 @@ def changed_paths(worktree: str, base: str) -> list[str]:
     if raw is None:
         raise VerifyError(f"cannot diff {base[:7]}..HEAD in {worktree}; check the worktree")
     return [path for path in raw.split("\0") if path]
+
+
+def main_checkout_reasons(state: Mapping[str, object], worktree: str, header: brief.BriefHeader) -> list[str]:
+    """One reason when the main checkout holds dirty or untracked paths the brief's files cover.
+
+    A worker that follows an absolute path out of its brief edits the live checkout instead of its
+    worktree: its own tree stays clean and every check here would pass. Only paths matching the
+    brief's globs count, so unrelated dirt in the main checkout is not the worker's fault; a brief
+    without ``files`` has nothing to compare and skips the check.
+
+    Paths the main checkout already carried when this worker was spawned
+    (``mainDirtyAtSpawn``, recorded by ``spawn.sh``) were there before it: the lead's own work in
+    progress or another worker's leftovers, never this worker's leak. A state without the key (a
+    worker spawned before it existed) starts from an empty set.
+    """
+    if not header.files:
+        return []
+    raw = state.get("repoRoot")
+    repo = raw if isinstance(raw, str) and raw else ""
+    if not repo or not Path(repo).is_dir():
+        return []
+    if Path(repo).resolve() == Path(worktree).resolve():
+        return []
+    baseline = state.get("mainDirtyAtSpawn")
+    known = {item for item in baseline if isinstance(item, str)} if isinstance(baseline, list) else set()
+    try:
+        dirty = dirty_paths(repo, untracked_all=True)
+    except VerifyError:
+        return []  # an unreadable main checkout is not this worker's failure
+    leaked = [
+        path
+        for path in dirty
+        if path not in known and any(brief.glob_match(path, glob) for glob in header.files)
+    ]
+    if not leaked:
+        return []
+    # Not clipped: the point is the paths, and five repo-relative ones are short enough.
+    return [f"{MAIN_WRITE_REASON}: {', '.join(leaked[:MAIN_WRITE_MAX])}"]
 
 
 def header_of(state: Mapping[str, object]) -> brief.BriefHeader | None:
@@ -493,6 +541,7 @@ def inspect(root: Path, slug: str, state: Mapping[str, object], worktree: str, t
                 REASON_MAX,
             )
         )
+    reasons.extend(main_checkout_reasons(state, worktree, header))
     check: CheckRun | None = None
     if header.check:
         check, output = run_check(header.check, worktree, timeout, log_path(root, slug))

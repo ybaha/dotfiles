@@ -194,6 +194,149 @@ class FailureTests(VerifyCase):
         self.assertEqual((data["check"]["rc"], data["check"]["timed_out"]), (None, True))
         self.assertEqual(data["reasons"], ["check timed out after 1 s"])
 
+    def set_main_checkout(self, files: tuple[str, ...], *, header: bool = True) -> Path:
+        """A second checkout recorded as the state's repoRoot, with dirty files named by ``files``.
+
+        Every parent directory holds one tracked ``.keep``, so git reports each untracked file
+        instead of collapsing a wholly untracked directory into ``src/``.
+        """
+        main = Path(self.tmp.name) / "main"
+        main.mkdir(exist_ok=True)
+        if not (main / ".git").exists():
+            subprocess.run([*GIT, "init", "-q", "-b", "master", str(main)], check=True, timeout=60)
+            (main / "README").write_text("base\n")
+            for path in files:
+                parent = (main / path).parent
+                parent.mkdir(parents=True, exist_ok=True)
+                (parent / ".keep").write_text("k\n")
+            git(main, "add", "-A")
+            git(main, "commit", "-q", "-m", "base")
+        for path in files:
+            (main / path).parent.mkdir(parents=True, exist_ok=True)
+            (main / path).write_text("leaked\n")
+        self.write_state(header=header)
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["repoRoot"] = str(main)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+        return main
+
+    def test_files_written_into_the_main_checkout_fail(self):
+        # The 2026-12-14 incident: a worker followed an absolute path out of its brief and wrote
+        # the live checkout. Its own worktree was committed and clean, so nothing else noticed.
+        self.commit("src/a.py")
+        self.set_main_checkout(("src/leaked.py", "src/also.py", "src/third.py",
+                                "src/fourth.py", "src/fifth.py", "src/sixth.py"))
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        reason = self.result()["reasons"][0]
+        self.assertTrue(reason.startswith("wrote into the main checkout instead of its worktree: src/also.py"),
+                        reason)
+        # Never more than five paths, however many leaked (status order is alphabetical).
+        self.assertEqual(reason.count("src/"), 5)
+        self.assertNotIn("third", reason)
+
+    def test_unrelated_dirt_in_the_main_checkout_does_not_fail(self):
+        self.commit("src/a.py")
+        self.set_main_checkout(("docs/notes.md",))
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertEqual(self.result()["reasons"], [])
+
+    def test_a_main_checkout_with_only_herdr_labels_does_not_fail(self):
+        self.commit("src/a.py")
+        main = self.set_main_checkout((".herdr-space", ".changelog/pending.md"))
+        self.assertTrue(main.is_dir())
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stdout)
+
+    def set_baseline(self, main: Path, paths: tuple[str, ...]) -> None:
+        """Record what the main checkout already carried when the worker was spawned."""
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["mainDirtyAtSpawn"] = [str(main / path) for path in ()] or list(paths)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+
+    def test_paths_the_main_checkout_already_carried_at_spawn_are_not_the_workers_leak(self):
+        # The lead's own work in progress (or another worker's leftovers) matches these globs;
+        # only the path this worker dirtied may be reported.
+        self.commit("src/a.py")
+        main = self.set_main_checkout(("src/lead-wip.py", "src/leaked.py"))
+        self.set_baseline(main, ("src/lead-wip.py",))
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(self.result()["reasons"],
+                         ["wrote into the main checkout instead of its worktree: src/leaked.py"])
+
+    def test_a_baseline_drops_by_itself_not_the_whole_check(self):
+        self.commit("src/a.py")
+        main = self.set_main_checkout(("src/lead-wip.py",))
+        self.set_baseline(main, ("src/lead-wip.py",))
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stdout)
+
+    def test_a_state_without_a_baseline_treats_every_path_as_new(self):
+        # Workers spawned before mainDirtyAtSpawn existed: missing key, empty set.
+        self.commit("src/a.py")
+        main = self.set_main_checkout(("src/leaked.py",))
+        self.assertTrue(main.is_dir())
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("src/leaked.py", self.result()["reasons"][0])
+
+    def test_an_untracked_directory_is_expanded_so_a_glob_matches_inside_it(self):
+        # git status collapses a wholly untracked directory to "src/x/"; -uall names its files.
+        self.commit("src/x/ok.py")
+        main = Path(self.tmp.name) / "main"
+        main.mkdir(exist_ok=True)
+        subprocess.run([*GIT, "init", "-q", "-b", "master", str(main)], check=True, timeout=60)
+        (main / "README").write_text("base\n")
+        (main / "src").mkdir()
+        (main / "src" / ".keep").write_text("k\n")
+        git(main, "add", "-A")
+        git(main, "commit", "-q", "-m", "base")
+        (main / "src" / "x").mkdir()
+        (main / "src" / "x" / "a.py").write_text("leaked\n")
+        self.write_state(files=("src/x/*.py",))
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["repoRoot"] = str(main)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+        out = self.verify()
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertEqual(self.result()["reasons"],
+                         ["wrote into the main checkout instead of its worktree: src/x/a.py"])
+
+    def test_a_brief_without_files_skips_the_main_checkout_check(self):
+        self.commit("src/a.py")
+        main = self.set_main_checkout(("src/leaked.py",))
+        self.assertTrue(main.is_dir())
+        self.write_state(files=())
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["repoRoot"] = str(main)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+        self.verify()
+        self.assertFalse(any("main checkout" in reason for reason in self.result()["reasons"]),
+                         self.result()["reasons"])
+
+
+class GitLockTests(VerifyCase):
+    """The verifier must not take index.lock while a lead commits or merges next door."""
+
+    def test_every_git_call_runs_with_optional_locks_off(self):
+        calls = []
+        real = subprocess.run
+
+        def spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return real(*args, **kwargs)
+
+        with mock.patch.object(verify.subprocess, "run", spy):
+            verify.dirty_paths(self.wt)
+            verify.changed_paths(self.wt, self.base_sha)
+            verify._git(self.wt, "rev-parse", "HEAD")
+        self.assertTrue(calls)
+        for args, kwargs in calls:
+            self.assertEqual(kwargs.get("env", {}).get("GIT_OPTIONAL_LOCKS"), "0", args)
+        self.assertEqual(verify.GIT_ENV["GIT_OPTIONAL_LOCKS"], "0")
+
 
 class KindTests(VerifyCase):
     """Commits and the check are owed by ``code`` alone; research and review may skip both."""

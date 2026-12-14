@@ -52,8 +52,10 @@ if command == "ls":
     print(json.dumps({"terminals": [{k: v for k, v in info.items() if k != "labels"}] if info else []}))
 elif command == "run":
     labels = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--label")
+    # FAKE_HC_STARTS=0 is a worker whose Pi never begins a turn (the failed-delivery path).
     info = {"address": "t5", "name": value("--name"), "cwd": value("--cwd"), "labels": labels,
-            "state": "live", "status": {"app": "pi", "state": "idle"}}
+            "state": "live", "status": {"app": "pi", "state": "idle"}, "turn": 0,
+            "starts": os.environ.get("FAKE_HC_STARTS") != "0"}
     info_path.write_text(json.dumps(info))
     print(json.dumps({"address": info["address"]}))
 elif command == "get":
@@ -62,7 +64,18 @@ elif command == "get":
         sys.exit(3)
     print(json.dumps(info))
 elif command == "send":
-    (root / "sent.txt").write_text(args[2])
+    rest = args[1:]
+    if '--' in rest:
+        rest = [item for item in rest if item != '--']
+    elif len(rest) > 1 and rest[1].startswith('-'):
+        print("error: unexpected argument '%s' found" % rest[1], file=sys.stderr)
+        sys.exit(2)
+    info = load()
+    (root / "sent.txt").write_text(rest[1])
+    if info is not None and info.get("starts", True):
+        info["status"]["state"] = "working"
+        info["turn"] = info.get("turn", 0) + 1
+        info_path.write_text(json.dumps(info))
     print("{}")
 elif command in ("wait", "rm", "kill"):
     print("{}")
@@ -203,6 +216,13 @@ class SpawnRunTests(unittest.TestCase):
             cwd=str(self.repo), env=env or self.env, capture_output=True, text=True, timeout=120,
         )
 
+    def respawn(self, *extra: str, env: dict | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(SCRIPTS / "spawn.sh"), "--slug", SLUG, "--brief", str(self.brief),
+             "--no-watch", "--respawn", *extra],
+            cwd=str(self.repo), env=env or self.env, capture_output=True, text=True, timeout=120,
+        )
+
     def test_pinned_brief_state_and_worktree_all_name_the_base_commit(self) -> None:
         result = self.spawn()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -213,8 +233,15 @@ class SpawnRunTests(unittest.TestCase):
         pinned_text = self.pinned.read_text(encoding="utf-8")
         self.assertIn(f"base: {self.base_sha}\n", pinned_text)
         self.assertNotIn('base: ""', pinned_text)
-        self.assertEqual(pinned_text, brief.pin(GOOD, self.base_sha))
+        self.assertEqual(
+            pinned_text,
+            brief.pin(GOOD, self.base_sha, worktree=str(self.worktree), main=str(self.repo),
+                      branch=f"worktree/{SLUG}"),
+        )
         self.assertIn("Authored body line one", pinned_text)
+        self.assertEqual(pinned_text.count(brief.WHERE_MARKER), 1)
+        self.assertIn(f"Your worktree: `{self.worktree}`", pinned_text)
+        self.assertIn(f"The main checkout `{self.repo}` is read-only", pinned_text)
 
         # The worker is sent the pinned text, not the authored file (`$(<file)` drops trailing newlines).
         self.assertTrue(self.sent.is_file(), "hc send was never called")
@@ -244,6 +271,53 @@ class SpawnRunTests(unittest.TestCase):
             env=self.env, capture_output=True, text=True, check=True, timeout=30,
         ).stdout.strip()
         self.assertEqual(branch, f"worktree/{SLUG}")
+
+        # Delivery is proved by the worker starting a turn, and the run says so on its last line.
+        self.assertEqual(result.stdout.splitlines()[-1], "started=yes")
+        self.assertNotIn("ERROR:", result.stdout)
+
+    def test_a_worker_that_never_starts_fails_with_the_fix_as_the_last_line(self):
+        env = dict(self.env, FAKE_HC_STARTS="0", LEAD_SPAWN_START_TIMEOUT="1")
+        result = self.spawn(env=env)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        lines = result.stdout.splitlines()
+        # The normal report still comes out, so a lead can see where the worker now lives.
+        for prefix in ("slug=", "branch=", "path=", "terminal=", "workspace=", "model="):
+            self.assertTrue(any(line.startswith(prefix) for line in lines), (prefix, lines))
+        self.assertNotIn("started=yes", result.stdout)
+        error = lines[-1]
+        self.assertEqual(
+            error,
+            f"ERROR: {SLUG} did not receive its brief (no turn started within 1 s);"
+            f" run: tell.sh {SLUG} --file {self.pinned}",
+        )
+        # And the fix really reaches the same pinned brief through tell.sh.
+        self.assertTrue(self.sent.is_file(), "the brief was never sent at all")
+        self.assertEqual(self.sent.read_text(encoding="utf-8"), self.pinned.read_text(encoding="utf-8").rstrip("\n"))
+
+    def test_the_main_checkout_baseline_is_recorded_at_spawn(self) -> None:
+        """What main already carried is not this worker's leak; verify ignores exactly these paths."""
+        (self.repo / "wip.py").write_text("lead work in progress\n")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "untracked.py").write_text("x\n")  # collapsed to src/ without -uall
+        result = self.spawn()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads((self.state / f"{SLUG}.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["mainDirtyAtSpawn"], ["src/untracked.py", "wip.py"])
+
+    def test_a_respawn_keeps_the_original_baseline(self) -> None:
+        baseline = ["wip.py"]
+        result = self.spawn()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state_path = self.state / f"{SLUG}.json"
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        data["mainDirtyAtSpawn"] = baseline
+        state_path.write_text(json.dumps(data), encoding="utf-8")
+        (self.repo / "wip.py").write_text("more\n")
+        again = self.respawn()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["mainDirtyAtSpawn"], baseline)
 
     def test_a_failed_worktree_add_leaves_no_orphan_brief(self) -> None:
         # A regular file where the worktree's parent dir belongs makes `git worktree add` fail,

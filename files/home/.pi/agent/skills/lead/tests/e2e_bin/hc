@@ -7,7 +7,10 @@ appended to ``$FAKE_HC_DIR/calls.jsonl`` as its argv, and every ``send`` to ``se
 
 ``run`` hands out ``t1``, ``t2``, … and remembers name, cwd and labels; a terminal whose command
 mentions ``--model`` runs a Pi (``status.app == "pi"``), anything else a shell. ``get`` answers by
-address or name and exits 3 for an unknown one, like the real ``hc``.
+address or name and exits 3 for an unknown one, like the real ``hc``. Like the real (clap) ``hc``,
+``send`` needs ``--`` in front of text that starts with a dash, and a send that lands starts the
+terminal: ``status.state`` becomes ``working`` and ``turn`` grows by one (unless the terminal was
+registered with ``starts: false``, which leaves it idle).
 """
 import json
 import os
@@ -69,6 +72,7 @@ elif command == "get":
         "cwd": info.get("cwd", ""),
         "labels": info.get("labels", {}),
         "status": {"app": info.get("app", "sh"), "state": info.get("status_state", "idle")},
+        "turn": info.get("turn", 0),
     }))
 elif command == "run":
     labels: dict[str, str] = {}
@@ -108,13 +112,25 @@ elif command == "run":
 elif command == "wait":
     print("{}")
 elif command == "send":
-    if len(args) < 3:
+    rest = args[1:]
+    if "--" in rest:
+        rest = [item for item in rest if item != "--"]
+    elif len(rest) > 1 and rest[1].startswith("-"):
+        sys.stderr.write(
+            "error: unexpected argument '%s' found\n\nUsage: hc send <target> [--] <text>\n" % rest[1]
+        )
         sys.exit(2)
-    address, info = find(state, args[1])
+    if len(rest) < 2:
+        sys.exit(2)
+    address, info = find(state, rest[0])
     if info is None:
         sys.exit(3)
     with (root / "sends.jsonl").open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"to": address, "name": info.get("name"), "text": args[2]}) + "\n")
+        handle.write(json.dumps({"to": address, "name": info.get("name"), "text": rest[1]}) + "\n")
+    if info.get("starts", True):
+        info["status_state"] = "working"
+        info["turn"] = info.get("turn", 0) + 1
+        save(state)
     print("{}")
 elif command == "kill":
     address, info = find(state, args[1])

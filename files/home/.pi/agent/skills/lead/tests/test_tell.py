@@ -50,11 +50,17 @@ elif cmd == 'get':
         sys.exit(3)
     print(json.dumps(info))
 elif cmd == 'send':
+    rest = args[1:]
+    if '--' in rest:
+        rest = [item for item in rest if item != '--']
+    elif len(rest) > 1 and rest[1].startswith('-'):
+        print("error: unexpected argument '%s' found" % rest[1], file=sys.stderr)
+        sys.exit(2)
     if os.environ.get('FAKE_HC_SEND_FAIL'):
         print('send failed: terminal is not accepting input', file=sys.stderr)
         sys.exit(1)
     with (root / 'sends.jsonl').open('a') as handle:
-        handle.write(json.dumps({'address': args[1], 'text': args[2]}) + '\\n')
+        handle.write(json.dumps({'address': rest[0], 'text': rest[1]}) + '\\n')
     print('{}')
 elif cmd == 'run':
     labels = dict(args[i + 1].split('=', 1) for i, a in enumerate(args) if a == '--label')
@@ -178,6 +184,30 @@ class TellTests(unittest.TestCase):
         self.assertEqual(self.script('tell.sh', 'fix', '-1', 'wrong').returncode, 0)
         self.assertEqual([send['text'] for send in self.sends()],
                          ['- also fix the lexer', '- x', '-1 wrong'])
+
+    def test_a_brief_starting_with_dashes_reaches_the_worker(self):
+        # The 2026-12-14 incident: `hc send` read `---\nslug: …` as an unknown option, so five
+        # workers never got their brief. tell.sh sends after `--`, so the text is text.
+        self.worker()
+        brief = self.root / 'brief.md'
+        brief.write_text('---\nslug: fix\nkind: code\n---\nDo the thing.\n')
+        result = self.script('tell.sh', 'fix', '--file', str(brief))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.sends(), [{'address': 't42', 'text': brief.read_text().rstrip('\n')}])
+        send = next(call for call in self.calls() if call[0] == 'send')
+        self.assertEqual(send[:3], ['send', 't42', '--'])
+
+    def test_the_fake_hc_behaves_like_clap_about_option_looking_text(self):
+        self.worker()
+        refused = subprocess.run([str(self.hc), 'send', 't42', '---\nslug: fix'],
+                                 env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(refused.returncode, 2, refused.stdout)
+        self.assertIn('unexpected argument', refused.stderr)
+        self.assertEqual(self.sends(), [])
+        accepted = subprocess.run([str(self.hc), 'send', 't42', '--', '---\nslug: fix'],
+                                  env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual([send['text'] for send in self.sends()], ['---\nslug: fix'])
 
     def test_hc_send_failure_folds_its_stderr_into_one_line(self):
         self.worker()

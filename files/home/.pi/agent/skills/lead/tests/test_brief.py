@@ -334,6 +334,70 @@ class PinTests(unittest.TestCase):
             self.assertTrue(line.endswith("\r"), f"a CRLF line lost its \\r: {line!r}")
 
 
+class WhereSectionTests(unittest.TestCase):
+    """C: pin adds the worktree / main-checkout section, once, after the header."""
+
+    WT = "/home/baha/.herdr/worktrees/dotfiles/fix-parser"
+    MAIN = "/home/baha/code/dotfiles"
+    BRANCH = "worktree/fix-parser"
+
+    def pinned(self, text: str = GOOD) -> str:
+        return brief.pin(text, PINNED_SHA, worktree=self.WT, main=self.MAIN, branch=self.BRANCH)
+
+    def test_section_follows_the_header_and_names_both_paths(self):
+        pinned = self.pinned()
+        lines = pinned.split("\n")
+        closing = lines.index("---", 1)
+        self.assertEqual(lines[closing + 2], brief.WHERE_MARKER)
+        self.assertLess(pinned.index(brief.WHERE_MARKER), pinned.index("body line one"))
+        self.assertIn(f"Your worktree: `{self.WT}` (branch `{self.BRANCH}`)", pinned)
+        self.assertIn(f"The main checkout `{self.MAIN}` is read-only for you", pinned)
+        self.assertIn("never create, edit or delete anything in it", pinned)
+        self.assertIn("change the same relative path inside your worktree instead", pinned)
+
+    def test_the_header_still_parses_and_the_base_is_pinned(self):
+        header, body = brief.parse(self.pinned())
+        assert header is not None
+        self.assertEqual(header.base, PINNED_SHA)
+        self.assertTrue(body.startswith("\n" + brief.WHERE_MARKER + "\n"), body)
+
+    def test_pinning_twice_keeps_one_section(self):
+        once = self.pinned()
+        self.assertEqual(self.pinned(once), once)
+        self.assertEqual(brief.pin(once, PINNED_SHA, worktree=self.WT, main=self.MAIN,
+                                   branch=self.BRANCH).count(brief.WHERE_MARKER), 1)
+
+    def test_a_respawn_with_another_worktree_replaces_the_paths(self):
+        other = "/home/baha/.herdr/worktrees/other-repo/fix-parser"
+        again = brief.pin(self.pinned(), "f" * 40, worktree=other, main=self.MAIN, branch=self.BRANCH)
+        self.assertEqual(again.count(brief.WHERE_MARKER), 1)
+        self.assertIn(other, again)
+        self.assertNotIn(self.WT, again)
+
+    def test_a_brief_without_a_header_gets_the_section_first(self):
+        text = "# no header here\nbody\n"
+        pinned = brief.pin(text, PINNED_SHA, worktree=self.WT, main=self.MAIN, branch=self.BRANCH)
+        self.assertTrue(pinned.startswith(brief.WHERE_MARKER + "\n"), pinned)
+        self.assertTrue(pinned.endswith("# no header here\nbody\n"), pinned)
+        self.assertEqual(brief.pin(pinned, PINNED_SHA, worktree=self.WT, main=self.MAIN,
+                                   branch=self.BRANCH), pinned)
+
+    def test_a_crlf_brief_gets_a_crlf_section_and_stays_crlf(self):
+        crlf = GOOD.replace("\n", "\r\n")
+        pinned = brief.pin(crlf, PINNED_SHA, worktree=self.WT, main=self.MAIN, branch=self.BRANCH)
+        self.assertNotIn("\n", pinned.replace("\r\n", ""))
+        self.assertEqual(pinned.count(brief.WHERE_MARKER), 1)
+        self.assertEqual(brief.pin(pinned, PINNED_SHA, worktree=self.WT, main=self.MAIN,
+                                   branch=self.BRANCH), pinned)
+
+    def test_without_the_new_arguments_nothing_is_added(self):
+        self.assertNotIn(brief.WHERE_MARKER, brief.pin(GOOD, PINNED_SHA))
+
+    def test_partial_arguments_add_nothing_extra(self):
+        pinned = brief.pin(GOOD, PINNED_SHA, worktree=self.WT)
+        self.assertNotIn(brief.WHERE_MARKER, pinned)
+
+
 class GlobMatchTests(unittest.TestCase):
     def test_documented_cases(self):
         cases = [
@@ -516,6 +580,26 @@ class CliTests(unittest.TestCase):
         result = self.run_cli("check", str(self.tmp / "absent.md"))
         self.assertEqual(result.returncode, 2)
         self.assertTrue(result.stderr.startswith("error: "))
+
+    def test_pin_cli_writes_the_where_you_work_section(self):
+        source = self.write("brief.md", GOOD)
+        out = self.tmp / "state" / "briefs" / "fix-parser.md"
+        result = self.run_cli("pin", str(source), "--base", PINNED_SHA, "--out", str(out),
+                              "--worktree", "/wt/fix-parser", "--main", "/repo", "--branch", "worktree/fix-parser")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pinned = out.read_text(encoding="utf-8")
+        self.assertEqual(pinned, brief.pin(GOOD, PINNED_SHA, worktree="/wt/fix-parser", main="/repo",
+                                           branch="worktree/fix-parser"))
+        self.assertIn("Your worktree: `/wt/fix-parser`", pinned)
+
+    def test_pin_cli_refuses_half_of_the_where_you_work_arguments(self):
+        source = self.write("brief.md", GOOD)
+        out = self.tmp / "state" / "briefs" / "fix-parser.md"
+        result = self.run_cli("pin", str(source), "--base", PINNED_SHA, "--out", str(out),
+                              "--worktree", "/wt/fix-parser")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("go together", result.stderr)
+        self.assertFalse(out.exists())
 
     def test_pin_writes_the_pinned_brief_and_prints_the_path(self):
         source = self.write("brief.md", GOOD)

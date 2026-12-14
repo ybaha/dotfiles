@@ -25,7 +25,8 @@ Explicit non-goals and files owned by another worker or deliverable.
 ## How to work
 
 - You are the orchestrator in this worktree only.
-- Delegate code edits to `worker` (Composer 2.5) subagents with self-contained prompts (files, current behaviour, target behaviour, checks).
+- Delegate in parallel: `scout-oc` subagents for read-only research/recon, `worker-oc` subagents for edits, each with a self-contained prompt (files, current behaviour, target behaviour, checks) and disjoint files.
+- Name files by repo-relative path. Never give the worker an absolute path into the main checkout for a file it must change: it writes in its worktree, and `spawn.sh` adds that worktree path to the brief.
 - Review every diff; you commit in logical steps. Do not push.
 - Follow the "Standing rules" in the worker brief (background long processes, `qa-slot.sh` for e2e, no name-based kills).
 

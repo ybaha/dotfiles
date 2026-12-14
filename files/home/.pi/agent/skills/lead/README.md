@@ -9,8 +9,8 @@ wrappers below. `scripts/{events,ledger,report,where}.py` are exec shims to `lib
 
 ## Commands (`scripts/`, public and stable)
 
-- `spawn.sh` — create a worktree + labeled hc Pi worker, register state, start the watcher (`--dry-run` prints the plan). It validates the brief header, branches from the pinned `base_sha` and sends `W/briefs/<slug>.md`.
-- `tell.sh` — the only way to message a worker: `SLUG (--file F | TEXT…)`; resolves its Pi terminal from the state and refuses watchers, non-Pi or foreign terminals.
+- `spawn.sh` — create a worktree + labeled hc Pi worker, register state, start the watcher (`--dry-run` prints the plan). It validates the brief header, branches from the pinned `base_sha`, records what the main checkout already carried (`mainDirtyAtSpawn`), sends `W/briefs/<slug>.md`, and proves delivery by the worker's turn starting (else its last line is an `ERROR:` naming the `tell.sh` fix and it exits 1).
+- `tell.sh` — the only way to message a worker: `SLUG (--file F | TEXT…)`; resolves its Pi terminal from the state and refuses watchers, non-Pi or foreign terminals. Sends after `--`, so a brief that starts with `---` is text, not an option.
 - `prompt.sh` — compatibility shim: `SLUG (--file F | --text MSG)` → `tell.sh`.
 - `status.sh` — full open picture for this lead (`--all`), unread inbox (`--inbox [--peek]`), or adopt orphaned workers (`--adopt`).
 - `where.sh` — catch-up view: workers, ledger sections and next actions (thin wrapper for `lib/where.py`).
@@ -36,16 +36,16 @@ wrappers below. `scripts/{events,ledger,report,where}.py` are exec shims to `lib
 ## Library (`lib/`, python)
 
 - `events.py` — inbox event v1: draft/validate/append (the only inbox writer) and `emit` CLI.
-- `brief.py` — the brief's front matter: `parse`, `validate_for_spawn`, `pin` (base sha), `to_dict`, `glob_match` for `files`, and the `check`/`pin` CLI that `spawn.sh` calls.
+- `brief.py` — the brief's front matter: `parse`, `validate_for_spawn`, `pin` (base sha, plus the `## Where you work` section from `--worktree/--main/--branch`), `to_dict`, `glob_match` for `files`, and the `check`/`pin` CLI that `spawn.sh` calls.
 - `ledger.py` — per-project ledger document: flocked atomic JSON, numeric ids, `ls --json` for other tools.
 - `report.py` — worker report CLI behind `report.sh`: detects slug/lead/git counts and writes the done marker.
-- `verify.py` — verifier behind `verify.sh`: base/head, ahead, dirty, files-outside-the-brief and the `check` run under a timeout; writes `W/verify/<slug>.json` + `.log` atomically under a per-slug flock (a `--bg` run that finds the lock busy queues `<slug>.rerun`, which the live run turns into one more pass when the head moved), emits the `progress`/`failed` watcher event, and exposes `status(root, slug, head)` for other tools.
+- `verify.py` — verifier behind `verify.sh`: base/head, ahead, dirty, files-outside-the-brief, brief globs the worker left dirty in the main checkout instead of its worktree (minus the `mainDirtyAtSpawn` paths it inherited), and the `check` run under a timeout; git runs with optional locks off so a concurrent lead commit is never blocked; writes `W/verify/<slug>.json` + `.log` atomically under a per-slug flock (a `--bg` run that finds the lock busy queues `<slug>.rerun`, which the live run turns into one more pass when the head moved), emits the `progress`/`failed` watcher event, and exposes `status(root, slug, head)` for other tools.
 - `review.py` — review package builder behind `review-pack.sh`.
 - `fixloop.py` — fix-loop round engine behind `fix.sh` (flocked state, round history with `fromHead`, escalation, park).
-- `plan.py` — typed plan (`Plan`/`Task`, `schemas/plan.v1.json`): validate, refresh from the world, `ready`, `summary`, and the `plan.sh` CLI.
+- `plan.py` — typed plan (`Plan`/`Task`, `schemas/plan.v1.json`): validate, refresh from the world, `ready`, `summary`, and the `plan.sh` CLI (a spawn whose brief never landed stays running, with the `tell.sh` line printed).
 - `lessons.py` — lessons file behind `lessons.sh`.
 - `activity.py` — `helpers_active(worktree)`: Pi background subagents of a worker wrote output in the last 180 s (used by `where.py` and `watch.py`).
-- `where.py` — catch-up view behind `where.sh`: workers, ledger, unread events, next actions.
+- `where.py` — catch-up view behind `where.sh`: workers, ledger, unread events, next actions; every running/done worker line ends with `· N helpers`, the `Agent` calls in its Pi sessions (`PI_SESSIONS_DIR` overrides the sessions root).
 - `statepath.py` — the state guard: `guard_write` raises `StateGuardError` when a test run (`PI_LEAD_TEST=1`) would write the real `~/.pi/agent/state`; `real_state_root()` comes from passwd, not `$HOME`.
 
 ## Templates (`templates/`)
@@ -67,6 +67,7 @@ wrappers below. `scripts/{events,ledger,report,where}.py` are exec shims to `lib
 ## Other
 
 - `roles.conf` — role → model map read by `pick-model.sh` and `spawn.sh --role`.
+- `../extensions/worker-guard.ts` — Pi extension a spawned worker loads: with `LEAD_WORKER_WORKTREE`/`LEAD_WORKER_MAIN` in its environment (exported by `spawn.sh`), a `write`/`edit` that resolves into the main checkout is blocked; a strict no-op in every other session. Its node suite is the repo's `tests/worker-guard.test.mjs`.
 
 ## Tests (`tests/`)
 
@@ -77,8 +78,8 @@ wrappers below. `scripts/{events,ledger,report,where}.py` are exec shims to `lib
 - `test_brief.py` — brief header parse/validate/pin, `glob_match`, the schema/field agreement and the `brief.py` CLI.
 - `test_verify.py` — verify ok/failed cases (no commits, dirty, outside globs, check rc, timeout, research, no header limited), `--bg` lock and its rerun queue, SIGTERM taking the check down, `--bg` recording a failure instead of staying silent, `status`, the schema agreement, the report wrapper timeout, and `report.sh done` starting or skipping verify.
 - `test_spawn_roles.sh` — dry-run role/model map, header-provided role and group, conflicting flags, invalid-header error.
-- `test_spawn_pin.py` — a real `spawn.sh` run against a fake hc: pinned brief sent, state fields, worktree at the pinned sha.
-- `test_tell.py` — `tell.sh` targets only the Pi worker (never the watcher), refusals, dash text, `prompt.sh` shim, watcher labels, typed-into-watcher event.
+- `test_spawn_pin.py` — a real `spawn.sh` run against a fake hc: pinned brief sent with the worktree section, state fields, worktree at the pinned sha, and the delivery check (`started=yes`, or a last-line `ERROR:` and exit 1 when the worker never starts).
+- `test_tell.py` — `tell.sh` targets only the Pi worker (never the watcher), refusals, dash text and a `---` brief reaching `hc send`, `prompt.sh` shim, watcher labels, typed-into-watcher event.
 - `test_review_pack.py`, `test_fix.py`, `test_plan.py`, `test_lessons.py`, `test_activity.py` — unit/CLI tests of the module with the same name.
 - `test_lead_where.py` — `/status` sections, verified vs unverified, ages, plans, budget.
 - `test_lead_events.py`, `test_lead_inbox.py`, `test_lead_quiet.py`, `test_lead_feed.py`, `test_lead_ledger.py`, `test_hc_lead.py`, `test_hc_watch.py`, `test_qa_slot.sh` — events/report, inbox and quiet rules, feed, ledger, spawn/close/watch against a fake hc, the watcher (15 known failures, 1 error), qa slots.
