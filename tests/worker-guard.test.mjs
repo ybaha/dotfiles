@@ -4,7 +4,8 @@
  * around its own `install()` and restores the environment afterwards.
  */
 import assert from "node:assert/strict";
-import { homedir } from "node:os";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
@@ -12,7 +13,16 @@ import test from "node:test";
 const here = dirname(fileURLToPath(import.meta.url));
 const path = join(here, "../files/home/.pi/agent/extensions/worker-guard.ts");
 const mod = await import(`${pathToFileURL(path).href}?v=${Date.now()}`);
-const { mainWriteReason, isInside, resolveTarget, expandHome, default: install } = mod;
+const {
+	mainWriteReason,
+	isInside,
+	resolveTarget,
+	expandHome,
+	stripAt,
+	realPath,
+	guardDisabled,
+	default: install,
+} = mod;
 
 const WORKTREE = "/home/baha/.herdr/worktrees/dotfiles/spawn-fix";
 const MAIN = "/home/baha/code/dotfiles";
@@ -92,6 +102,66 @@ test("a path outside main is allowed (tmp, home, another repo)", async () => {
 	assert.equal(await g.call("write", { path: "/tmp/scratch.txt" }), undefined);
 	assert.equal(await g.call("write", { path: "~/notes.md" }), undefined);
 	assert.equal(await g.call("write", { path: "/home/baha/other-repo/x.ts" }), undefined);
+});
+
+test("@path is the path (Pi tools accept the @ annotation)", async () => {
+	const g = guard({ worktree: WORKTREE, main: MAIN });
+	const blocked = await g.call("write", { path: `@${MAIN}/files/home/x.ts` });
+	assert.equal(blocked?.block, true);
+	assert.equal(await g.call("write", { path: `@${WORKTREE}/src/x.ts` }), undefined);
+	assert.equal(stripAt("@@x"), "@x");
+});
+
+test("a symlink inside the worktree that points into the main checkout is blocked", () => {
+	const base = mkdtempSync(join(tmpdir(), "worker-guard-"));
+	try {
+		const main = join(base, "main");
+		const worktree = join(base, "worktree");
+		mkdirSync(join(main, "files"), { recursive: true });
+		mkdirSync(worktree, { recursive: true });
+		symlinkSync(join(main, "files"), join(worktree, "files"));
+		// Lexically the target is in the worktree; really it is a main checkout file.
+		assert.match(mainWriteReason("files/x.ts", worktree, worktree, main) ?? "", /main checkout/);
+		// A real file of the worktree is still fine.
+		writeFileSync(join(worktree, "own.ts"), "x\n");
+		assert.equal(mainWriteReason("own.ts", worktree, worktree, main), undefined);
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("a symlinked home and worktree still match as real paths", () => {
+	const base = mkdtempSync(join(tmpdir(), "worker-guard-home-"));
+	const savedHome = process.env.HOME;
+	try {
+		const realHome = join(base, "realhome");
+		const linkHome = join(base, "linkhome");
+		mkdirSync(join(realHome, "code", "dotfiles"), { recursive: true });
+		symlinkSync(realHome, linkHome);
+		process.env.HOME = linkHome;
+		const main = join(linkHome, "code", "dotfiles"); // the symlinked spelling spawn.sh may pass
+		assert.equal(realPath(main), realpathSync(join(realHome, "code", "dotfiles")));
+		// main is under $HOME but not an ancestor of it, so the guard stays on and matches by real path.
+		const worktree = join(base, "worktree");
+		mkdirSync(worktree, { recursive: true });
+		assert.equal(guardDisabled(main), false);
+		assert.match(mainWriteReason(join(main, "x.ts"), base, worktree, main) ?? "", /main checkout/);
+	} finally {
+		if (savedHome === undefined) delete process.env.HOME;
+		else process.env.HOME = savedHome;
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("the guard switches off when main is /, $HOME or an ancestor of $HOME", async () => {
+	const home = realpathSync(homedir());
+	for (const main of ["/", home, dirname(home)]) {
+		assert.equal(guardDisabled(main), true, main);
+		const g = guard({ worktree: join(home, "wt"), main });
+		assert.equal(g.handlers.tool_call, undefined, `guard registered for ${main}`);
+		assert.equal(mainWriteReason(join(main, "x.ts"), "/", join(home, "wt"), main), undefined);
+	}
+	assert.equal(guardDisabled(join(home, "code", "dotfiles")), false);
 });
 
 test("~ expands to the home directory", () => {
