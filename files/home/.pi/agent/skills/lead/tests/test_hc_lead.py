@@ -56,7 +56,14 @@ elif cmd == 'kill':
         info['state'] = 'finished'
         (root / name).write_text(json.dumps(info))
     print('{}')
-elif cmd in ('wait', 'send', 'rm'): print('{}')
+elif cmd == 'send':
+    name, info = find(args[1])
+    if info:
+        info['status']['state'] = 'working'
+        info['turn'] = info.get('turn', 0) + 1
+        (root / name).write_text(json.dumps(info))
+    print('{}')
+elif cmd in ('wait', 'rm'): print('{}')
 else: sys.exit(99)
 '''
 
@@ -111,6 +118,10 @@ class LeadTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root / 'calls.jsonl').read_text().splitlines()]
 
+    def sent_text(self):
+        """The pinned brief: the authored body, plus the where-you-work section spawn.sh adds."""
+        return (self.root / 'state/briefs/fix.md').read_text().rstrip('\n')
+
     def test_spawn_group_next_ledger_and_deprecated_wake(self):
         ledger = self.root / 'home/.pi/agent/state/ledger'
         ledger.mkdir(parents=True)
@@ -154,9 +165,15 @@ class LeadTests(unittest.TestCase):
         self.assertEqual(run[:3], ['run', '--bg', '--no-parent'])
         for label in ('herdr.space=fix', 'herdr.tab=fix:t1', 'ovis.workspace=fix', 'dotfiles.worker=fix'):
             self.assertIn(label, run)
-        self.assertIn("PATH='" + str(self.bin) + "':$PATH exec", run[-1])
-        self.assertEqual([c for c in self.calls() if c[0] == 'send'], [['send', 't42', self.brief.read_text().rstrip()]])
-        self.assertIn('idle', self.script('status.sh').stdout)
+        self.assertIn("PATH='" + str(self.bin) + "':$PATH ", run[-1])
+        self.assertIn("LEAD_WORKER_WORKTREE=", run[-1])
+        self.assertIn(" LEAD_WORKER_MAIN=", run[-1])
+        self.assertIn(" exec ", run[-1])
+        self.assertEqual([c for c in self.calls() if c[0] == 'send'],
+                         [['send', 't42', '--', self.sent_text()]])
+        self.assertIn('## Where you work (added by spawn.sh)', self.sent_text())
+        self.assertIn(self.brief.read_text().rstrip(), self.sent_text())
+        self.assertIn('working', self.script('status.sh').stdout)
         self.assertFalse((wt / '.herdr-watcher.pid').exists())
 
     def test_spawn_no_watch_skips_watcher(self):
@@ -184,7 +201,7 @@ class LeadTests(unittest.TestCase):
         self.assertIn('lw-fix', watcher)
         self.assertIn('watch.py', watcher[-1])
         self.assertIn('--slug fix', watcher[-1])
-        self.assertLess(calls.index(runs[1]), calls.index(['send', 't42', self.brief.read_text().rstrip()]))
+        self.assertLess(calls.index(runs[1]), calls.index(['send', 't42', '--', self.sent_text()]))
         again = self.script('watch.sh', 'fix').stdout
         self.assertIn('already running', again)
         self.assertEqual(len([c for c in self.calls() if c[0] == 'run']), 3)
@@ -202,7 +219,8 @@ class LeadTests(unittest.TestCase):
         self.env['FAKE_ADDRESS'] = 't3s'
         out = self.spawn()
         self.assertNotIn('nobody is told', out.stderr)
-        self.assertEqual([c for c in self.calls() if c[0] == 'send'], [['send', 't3s', self.brief.read_text().rstrip()]])
+        self.assertEqual([c for c in self.calls() if c[0] == 'send'],
+                         [['send', 't3s', '--', self.sent_text()]])
         self.script('prompt.sh', 'fix', '--text', 'again')
         self.script('close.sh', 'fix')
         self.assertIn(['kill', 't3s'], self.calls())
@@ -210,7 +228,7 @@ class LeadTests(unittest.TestCase):
     def test_prompt_not_repeated(self):
         self.spawn()
         self.script('prompt.sh', 'fix', '--text', 'follow up')
-        self.assertEqual(len([c for c in self.calls() if c == ['send', 't42', 'follow up']]), 1)
+        self.assertEqual(len([c for c in self.calls() if c == ['send', 't42', '--', 'follow up']]), 1)
 
     def test_restarted_worker_is_resolved_by_name_and_verified(self):
         self.spawn()
@@ -218,8 +236,8 @@ class LeadTests(unittest.TestCase):
         info['address'] = 't43'
         (self.root / 'terminal.json').write_text(json.dumps(info))
         self.script('prompt.sh', 'fix', '--text', 'after restart')
-        self.assertIn(['send', 't43', 'after restart'], self.calls())
-        self.assertIn('idle', self.script('status.sh', env=dict(self.env, HC_TERMINAL_ID='t9')).stdout)
+        self.assertIn(['send', 't43', '--', 'after restart'], self.calls())
+        self.assertIn('working', self.script('status.sh', env=dict(self.env, HC_TERMINAL_ID='t9')).stdout)
         self.script('close.sh', 'fix')
         self.assertIn(['kill', 't43'], self.calls())
 
@@ -230,7 +248,7 @@ class LeadTests(unittest.TestCase):
         (self.root / 'terminal.json').write_text(json.dumps(info))
         result = self.script('prompt.sh', 'fix', '--text', 'must not send', check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(c == ['send', 't42', 'must not send'] for c in self.calls()))
+        self.assertFalse(any(c == ['send', 't42', '--', 'must not send'] for c in self.calls()))
 
     def test_close_retains_worktree_and_branch(self):
         self.spawn()

@@ -161,8 +161,11 @@ class StallTests(Base):
         tracker = self.watch.StallTracker()
         self.assertTrue(self.watch.stall_tick(self.root, state, 't2', tracker))
         self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled', 'progress'])
-        # a worker waiting on its own need is not stalled
+        # a worker waiting on its own need is not stalled (the nudge above started a turn in the
+        # fake hc, so the fixture says the worker is idle again, as it is after reporting need)
         self.watch.events.submit(self.root, self.watch.events.draft('w1', 'need', 'q?', question='q?', rec='r'))
+        self.terms['t2']['status'] = 'idle'
+        self.flush()
         self.assertFalse(self.watch.stall_tick(self.root, state, 't2', self.watch.StallTracker()))
 
     def test_clean_idle_with_marker_is_not_a_stall(self):

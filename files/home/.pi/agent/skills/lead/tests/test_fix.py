@@ -81,8 +81,20 @@ elif cmd == "send":
     if os.environ.get("FAKE_HC_SEND_FAIL"):
         print("send failed: terminal is not accepting input", file=sys.stderr)
         sys.exit(1)
+    rest = args[1:]
+    if "--" in rest:
+        rest = [item for item in rest if item != "--"]
+    elif len(rest) > 1 and rest[1].startswith("-"):
+        print("error: unexpected argument '%s' found" % rest[1], file=sys.stderr)
+        sys.exit(2)
     with (root / "sends.jsonl").open("a") as handle:
-        handle.write(json.dumps({"address": args[1], "text": args[2]}) + "\\n")
+        handle.write(json.dumps({"address": rest[0], "text": rest[1]}) + "\\n")
+    # A send that lands starts a turn: spawn.sh checks this before trusting a delivery.
+    info = find(rest[0])
+    if info is not None:
+        info["status"]["state"] = "working"
+        info["turn"] = info.get("turn", 0) + 1
+        store(info)
     print("{}")
 elif cmd == "run":
     labels = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--label")

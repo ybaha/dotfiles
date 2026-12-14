@@ -64,7 +64,14 @@ elif cmd == 'kill':
         info['state'] = 'finished'
         (root / name).write_text(json.dumps(info))
     print('{}')
-elif cmd in ('wait', 'send', 'rm'): print('{}')
+elif cmd == 'send':
+    name, info = find(args[1])
+    if info:
+        info['status']['state'] = 'working'
+        info['turn'] = info.get('turn', 0) + 1
+        (root / name).write_text(json.dumps(info))
+    print('{}')
+elif cmd in ('wait', 'rm'): print('{}')
 else: sys.exit(99)
 '''
 

@@ -253,7 +253,8 @@ if [[ "$RESPAWN" == 1 ]]; then
   }
   PIN_TMP="$PIN_STAGE"
 fi
-python3 "$BRIEF_PY" pin "$BRIEF" --base "$BASE_SHA" --out "$PIN_STAGE" >/dev/null || {
+python3 "$BRIEF_PY" pin "$BRIEF" --base "$BASE_SHA" --out "$PIN_STAGE" \
+  --worktree "$WT_PATH" --main "$REPO" --branch "worktree/${SLUG}" >/dev/null || {
   echo "error: could not pin the brief to ${PIN_STAGE}" >&2
   exit 1
 }
@@ -315,12 +316,16 @@ else
   fi
 fi
 
-LAUNCH="$(python3 - "$PI_BIN" "$MODEL" <<'PY'
+# The worker's Pi gets its two guard paths in the environment: worker-guard.ts refuses a write or
+# edit that resolves into the main checkout instead of the worktree (shell-quoted, so a path with a
+# space cannot split the launcher).
+LAUNCH="$(python3 - "$PI_BIN" "$MODEL" "$WT_PATH" "$REPO" <<'PY'
 from pathlib import Path
 import shlex
 import sys
-pi, model = sys.argv[1:]
-print('PATH=' + shlex.quote(str(Path(pi).parent)) + ':$PATH exec ' + shlex.join([pi, '--model', model]))
+pi, model, worktree, main = sys.argv[1:]
+guard = 'LEAD_WORKER_WORKTREE=' + shlex.quote(worktree) + ' LEAD_WORKER_MAIN=' + shlex.quote(main) + ' '
+print('PATH=' + shlex.quote(str(Path(pi).parent)) + ':$PATH ' + guard + 'exec ' + shlex.join([pi, '--model', model]))
 PY
 )"
 CREATE_OUT="$(hc run --bg --no-parent --name "$SLUG" --cwd "$WT_PATH" \
@@ -384,10 +389,39 @@ else
   echo "WARN: spawned outside an hc terminal, so nobody is told when ${SLUG} finishes; run: watch.sh ${SLUG} --lead <your HC_TERMINAL_ID>" >&2
 fi
 
-PROMPT_RC=0
+# The brief counts as delivered only when the worker starts a turn: hc send reporting success is not
+# proof (a text that looks like an option used to be refused outright), so watch `.turn` and the
+# status instead of trusting the exit code alone. LEAD_SPAWN_START_TIMEOUT (default 40 s) bounds that.
+TURN_BEFORE="$(jq -r '.turn // 0' <<<"$READY" 2>/dev/null || true)"
+[[ "$TURN_BEFORE" =~ ^[0-9]+$ ]] || TURN_BEFORE=0
+START_REASON=""
 if ! "$SCRIPT_DIR/prompt.sh" "$SLUG" --file "$PINNED_BRIEF"; then
-  echo "WARN: prompt failed; inspect hc read ${TERMINAL} before retrying" >&2
-  PROMPT_RC=1
+  START_REASON="prompt.sh could not send it"
+else
+  START_TIMEOUT="${LEAD_SPAWN_START_TIMEOUT:-40}"
+  [[ "$START_TIMEOUT" =~ ^[0-9]+$ ]] || START_TIMEOUT=40
+  START_DEADLINE=$(( SECONDS + START_TIMEOUT ))
+  STARTED=0
+  while :; do
+    PROMPT_INFO="$(hc get "$TERMINAL" 2>/dev/null || true)"
+    if [[ -n "$PROMPT_INFO" ]]; then
+      TURN_NOW="$(jq -r '.turn // 0' <<<"$PROMPT_INFO" 2>/dev/null || true)"
+      if jq -e '.status.state == "working"' <<<"$PROMPT_INFO" >/dev/null 2>&1; then
+        STARTED=1
+      fi
+      if [[ "$TURN_NOW" =~ ^[0-9]+$ ]] && (( TURN_NOW > TURN_BEFORE )); then
+        STARTED=1
+      fi
+      if (( STARTED == 1 )); then
+        break
+      fi
+    fi
+    (( SECONDS < START_DEADLINE )) || break
+    sleep 2
+  done
+  if (( STARTED == 0 )); then
+    START_REASON="no turn started within ${START_TIMEOUT} s"
+  fi
 fi
 
 echo "slug=${SLUG}"
@@ -396,5 +430,10 @@ echo "path=${WT_PATH}"
 echo "terminal=${TERMINAL}"
 echo "workspace=${WORKSPACE_ID}"
 echo "model=${MODEL}"
-
-exit "$PROMPT_RC"
+if [[ -n "$START_REASON" ]]; then
+  # The very last line, on stdout like the ones above, so `spawn.sh … 2>&1 | tail -1` still shows the
+  # fix: whoever reads only the tail sees that the brief never landed instead of five idle workers.
+  echo "ERROR: ${SLUG} did not receive its brief (${START_REASON}); run: tell.sh ${SLUG} --file ${PINNED_BRIEF}"
+  exit 1
+fi
+echo "started=yes"
