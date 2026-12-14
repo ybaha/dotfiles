@@ -216,6 +216,13 @@ class SpawnRunTests(unittest.TestCase):
             cwd=str(self.repo), env=env or self.env, capture_output=True, text=True, timeout=120,
         )
 
+    def respawn(self, *extra: str, env: dict | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(SCRIPTS / "spawn.sh"), "--slug", SLUG, "--brief", str(self.brief),
+             "--no-watch", "--respawn", *extra],
+            cwd=str(self.repo), env=env or self.env, capture_output=True, text=True, timeout=120,
+        )
+
     def test_pinned_brief_state_and_worktree_all_name_the_base_commit(self) -> None:
         result = self.spawn()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -287,6 +294,30 @@ class SpawnRunTests(unittest.TestCase):
         # And the fix really reaches the same pinned brief through tell.sh.
         self.assertTrue(self.sent.is_file(), "the brief was never sent at all")
         self.assertEqual(self.sent.read_text(encoding="utf-8"), self.pinned.read_text(encoding="utf-8").rstrip("\n"))
+
+    def test_the_main_checkout_baseline_is_recorded_at_spawn(self) -> None:
+        """What main already carried is not this worker's leak; verify ignores exactly these paths."""
+        (self.repo / "wip.py").write_text("lead work in progress\n")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "untracked.py").write_text("x\n")  # collapsed to src/ without -uall
+        result = self.spawn()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads((self.state / f"{SLUG}.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["mainDirtyAtSpawn"], ["src/untracked.py", "wip.py"])
+
+    def test_a_respawn_keeps_the_original_baseline(self) -> None:
+        baseline = ["wip.py"]
+        result = self.spawn()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state_path = self.state / f"{SLUG}.json"
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        data["mainDirtyAtSpawn"] = baseline
+        state_path.write_text(json.dumps(data), encoding="utf-8")
+        (self.repo / "wip.py").write_text("more\n")
+        again = self.respawn()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["mainDirtyAtSpawn"], baseline)
 
     def test_a_failed_worktree_add_leaves_no_orphan_brief(self) -> None:
         # A regular file where the worktree's parent dir belongs makes `git worktree add` fail,

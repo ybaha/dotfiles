@@ -352,8 +352,31 @@ if [[ "$RESPAWN" == 1 ]]; then
   }
 else
   write_worker_state "$SLUG" "$TERMINAL" "$WT_PATH" "$BASE" "$REPO" "$LEAD_TERMINAL" "$LEAD_CWD" "$GROUP" "$NEXT" "$LEDGER_PROJECT_NAME" "$BASE_SHA" "$PINNED_BRIEF" "$HEADER_JSON" || exit 1
-  # Role and model are part of the worker's identity: fix.sh escalates a worker by round.
-  merge_state_json "$STATE_FILE" '. + {role:$role, model:$model}' --arg role "$ROLE" --arg model "$MODEL" || {
+  # What the main checkout already carried before this worker existed (the lead's work in progress,
+  # another worker's leftovers). verify ignores these paths, so only a file this worker dirties in
+  # the main checkout can fail it. Recorded once, on a fresh spawn: a respawn merges the new keys
+  # into the state and never rewrites this baseline (the worker may already be the reason for it).
+  main_dirty_json() {
+    local repo="$1"
+    git --no-optional-locks -C "$repo" status --porcelain -uall -z 2>/dev/null | python3 -c '
+import json, sys
+fields = sys.stdin.buffer.read().decode("utf-8", "replace").split("\0")
+paths, index = [], 0
+while index < len(fields):
+    entry = fields[index]
+    index += 1
+    if len(entry) < 4:
+        continue
+    if "R" in entry[:2] or "C" in entry[:2]:
+        index += 1
+    paths.append(entry[3:])
+print(json.dumps(sorted(set(paths))))
+'
+  }
+  MAIN_DIRTY_JSON="$(main_dirty_json "$REPO")" || MAIN_DIRTY_JSON=""
+  [[ "$MAIN_DIRTY_JSON" == \[* ]] || MAIN_DIRTY_JSON="[]"
+  merge_state_json "$STATE_FILE" '. + {mainDirtyAtSpawn:$dirty, role:$role, model:$model}' \
+    --argjson dirty "$MAIN_DIRTY_JSON" --arg role "$ROLE" --arg model "$MODEL" || {
     echo "error: could not record role ${ROLE} in ${STATE_FILE}" >&2
     exit 1
   }

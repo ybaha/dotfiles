@@ -249,6 +249,61 @@ class FailureTests(VerifyCase):
         out = self.verify()
         self.assertEqual(out.returncode, 0, out.stdout)
 
+    def set_baseline(self, main: Path, paths: tuple[str, ...]) -> None:
+        """Record what the main checkout already carried when the worker was spawned."""
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["mainDirtyAtSpawn"] = [str(main / path) for path in ()] or list(paths)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+
+    def test_paths_the_main_checkout_already_carried_at_spawn_are_not_the_workers_leak(self):
+        # The lead's own work in progress (or another worker's leftovers) matches these globs;
+        # only the path this worker dirtied may be reported.
+        self.commit("src/a.py")
+        main = self.set_main_checkout(("src/lead-wip.py", "src/leaked.py"))
+        self.set_baseline(main, ("src/lead-wip.py",))
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(self.result()["reasons"],
+                         ["wrote into the main checkout instead of its worktree: src/leaked.py"])
+
+    def test_a_baseline_drops_by_itself_not_the_whole_check(self):
+        self.commit("src/a.py")
+        main = self.set_main_checkout(("src/lead-wip.py",))
+        self.set_baseline(main, ("src/lead-wip.py",))
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stdout)
+
+    def test_a_state_without_a_baseline_treats_every_path_as_new(self):
+        # Workers spawned before mainDirtyAtSpawn existed: missing key, empty set.
+        self.commit("src/a.py")
+        main = self.set_main_checkout(("src/leaked.py",))
+        self.assertTrue(main.is_dir())
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("src/leaked.py", self.result()["reasons"][0])
+
+    def test_an_untracked_directory_is_expanded_so_a_glob_matches_inside_it(self):
+        # git status collapses a wholly untracked directory to "src/x/"; -uall names its files.
+        self.commit("src/x/ok.py")
+        main = Path(self.tmp.name) / "main"
+        main.mkdir(exist_ok=True)
+        subprocess.run([*GIT, "init", "-q", "-b", "master", str(main)], check=True, timeout=60)
+        (main / "README").write_text("base\n")
+        (main / "src").mkdir()
+        (main / "src" / ".keep").write_text("k\n")
+        git(main, "add", "-A")
+        git(main, "commit", "-q", "-m", "base")
+        (main / "src" / "x").mkdir()
+        (main / "src" / "x" / "a.py").write_text("leaked\n")
+        self.write_state(files=("src/x/*.py",))
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["repoRoot"] = str(main)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+        out = self.verify()
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertEqual(self.result()["reasons"],
+                         ["wrote into the main checkout instead of its worktree: src/x/a.py"])
+
     def test_a_brief_without_files_skips_the_main_checkout_check(self):
         self.commit("src/a.py")
         main = self.set_main_checkout(("src/leaked.py",))

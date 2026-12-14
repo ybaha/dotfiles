@@ -294,15 +294,18 @@ def resolve_base(state: Mapping[str, object], worktree: str, slug: str) -> str:
     return merge_base
 
 
-def dirty_paths(worktree: str) -> list[str]:
+def dirty_paths(worktree: str, *, untracked_all: bool = False) -> list[str]:
     """Changed paths, minus the ``.herdr-*`` labels and ``.changelog/pending.md`` (as lib.sh does).
 
     ``-z`` gives NUL-separated entries, so a path with a space, a quote or non-ASCII characters
     arrives verbatim instead of quoted and split. Each entry opens with the two status columns
     and a space (``XY path``), and a rename or copy carries its original path as the next field:
-    the entry's own path is the one recorded.
+    the entry's own path is the one recorded. ``untracked_all`` (
+    ``-uall``) expands an untracked directory into its files, so a glob like ``src/*.py`` can match
+    what sits inside it.
     """
-    raw = _git_raw(worktree, "status", "--porcelain", "-z")
+    args = ["status", "--porcelain", "-z"] + (["-uall"] if untracked_all else [])
+    raw = _git_raw(worktree, *args)
     if raw is None:
         raise VerifyError(f"cannot read git status in {worktree}; check the worktree")
     fields = raw.split("\0")
@@ -337,6 +340,11 @@ def main_checkout_reasons(state: Mapping[str, object], worktree: str, header: br
     worktree: its own tree stays clean and every check here would pass. Only paths matching the
     brief's globs count, so unrelated dirt in the main checkout is not the worker's fault; a brief
     without ``files`` has nothing to compare and skips the check.
+
+    Paths the main checkout already carried when this worker was spawned
+    (``mainDirtyAtSpawn``, recorded by ``spawn.sh``) were there before it: the lead's own work in
+    progress or another worker's leftovers, never this worker's leak. A state without the key (a
+    worker spawned before it existed) starts from an empty set.
     """
     if not header.files:
         return []
@@ -346,11 +354,17 @@ def main_checkout_reasons(state: Mapping[str, object], worktree: str, header: br
         return []
     if Path(repo).resolve() == Path(worktree).resolve():
         return []
+    baseline = state.get("mainDirtyAtSpawn")
+    known = {item for item in baseline if isinstance(item, str)} if isinstance(baseline, list) else set()
     try:
-        dirty = dirty_paths(repo)
+        dirty = dirty_paths(repo, untracked_all=True)
     except VerifyError:
         return []  # an unreadable main checkout is not this worker's failure
-    leaked = [path for path in dirty if any(brief.glob_match(path, glob) for glob in header.files)]
+    leaked = [
+        path
+        for path in dirty
+        if path not in known and any(brief.glob_match(path, glob) for glob in header.files)
+    ]
     if not leaked:
         return []
     # Not clipped: the point is the paths, and five repo-relative ones are short enough.
