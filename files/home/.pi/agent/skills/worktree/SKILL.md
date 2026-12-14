@@ -22,7 +22,7 @@ Read `hc --skill`; require `hc`, `git`, `jq`, `python3`, and caller-resolved `pi
 ```sh
 ~/.pi/agent/skills/lead/scripts/spawn.sh \
   --slug <slug> --brief <absolute-brief-file> --repo <repo-root> \
-  [--repo-name <name>] --base <base-branch> --model 'cursor-ide/composer-2.5:high'
+  [--repo-name <name>] --base <base-branch> --model 'opencode-go/deepseek-v4.1-flash:high'
 ```
 
 Add `--no-watch` for a chat, advisor, coaching or other conversational agent. By default `spawn.sh` also starts a watcher terminal `lw-<slug>` that sends the spawning session one line after every worker turn, which is only wanted for implementation or planning workers the spawner will review.

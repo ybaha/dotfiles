@@ -3,7 +3,7 @@ name: worker
 description: Implementation agent for normal tasks and approved oracle handoffs (single writer)
 color: green
 tools: read, grep, find, ls, bash, edit, write
-model: cursor-ide/composer-2.5
+model: opencode-go/deepseek-v4.1-flash
 thinking: high
 prompt_mode: append
 skills: false
