@@ -45,6 +45,8 @@ VERSION: Final = 1
 DEFAULT_TIMEOUT: Final = 900
 REASON_MAX: Final = 160
 OUTSIDE_MAX: Final = 50
+MAIN_WRITE_MAX: Final = 5
+MAIN_WRITE_REASON: Final = "wrote into the main checkout instead of its worktree"
 LOG_TAIL: Final = 60
 KILL_GRACE: Final = 5
 RUNNING_SUFFIX: Final = ".running"
@@ -323,6 +325,33 @@ def changed_paths(worktree: str, base: str) -> list[str]:
     return [path for path in raw.split("\0") if path]
 
 
+def main_checkout_reasons(state: Mapping[str, object], worktree: str, header: brief.BriefHeader) -> list[str]:
+    """One reason when the main checkout holds dirty or untracked paths the brief's files cover.
+
+    A worker that follows an absolute path out of its brief edits the live checkout instead of its
+    worktree: its own tree stays clean and every check here would pass. Only paths matching the
+    brief's globs count, so unrelated dirt in the main checkout is not the worker's fault; a brief
+    without ``files`` has nothing to compare and skips the check.
+    """
+    if not header.files:
+        return []
+    raw = state.get("repoRoot")
+    repo = raw if isinstance(raw, str) and raw else ""
+    if not repo or not Path(repo).is_dir():
+        return []
+    if Path(repo).resolve() == Path(worktree).resolve():
+        return []
+    try:
+        dirty = dirty_paths(repo)
+    except VerifyError:
+        return []  # an unreadable main checkout is not this worker's failure
+    leaked = [path for path in dirty if any(brief.glob_match(path, glob) for glob in header.files)]
+    if not leaked:
+        return []
+    # Not clipped: the point is the paths, and five repo-relative ones are short enough.
+    return [f"{MAIN_WRITE_REASON}: {', '.join(leaked[:MAIN_WRITE_MAX])}"]
+
+
 def header_of(state: Mapping[str, object]) -> brief.BriefHeader | None:
     """The pinned brief header from the state file; ``None`` when there is none (limited verify)."""
     raw = state.get("header")
@@ -493,6 +522,7 @@ def inspect(root: Path, slug: str, state: Mapping[str, object], worktree: str, t
                 REASON_MAX,
             )
         )
+    reasons.extend(main_checkout_reasons(state, worktree, header))
     check: CheckRun | None = None
     if header.check:
         check, output = run_check(header.check, worktree, timeout, log_path(root, slug))

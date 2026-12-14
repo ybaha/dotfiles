@@ -194,6 +194,73 @@ class FailureTests(VerifyCase):
         self.assertEqual((data["check"]["rc"], data["check"]["timed_out"]), (None, True))
         self.assertEqual(data["reasons"], ["check timed out after 1 s"])
 
+    def set_main_checkout(self, files: tuple[str, ...], *, header: bool = True) -> Path:
+        """A second checkout recorded as the state's repoRoot, with dirty files named by ``files``.
+
+        Every parent directory holds one tracked ``.keep``, so git reports each untracked file
+        instead of collapsing a wholly untracked directory into ``src/``.
+        """
+        main = Path(self.tmp.name) / "main"
+        main.mkdir(exist_ok=True)
+        if not (main / ".git").exists():
+            subprocess.run([*GIT, "init", "-q", "-b", "master", str(main)], check=True, timeout=60)
+            (main / "README").write_text("base\n")
+            for path in files:
+                parent = (main / path).parent
+                parent.mkdir(parents=True, exist_ok=True)
+                (parent / ".keep").write_text("k\n")
+            git(main, "add", "-A")
+            git(main, "commit", "-q", "-m", "base")
+        for path in files:
+            (main / path).parent.mkdir(parents=True, exist_ok=True)
+            (main / path).write_text("leaked\n")
+        self.write_state(header=header)
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["repoRoot"] = str(main)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+        return main
+
+    def test_files_written_into_the_main_checkout_fail(self):
+        # The 2026-12-14 incident: a worker followed an absolute path out of its brief and wrote
+        # the live checkout. Its own worktree was committed and clean, so nothing else noticed.
+        self.commit("src/a.py")
+        self.set_main_checkout(("src/leaked.py", "src/also.py", "src/third.py",
+                                "src/fourth.py", "src/fifth.py", "src/sixth.py"))
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        reason = self.result()["reasons"][0]
+        self.assertTrue(reason.startswith("wrote into the main checkout instead of its worktree: src/also.py"),
+                        reason)
+        # Never more than five paths, however many leaked (status order is alphabetical).
+        self.assertEqual(reason.count("src/"), 5)
+        self.assertNotIn("third", reason)
+
+    def test_unrelated_dirt_in_the_main_checkout_does_not_fail(self):
+        self.commit("src/a.py")
+        self.set_main_checkout(("docs/notes.md",))
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertEqual(self.result()["reasons"], [])
+
+    def test_a_main_checkout_with_only_herdr_labels_does_not_fail(self):
+        self.commit("src/a.py")
+        main = self.set_main_checkout((".herdr-space", ".changelog/pending.md"))
+        self.assertTrue(main.is_dir())
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stdout)
+
+    def test_a_brief_without_files_skips_the_main_checkout_check(self):
+        self.commit("src/a.py")
+        main = self.set_main_checkout(("src/leaked.py",))
+        self.assertTrue(main.is_dir())
+        self.write_state(files=())
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["repoRoot"] = str(main)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+        self.verify()
+        self.assertFalse(any("main checkout" in reason for reason in self.result()["reasons"]),
+                         self.result()["reasons"])
+
 
 class KindTests(VerifyCase):
     """Commits and the check are owed by ``code`` alone; research and review may skip both."""
