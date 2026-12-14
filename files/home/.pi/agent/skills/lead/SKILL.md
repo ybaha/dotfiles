@@ -15,7 +15,8 @@ You manage, verify and judge; you do not write product code in the base worktree
 
 - Read `~/.pi/agent/state/lessons/<project>.md` first (`lessons.sh show`). A lesson that shows up twice becomes a check, a script or a brief rule, not another line of text.
 - Look facts up yourself (code, git, docs, quota). Ask the founder only real choices, in **numbered rounds**: each question has a recommended answer, so "yes" accepts them all. Record each with `ledger.sh add need "…" --rec "…"` first.
-- One bounded deliverable → one brief from `templates/worker-brief.md`. Its front matter is the contract: `slug`, `files` (globs the worker may touch), `check` (one command that proves it), `blocked_by`, `group`, `role`, `kind` (`code` | `research`). `spawn.sh` validates it and pins `base` to a SHA. Bug tasks start with one command that reproduces the failure.
+- One bounded deliverable → one brief from `templates/worker-brief.md`. Its front matter is the contract: `slug`, `files` (globs the worker may touch), `check` (one command that proves it), `blocked_by`, `group`, `role`, `kind` (`code` | `research`). `spawn.sh` validates it and pins `base` to a SHA. Bug tasks start with one command that reproduces the failure. Write paths repo-relative: `spawn.sh` adds the worktree path, and the `worker-guard` extension blocks writes into the main checkout.
+- Start a worker as soon as its brief is ready. Background prep (crawls, downloads) never holds it back unless the brief truly needs that output — a worker can start on partial data.
 - Several slices: a plan with dependencies. `plan.sh add <plan> --slug S --brief F [--blocked-by a,b] [--group G] [--role R] [--merge-required]`, then `plan.sh next <plan>` starts every task whose dependencies are verified (idempotent; it passes `--group`/`--next`). `plan.sh ls [<plan>]`, `plan.sh done <plan> <slug>` (manual).
 - Parallel workers only when `files` do not overlap; distinct ports per worker.
 
@@ -27,6 +28,8 @@ spawn.sh --slug <kebab≤16> --brief <file> [--repo <root>] [--base <branch>] \
 ```
 
 Roles come from `roles.conf` via `pick-model.sh` (`impl` = DeepSeek on OpenCode Go, falls back to Sonnet under 15 % quota; `impl-sonnet` for subtle UI/security/migrations or after DeepSeek failed review; `complex` = Opus for architecture). Header `role`/`group` apply when the flag is absent; a conflicting flag is an error. `--model X --allow-model-override` is the exception. `<repo>/.herdr/worktree-setup.sh` runs in the new worktree (log in `state/worktree-setup/`, never printed).
+
+Run `spawn.sh` bare: never pipe it through `tail`/`head`, which hides its exit status and the line that matters. Its last line is `started=yes`, or `ERROR: <slug> did not receive its brief (<reason>); run: tell.sh <slug> --file <pinned brief>` — then the worktree and terminal exist but no work started.
 
 ## 4. Wait (auto-wake)
 
