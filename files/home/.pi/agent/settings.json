@@ -3,8 +3,8 @@
   "defaultTools": [
     "+codemode"
   ],
-  "defaultProvider": "claude-bridge",
-  "defaultModel": "claude-sonnet-5-5",
+  "defaultProvider": "opencode-go",
+  "defaultModel": "deepseek-v4.1-flash",
   "defaultThinkingLevel": "high",
   "enableSkillCommands": true,
   "theme": "dark",
@@ -30,7 +30,7 @@
   "transport": "auto",
   "defaultProjectTrust": "ask",
   "enableInstallTelemetry": true,
-  "lastChangelogVersion": "1.9.1",
+  "lastChangelogVersion": "1.10.0",
   "extensionChangelogVersions": {
     "{\"source\":\"npm:@tintinweb/pi-subagents@0.21.0\",\"scope\":\"user\"}": "0.21.0",
     "{\"source\":\"npm:@machine-made/pi-effort@0.1.2\",\"scope\":\"user\"}": "0.1.2"
