@@ -93,6 +93,20 @@ function isStale(snap?: { fetchedAt: number }): boolean {
 	return Date.now() - snap.fetchedAt > 2 * TTL_MS;
 }
 
+/**
+ * Order of the usage segments. When OpenCode Go is at its limit and the direct
+ * DeepSeek account still has credit, DS comes first: it is the route that can
+ * still serve work, so it should be read before the exhausted one.
+ */
+export function segmentOrder(quota: Quota, hasCodex: boolean): string[] {
+	const ocBlocked = quota.opencode
+		? [quota.opencode.rollingStatus, quota.opencode.weeklyStatus, quota.opencode.monthlyStatus].some((status) => status && status !== "ok")
+		: false;
+	const dsUsable = (quota.deepseek?.balance ?? 0) > 0;
+	const usage = ocBlocked && dsUsable ? ["deepseek", "opencode"] : ["opencode", "deepseek"];
+	return [...(hasCodex ? ["codex"] : []), "claude", ...usage, "minimax", "cursor"];
+}
+
 function fit(parts: string[], width: number): string {
 	return truncateToWidth(parts.join(""), width, "…");
 }
@@ -202,7 +216,9 @@ export default function (pi: ExtensionAPI) {
 							: theme.fg("warning", `Cursor IDE ${quota.cursor.state === "stopped" ? "stopped" : "?"}`)
 						: theme.fg("warning", "Cursor ?");
 					const sep = theme.fg("dim", ultraCompact ? " | " : "   |   ");
-					const segments = [...(codexEnabled() ? [codex] : []), claude, opencode, deepseek, minimax, cursor];
+					const order = segmentOrder(quota, codexEnabled());
+					const byName: Record<string, string> = { codex, claude, opencode, deepseek, minimax, cursor };
+					const segments = order.map((name) => byName[name]);
 					const body = segments.flatMap((segment, index) => (index === 0 ? [segment] : [sep, segment]));
 					const lineTwo = fit([...body, ultraCompact ? "" : theme.fg("dim", "   ↻ /usage-cache")], width);
 
