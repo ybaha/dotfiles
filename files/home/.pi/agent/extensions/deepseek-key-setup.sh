@@ -48,7 +48,15 @@ PY
 rm -f /tmp/ds-balance.json
 
 echo "test call on deepseek/deepseek-flash:"
-if cd /tmp && timeout 120 pi -p --no-session --provider deepseek --model deepseek-flash \
+PI_BIN="$(command -v pi || true)"
+if [ -z "$PI_BIN" ]; then
+  PI_BIN="$(ls -1 "$HOME"/.local/share/mise/installs/pi/*/pi 2>/dev/null | tail -1)"
+fi
+if [ -z "$PI_BIN" ] || [ ! -x "$PI_BIN" ]; then
+  echo "pi binary not found; key is saved, test call skipped" >&2
+  exit 0
+fi
+if cd /tmp && timeout 120 "$PI_BIN" -p --no-session --provider deepseek --model deepseek-flash \
   "Reply with exactly: OK" 2>&1 | tail -3; then
   echo "direct DeepSeek API is working"
 else

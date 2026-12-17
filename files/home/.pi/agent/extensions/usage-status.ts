@@ -184,7 +184,8 @@ export default function (pi: ExtensionAPI) {
 								const ds = quota.deepseek as DeepSeek;
 								const money = (value: number) => `$${value.toFixed(2)}`;
 								const spent = ds.spent > 0.005 ? theme.fg("dim", ` -${money(ds.spent)} spent`) : theme.fg("dim", " -$0.00 spent");
-								return theme.fg("dim", "DS ") + theme.fg(ds.balance > 0 ? "success" : "warning", money(ds.balance)) + spent;
+								const balance = theme.fg(ds.balance > 0 ? "success" : "error", money(ds.balance));
+								return theme.fg("dim", "DS ") + balance + spent;
 							})()
 						: theme.fg("warning", "DS ?");
 					const cursor = quota.cursor

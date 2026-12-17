@@ -341,24 +341,31 @@ def fetch_deepseek() -> dict:
             break
     if balance is None:
         bail("deepseek: no USD balance in response")
-    baseline = None
+    # Spend accumulates on every drop of the balance. A rise is a top-up, so the
+    # reference level moves up instead of counting as negative spend.
+    baseline, spent = balance, 0.0
     try:
-        baseline = float(json.loads(DS_STATE.read_text()).get("baseline"))
+        state = json.loads(DS_STATE.read_text())
+        baseline = float(state.get("baseline", balance))
+        spent = float(state.get("spent", 0.0))
     except (OSError, ValueError, TypeError):
-        baseline = None
-    if baseline is None:
+        pass
+    if balance < baseline:
+        spent += baseline - balance
         baseline = balance
-        try:
-            DS_STATE.parent.mkdir(parents=True, exist_ok=True)
-            DS_STATE.write_text(json.dumps({"baseline": baseline, "baselineAt": NOW_MS}, indent=2) + "\n")
-        except OSError:
-            pass
+    elif balance > baseline:
+        baseline = balance
+    try:
+        DS_STATE.parent.mkdir(parents=True, exist_ok=True)
+        DS_STATE.write_text(json.dumps({"baseline": baseline, "spent": spent, "baselineAt": NOW_MS}, indent=2) + "\n")
+    except OSError:
+        pass
     return {
         "fetchedAt": NOW_MS,
         "live": True,
         "balance": balance,
         "baseline": baseline,
-        "spent": max(0.0, baseline - balance),
+        "spent": round(spent, 6),
         "currency": currency,
     }
 
