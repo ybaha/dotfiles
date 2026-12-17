@@ -188,12 +188,10 @@ export default function (pi: ExtensionAPI) {
 						? (() => {
 								const ds = quota.deepseek as DeepSeek;
 								const money = (value: number) => `$${value.toFixed(2)}`;
-								const balance = theme.fg(ds.balance > 0 ? "success" : "error", money(ds.balance));
 								const peak = isDeepSeekPeak();
-								const window = peak
-									? theme.fg("error", " peak")
-									: theme.fg("warning", " off-peak");
-								return theme.fg("dim", "DS ") + balance + window;
+								const balance = theme.fg(peak ? "error" : "success", money(ds.balance));
+								const window = theme.fg("dim", peak ? " peak" : " off-peak");
+								return theme.fg("warning", "DS ") + balance + window;
 							})()
 						: theme.fg("warning", "DS ?");
 					const cursor = quota.cursor
