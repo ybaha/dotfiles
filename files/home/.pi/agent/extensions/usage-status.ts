@@ -107,7 +107,7 @@ export default function (pi: ExtensionAPI) {
 		const opencode = readJson<OpenCode>("opencode");
 		const deepseek = readJson<DeepSeek>("deepseek");
 		const cursor = readJson<Cursor>("cursor");
-		return { codex, claude, minimax, opencode, cursor };
+		return { codex, claude, minimax, opencode, deepseek, cursor };
 	}
 
 	pi.on("session_start", (_event, sessionCtx) => {
@@ -173,7 +173,7 @@ export default function (pi: ExtensionAPI) {
 								const colour = isStale(oc) ? staleColour : quotaColour;
 								const blocked = [oc.rollingStatus, oc.weeklyStatus, oc.monthlyStatus].some((status) => status && status !== "ok");
 								const pct = (left: number) => colour(theme, left, `${left}%`);
-								const label = ultraCompact ? "OC " : compact ? "OpenCode " : "OpenCode Go ";
+								const label = "OC ";
 								const tail = blocked ? theme.fg("error", " limited") : "";
 								if (ultraCompact) return theme.fg("dim", label) + pct(oc.rollingLeft) + theme.fg("dim", "/") + pct(oc.weeklyLeft) + theme.fg("dim", "/") + pct(oc.monthlyLeft) + tail;
 								return theme.fg("dim", label + "5h ") + pct(oc.rollingLeft) + theme.fg("dim", "/7d ") + pct(oc.weeklyLeft) + theme.fg("dim", "/30d ") + pct(oc.monthlyLeft) + tail;
