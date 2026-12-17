@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: pick-model.sh ROLE  → prints the model for ROLE (roles.conf) on stdout; a fallback note on stderr.
-# Balancing: an OpenCode Go role (impl/oc) falls back to impl-sonnet when OpenCode Go is nearly used up,
-# read from the quota cache (~/.cache/pi-orchestra/quota/opencode.json; stale > 2h = treated as unknown = OK).
+# Balancing: an OpenCode Go role (impl/oc) falls back to impl-ds (DeepSeek direct API) when OpenCode Go
+# is nearly used up, read from the quota cache (~/.cache/pi-orchestra/quota/opencode.json; stale > 2h =
+# treated as unknown = OK). If no DeepSeek direct key is present, it falls back to impl-sonnet.
 set -euo pipefail
 ROLE="${1:?usage: pick-model.sh ROLE}"
 ROLES_FILE="$(dirname "${BASH_SOURCE[0]}")/../roles.conf"
@@ -12,8 +13,13 @@ if [[ "$M" == opencode-go/* && "${LEAD_OC_FALLBACK:-1}" != 0 ]]; then
   MIN="${LEAD_OC_MIN_LEFT:-15}"
   left="$(jq -r --argjson now "$(date +%s)000" 'if (.fetchedAt // 0) < ($now - 7200000) then "" else ([.rollingLeft, .weeklyLeft] | map(select(. != null)) | min // "") end' "$Q" 2>/dev/null || true)"
   if [[ -n "$left" && "$left" -lt "$MIN" ]]; then
-    echo "note: OpenCode Go has ${left}% left (< ${MIN}%); using impl-sonnet for role ${ROLE}" >&2
-    M="$(model_of impl-sonnet)"
+    if [[ -s "${LEAD_DS_KEY:-/home/baha/.config/pi/deepseek.key}" ]]; then
+      echo "note: OpenCode Go has ${left}% left (< ${MIN}%); using impl-ds-api (DeepSeek direct) for role ${ROLE}" >&2
+      M="$(model_of impl-ds-api)"
+    else
+      echo "note: OpenCode Go has ${left}% left (< ${MIN}%); using impl-sonnet for role ${ROLE}" >&2
+      M="$(model_of impl-sonnet)"
+    fi
   fi
 fi
 echo "$M"

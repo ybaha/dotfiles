@@ -24,10 +24,10 @@ You manage, verify and judge; you do not write product code in the base worktree
 
 ```bash
 spawn.sh --slug <kebab≤16> --brief <file> [--repo <root>] [--base <branch>] \
-  [--role impl|impl-sonnet|complex|review|mech] [--group <name> [--next]] [--no-watch] [--dry-run]
+  [--role impl|impl-ds-api|impl-sonnet|complex|review|mech] [--group <name> [--next]] [--no-watch] [--dry-run]
 ```
 
-Roles come from `roles.conf` via `pick-model.sh` (`impl` = DeepSeek on OpenCode Go, falls back to Sonnet under 15 % quota; `impl-sonnet` for subtle UI/security/migrations or after DeepSeek failed review; `complex` = Opus for architecture). Header `role`/`group` apply when the flag is absent; a conflicting flag is an error. `--model X --allow-model-override` is the exception. `<repo>/.herdr/worktree-setup.sh` runs in the new worktree (log in `state/worktree-setup/`, never printed).
+Roles come from `roles.conf` via `pick-model.sh` (`impl` = DeepSeek on OpenCode Go, falls back to `impl-ds-api` under 15 % quota and then to `impl-sonnet` when no direct-API key exists; `impl-ds-api` = DeepSeek on the direct API, paid per token, also the route to use when the founder asks for DeepSeek on API instead of OC; `impl-sonnet` for subtle UI/security/migrations or after DeepSeek failed review; `complex` = Opus for architecture). Header `role`/`group` apply when the flag is absent; a conflicting flag is an error. `--model X --allow-model-override` is the exception. `<repo>/.herdr/worktree-setup.sh` runs in the new worktree (log in `state/worktree-setup/`, never printed).
 
 Run `spawn.sh` bare: never pipe it through `tail`/`head`, which hides its exit status and the line that matters. Its last line is `started=yes`, or `ERROR: <slug> did not receive its brief (<reason>); run: tell.sh <slug> --file <pinned brief>` — then the worktree and terminal exist but no work started.
 

@@ -3,8 +3,8 @@
   "defaultTools": [
     "+codemode"
   ],
-  "defaultProvider": "claude-bridge",
-  "defaultModel": "claude-sonnet-5-5",
+  "defaultProvider": "opencode-go",
+  "defaultModel": "deepseek-v4.1-flash",
   "defaultThinkingLevel": "high",
   "enableSkillCommands": true,
   "theme": "dark",
@@ -18,7 +18,9 @@
     "claude-bridge/claude-haiku-5-5",
     "minimax/MiniMax-M3.1-Flash",
     "opencode-go/deepseek-v4.1-flash",
-    "cursor-ide/composer-2.5"
+    "cursor-ide/composer-2.5",
+    "deepseek/deepseek-flash",
+    "deepseek/deepseek-v4-pro"
   ],
   "packages": [
     "npm:pi-claude-bridge",

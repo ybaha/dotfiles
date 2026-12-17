@@ -27,6 +27,7 @@ type Codex = { primaryLeft: number; weeklyLeft: number; live: boolean; fetchedAt
 type Claude = { primaryLeft: number; weeklyLeft: number; live: boolean; fetchedAt: number };
 type MiniMax = { currentLeft: number; weeklyLeft: number; live: boolean; fetchedAt: number };
 type OpenCode = { rollingLeft: number; weeklyLeft: number; monthlyLeft: number; rollingStatus?: string; weeklyStatus?: string; monthlyStatus?: string; live: boolean; fetchedAt: number };
+type DeepSeek = { balance: number; spent: number; currency: string; live: boolean; fetchedAt: number };
 type Cursor = { state: "running" | "stopped" | "unknown"; live: boolean; fetchedAt: number };
 
 type Quota = {
@@ -34,6 +35,7 @@ type Quota = {
 	claude?: Claude;
 	minimax?: MiniMax;
 	opencode?: OpenCode;
+	deepseek?: DeepSeek;
 	cursor?: Cursor;
 };
 
@@ -103,6 +105,7 @@ export default function (pi: ExtensionAPI) {
 		const claude = readJson<Claude>("claude");
 		const minimax = readJson<MiniMax>("minimax");
 		const opencode = readJson<OpenCode>("opencode");
+		const deepseek = readJson<DeepSeek>("deepseek");
 		const cursor = readJson<Cursor>("cursor");
 		return { codex, claude, minimax, opencode, cursor };
 	}
@@ -176,15 +179,23 @@ export default function (pi: ExtensionAPI) {
 								return theme.fg("dim", label + "5h ") + pct(oc.rollingLeft) + theme.fg("dim", "/7d ") + pct(oc.weeklyLeft) + theme.fg("dim", "/30d ") + pct(oc.monthlyLeft) + tail;
 							})()
 						: theme.fg("warning", "OpenCode ?");
+					const deepseek = quota.deepseek
+						? (() => {
+								const ds = quota.deepseek as DeepSeek;
+								const money = (value: number) => `$${value.toFixed(2)}`;
+								const spent = ds.spent > 0.005 ? theme.fg("dim", ` -${money(ds.spent)} spent`) : theme.fg("dim", " -$0.00 spent");
+								return theme.fg("dim", "DS ") + theme.fg(ds.balance > 0 ? "success" : "warning", money(ds.balance)) + spent;
+							})()
+						: theme.fg("warning", "DS ?");
 					const cursor = quota.cursor
 						? quota.cursor.state === "running"
 							? theme.fg("success", "Cursor IDE running")
 							: theme.fg("warning", `Cursor IDE ${quota.cursor.state === "stopped" ? "stopped" : "?"}`)
 						: theme.fg("warning", "Cursor ?");
 					const sep = theme.fg("dim", ultraCompact ? " | " : "   |   ");
-					const segments = [...(codexEnabled() ? [codex] : []), claude, minimax, opencode, cursor];
+					const segments = [...(codexEnabled() ? [codex] : []), claude, opencode, deepseek, minimax, cursor];
 					const body = segments.flatMap((segment, index) => (index === 0 ? [segment] : [sep, segment]));
-					const lineTwo = fit([theme.bold(theme.fg("muted", "Usage  ")), ...body, ultraCompact ? "" : theme.fg("dim", "   ↻ /usage-cache")], width);
+					const lineTwo = fit([...body, ultraCompact ? "" : theme.fg("dim", "   ↻ /usage-cache")], width);
 
 					const extensionStatuses = footerData.getExtensionStatuses();
 					if (extensionStatuses.size === 0) return [lineOne, lineTwo];

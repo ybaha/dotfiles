@@ -24,7 +24,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 const CACHE_DIR = join(homedir(), ".cache", "pi-orchestra", "quota");
 const SCRIPT = join(homedir(), ".pi", "agent", "extensions", "quota-fetch.py");
 
-type Provider = "claude" | "codex" | "minimax" | "opencode" | "cursor";
+type Provider = "claude" | "codex" | "minimax" | "opencode" | "deepseek" | "cursor";
 
 type Snapshot = {
 	fetchedAt: number;
@@ -39,6 +39,7 @@ const ALL_TTL_MS: Record<Provider, number> = {
 	codex: 90_000,
 	minimax: 60_000,
 	opencode: 60_000,
+	deepseek: 300_000,
 	cursor: 15_000,
 };
 

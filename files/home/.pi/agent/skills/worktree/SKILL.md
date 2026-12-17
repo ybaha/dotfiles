@@ -25,6 +25,8 @@ Read `hc --skill`; require `hc`, `git`, `jq`, `python3`, and caller-resolved `pi
   [--repo-name <name>] --base <base-branch> --model 'opencode-go/deepseek-v4.1-flash:high'
 ```
 
+`--model` follows the DeepSeek route pattern: `opencode-go/deepseek-v4.1-flash` is the OpenCode Go subscription route, `deepseek/deepseek-flash` is the direct DeepSeek API (paid per token). Use the direct API when the founder asks for DeepSeek on API instead of OC, and say what it will cost.
+
 Add `--no-watch` for a chat, advisor, coaching or other conversational agent. By default `spawn.sh` also starts a watcher terminal `lw-<slug>` that sends the spawning session one line after every worker turn, which is only wanted for implementation or planning workers the spawner will review.
 
 `--repo-name` overrides the path segment under `~/.herdr/worktrees/` (default: repo basename; generic names like `src` use the parent dir). This runs `git worktree add -b worktree/<slug> ~/.herdr/worktrees/<repo-name>/<slug> <base>`, optionally runs the reviewed repository `.herdr/worktree-setup.sh`, and launches Pi using `hc run --bg --no-parent`. Labels `herdr.space=<slug>`, `herdr.tab=<slug>:t1`, `ovis.workspace=<slug>`, `ovis.tab=worker`, `ovis.pane=<slug>` make it visible in Ovis/herdr-app. `dotfiles.worker=<slug>` identifies script-owned workers. The caller's Pi bin is prepended to PATH so the core need not see nvm/mise.

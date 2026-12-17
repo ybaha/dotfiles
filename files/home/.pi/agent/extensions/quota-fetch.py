@@ -36,7 +36,7 @@ def bail(message: str) -> "None":
 
 
 def bail_if_unknown(provider: str) -> None:
-    if provider not in {"claude", "codex", "minimax", "opencode", "cursor"}:
+    if provider not in {"claude", "codex", "minimax", "opencode", "deepseek", "cursor"}:
         bail(f"unknown provider: {provider}")
     if provider == "codex" and not CODEX_FLAG.exists():
         bail("codex: disabled (subscription expired; touch ~/.pi/agent/extensions/codex-quota.enabled to restore)")
@@ -305,18 +305,77 @@ def fetch_cursor() -> dict:
         return {"fetchedAt": NOW_MS, "live": False, "state": "unknown", "detail": str(exc)}
 
 
+DS_KEY = HOME / ".config" / "pi" / "deepseek.key"
+DS_STATE = HOME / ".pi" / "agent" / "state" / "deepseek-spend.json"
+
+
+def fetch_deepseek() -> dict:
+    """Direct DeepSeek API balance. Spend since the recorded baseline, in USD.
+
+    The key lives in ~/.config/pi/deepseek.key (0600) and is never printed.
+    The baseline is written on the first successful fetch and kept afterwards,
+    so the footer can show what the direct account has spent since then.
+    """
+    try:
+        key = DS_KEY.read_text().strip()
+    except OSError:
+        bail("deepseek: no key file")
+    if not key:
+        bail("deepseek: empty key file")
+    request = urllib.request.Request(
+        "https://api.deepseek.com/user/balance",
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        bail(f"deepseek: http {exc.code}")
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        bail(f"deepseek: transport {exc}")
+    balance = None
+    currency = "USD"
+    for info in payload.get("balance_infos") or []:
+        if str(info.get("currency", "USD")).upper() == "USD":
+            balance = float(info.get("total_balance", 0))
+            break
+    if balance is None:
+        bail("deepseek: no USD balance in response")
+    baseline = None
+    try:
+        baseline = float(json.loads(DS_STATE.read_text()).get("baseline"))
+    except (OSError, ValueError, TypeError):
+        baseline = None
+    if baseline is None:
+        baseline = balance
+        try:
+            DS_STATE.parent.mkdir(parents=True, exist_ok=True)
+            DS_STATE.write_text(json.dumps({"baseline": baseline, "baselineAt": NOW_MS}, indent=2) + "\n")
+        except OSError:
+            pass
+    return {
+        "fetchedAt": NOW_MS,
+        "live": True,
+        "balance": balance,
+        "baseline": baseline,
+        "spent": max(0.0, baseline - balance),
+        "currency": currency,
+    }
+
+
 HANDLERS = {
     "claude": fetch_claude,
     "codex": fetch_codex,
     "minimax": fetch_minimax,
     "opencode": fetch_opencode,
+    "deepseek": fetch_deepseek,
     "cursor": fetch_cursor,
 }
 
 
 def main() -> None:
     if len(sys.argv) != 2:
-        bail("usage: quota-fetch.py <claude|codex|minimax|opencode|cursor>")
+        bail("usage: quota-fetch.py <claude|codex|minimax|opencode|deepseek|cursor>")
     bail_if_unknown(sys.argv[1])
     snap = HANDLERS[sys.argv[1]]()
     json.dump(snap, sys.stdout)

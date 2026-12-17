@@ -122,9 +122,20 @@ def opencode_block() -> str:
     return "\n".join(lines)
 
 
+def deepseek_block() -> str:
+    snap = load("deepseek")
+    if not snap:
+        return "DeepSeek direct API  no key or no reading yet (cache empty)"
+    return (
+        f"DeepSeek direct API  {('live' if snap.get('live') else 'cached')} ({age(snap.get('fetchedAt'))}; refreshed {stamp(snap.get('fetchedAt'))})\n"
+        f"  balance: ${snap.get('balance', 0):.2f} {snap.get('currency', 'USD')}\n"
+        f"  spent since baseline: ${snap.get('spent', 0):.2f} (baseline ${snap.get('baseline', 0):.2f})"
+    )
+
+
 print(f"Quota status — {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M %Z')}")
 print("=" * 64)
-blocks = [claude_block, cursor_block, minimax_block, opencode_block]
+blocks = [claude_block, cursor_block, minimax_block, opencode_block, deepseek_block]
 if CODEX_FLAG.exists():
     blocks.insert(2, codex_block)
 for block in blocks:

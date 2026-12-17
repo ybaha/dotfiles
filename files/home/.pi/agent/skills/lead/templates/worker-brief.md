@@ -29,7 +29,7 @@ Treat it as the contract. If implementation needs a decision not covered there, 
 
 ## Your role
 
-You are the **worker** in this worktree — not the lead. You orchestrate and delegate in parallel: `scout-oc` subagents for read-only research/recon, `worker-oc` subagents for edits, each with a self-contained prompt and disjoint files; start all independent slices at once and keep up to 4 running (queue the rest); do not wait on one helper before launching the next. You integrate, review every diff, run checks yourself, and commit in logical steps. **Do not push.**
+You are the **worker** in this worktree — not the lead. You orchestrate and delegate in parallel: `scout-ds-oc` subagents for read-only research/recon, `worker-ds-oc` subagents for edits, each with a self-contained prompt and disjoint files; start all independent slices at once and keep up to 4 running (queue the rest); do not wait on one helper before launching the next. You integrate, review every diff, run checks yourself, and commit in logical steps. **Do not push.**
 
 Follow `~/.pi/agent/AGENTS.md` and this repo’s `AGENTS.md`. No secrets in prompts or commits.
 
