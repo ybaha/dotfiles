@@ -76,11 +76,16 @@ function staleColour(theme: any, _remaining: number, text: string): string {
 	return theme.fg("warning", text);
 }
 
-function ageString(fetchedAt: number): string {
-	const ms = Date.now() - fetchedAt;
-	if (ms < 90_000) return `${Math.max(1, Math.round(ms / 1000))}s ago`;
-	if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m ago`;
-	return `${Math.round(ms / 3_600_000)}h ago`;
+/**
+ * DeepSeek peak hours are 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday,
+ * excluding Chinese public holidays. Every other hour is off-peak, when the
+ * rates are half. The holiday exception is not modelled here.
+ */
+function isDeepSeekPeak(now = new Date()): boolean {
+	const day = now.getUTCDay();
+	if (day === 0 || day === 6) return false; // weekend is always off-peak
+	const hour = now.getUTCHours();
+	return (hour >= 1 && hour < 4) || (hour >= 6 && hour < 10);
 }
 
 function isStale(snap?: { fetchedAt: number }): boolean {
@@ -158,7 +163,7 @@ export default function (pi: ExtensionAPI) {
 							? theme.fg("dim", "Claude 5h") + (isStale(quota.claude) ? staleColour : quotaColour)(theme, quota.claude.primaryLeft, `${quota.claude.primaryLeft}%`) + theme.fg("dim", "/7d") + (isStale(quota.claude) ? staleColour : quotaColour)(theme, quota.claude.weeklyLeft, `${quota.claude.weeklyLeft}%`)
 							: compact
 								? theme.fg("dim", "Claude 5h ") + (isStale(quota.claude) ? staleColour : quotaColour)(theme, quota.claude.primaryLeft, `${quota.claude.primaryLeft}%`) + theme.fg("dim", "/7d ") + (isStale(quota.claude) ? staleColour : quotaColour)(theme, quota.claude.weeklyLeft, `${quota.claude.weeklyLeft}%`)
-								: theme.fg("dim", "Claude 5h ") + (isStale(quota.claude) ? staleColour : quotaColour)(theme, quota.claude.primaryLeft, `${quota.claude.primaryLeft}%`) + theme.fg("dim", " · 7d ") + (isStale(quota.claude) ? staleColour : quotaColour)(theme, quota.claude.weeklyLeft, `${quota.claude.weeklyLeft}%`) + theme.fg("dim", ` · ${ageString(quota.claude.fetchedAt)}${quota.claude.live ? "" : " · cached"}`)
+								: theme.fg("dim", "Claude 5h ") + (isStale(quota.claude) ? staleColour : quotaColour)(theme, quota.claude.primaryLeft, `${quota.claude.primaryLeft}%`) + theme.fg("dim", " · 7d ") + (isStale(quota.claude) ? staleColour : quotaColour)(theme, quota.claude.weeklyLeft, `${quota.claude.weeklyLeft}%`) + (quota.claude.live ? "" : theme.fg("dim", " · cached"))
 						: theme.fg("warning", "Claude ?");
 					const minimax = quota.minimax
 						? ultraCompact
@@ -183,9 +188,12 @@ export default function (pi: ExtensionAPI) {
 						? (() => {
 								const ds = quota.deepseek as DeepSeek;
 								const money = (value: number) => `$${value.toFixed(2)}`;
-								const spent = ds.spent > 0.005 ? theme.fg("dim", ` -${money(ds.spent)} spent`) : theme.fg("dim", " -$0.00 spent");
 								const balance = theme.fg(ds.balance > 0 ? "success" : "error", money(ds.balance));
-								return theme.fg("dim", "DS ") + balance + spent;
+								const peak = isDeepSeekPeak();
+								const window = peak
+									? theme.fg("error", " peak")
+									: theme.fg("warning", " off-peak");
+								return theme.fg("dim", "DS ") + balance + window;
 							})()
 						: theme.fg("warning", "DS ?");
 					const cursor = quota.cursor
