@@ -272,3 +272,18 @@ name = "ovis"
 status = "running"
 ram = "1536 MB"
 note = "Ovis host (herdr-web-ui on herdr-core); own tailnet node."
+
+[[service]]
+id = "twitter-ideas"
+tags = ["api", "twitter", "ai"]
+name = "Twitter post-idea generator (@bahaotw)"
+purpose = "Generates casual-voice post ideas for the owner's second X account from their bookmarks database (SQLite FTS5) and a persona style guide; backend of the Chrome extension in ~/code/twitter/extension."
+status = "running"
+verified = "live"
+host = "Workstation `dell`: user unit `twitter-ideas.service` (stdlib Python, 127.0.0.1:18451), Tailscale Serve on https :8451. Code, data and persona in `/home/baha/code/twitter`."
+url = "https://dell.{tailnet}:8451"
+health_url = "https://dell.{tailnet}:8451/api/health"
+auth = "Tailnet only, plus header `x-api-key`; the token is in `/home/baha/code/twitter/server/.token` (mode 0600)."
+start_here = "GET /api/health (no key); POST /api/ideas {count, mode, seed} with the key; full contract in /home/baha/code/twitter/docs/API.md."
+endpoints = ["GET /api/health - no auth", "GET /api/stats, GET /api/search?q= - key", "POST /api/ideas - key, 10-60 s, one at a time (429 busy)"]
+gotchas = ["Generation uses a Claude model through the Pi CLI (subscription quota), one request at a time.", "Posts never contain invented numbers; unknown facts come back as [placeholders]."]
