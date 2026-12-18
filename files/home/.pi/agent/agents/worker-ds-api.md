@@ -4,7 +4,7 @@ description: Implementation agent on the direct DeepSeek API (DeepSeek V4.1 Flas
 color: green
 tools: read, grep, find, ls, bash, edit, write
 model: deepseek/deepseek-flash
-thinking: high
+thinking: medium
 prompt_mode: append
 skills: false
 extensions: false

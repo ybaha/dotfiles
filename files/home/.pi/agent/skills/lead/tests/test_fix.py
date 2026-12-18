@@ -275,7 +275,7 @@ class FixTestCase(unittest.TestCase):
                        "check": "true", "blocked_by": [], "group": None,
                        "role": "impl", "kind": "code"},
             "role": "impl",
-            "model": "opencode-go/deepseek-v4.1-flash:high",
+            "model": "opencode-go/deepseek-v4.1-flash:medium",
         }
         data.update(extra)
         self.state_file().write_text(json.dumps(data), encoding="utf-8")
@@ -568,7 +568,7 @@ class GuardTests(FixTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             result.stdout.splitlines(),
-            [f"dry-run: fix round 2/4 for {SLUG}, role impl (opencode-go/deepseek-v4.1-flash:high)",
+            [f"dry-run: fix round 2/4 for {SLUG}, role impl (opencode-go/deepseek-v4.1-flash:medium)",
              f"dry-run: target: {SCRIPTS / 'tell.sh'} {SLUG} --file {self.review_file('fix-2.md')}",
              f"dry-run: findings: {len(FINDINGS)} bytes would go to {self.review_file('fix-2.md')}"],
         )
@@ -628,7 +628,7 @@ class SpawnRespawnTests(FixTestCase):
         self.write_state(
             terminal="t42",
             role="impl",
-            model="opencode-go/deepseek-v4.1-flash:high",
+            model="opencode-go/deepseek-v4.1-flash:medium",
             adoptedFrom=["t9"],
             plan={"project": "dotfiles", "name": "quality"},
             fix={"round": 2, "parked": False, "history": [{"round": 1, "role": "impl",

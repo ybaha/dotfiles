@@ -22,7 +22,7 @@ Read `hc --skill`; require `hc`, `git`, `jq`, `python3`, and caller-resolved `pi
 ```sh
 ~/.pi/agent/skills/lead/scripts/spawn.sh \
   --slug <slug> --brief <absolute-brief-file> --repo <repo-root> \
-  [--repo-name <name>] --base <base-branch> --model 'opencode-go/deepseek-v4.1-flash:high'
+  [--repo-name <name>] --base <base-branch> --model 'opencode-go/deepseek-v4.1-flash:medium'
 ```
 
 `--model` follows the DeepSeek route pattern: `opencode-go/deepseek-v4.1-flash` is the OpenCode Go subscription route, `deepseek/deepseek-flash` is the direct DeepSeek API (paid per token). Use the direct API when the founder asks for DeepSeek on API instead of OC, and say what it will cost.

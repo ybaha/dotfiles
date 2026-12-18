@@ -4,7 +4,7 @@ description: Implementation agent on OpenCode Go (DeepSeek V4.1 Flash, OC) for w
 color: green
 tools: read, grep, find, ls, bash, edit, write
 model: opencode-go/deepseek-v4.1-flash
-thinking: high
+thinking: medium
 prompt_mode: append
 skills: false
 extensions: false

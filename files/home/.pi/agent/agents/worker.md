@@ -4,7 +4,7 @@ description: Implementation agent for normal tasks and approved oracle handoffs 
 color: green
 tools: read, grep, find, ls, bash, edit, write
 model: opencode-go/deepseek-v4.1-flash
-thinking: high
+thinking: medium
 prompt_mode: append
 skills: false
 extensions: false

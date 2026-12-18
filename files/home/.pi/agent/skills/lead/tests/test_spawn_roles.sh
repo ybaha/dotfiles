@@ -35,7 +35,7 @@ run() { "$S" --slug dryrun-test --brief "$B" --dry-run "$@"; }
 run_brief() { local brief="$1"; shift; "$S" --slug dryrun-test --brief "$brief" --dry-run "$@"; }
 
 out="$(run 2>&1)"; rc=$?
-[[ $rc == 0 && "$out" == *"model=opencode-go/deepseek-v4.1-flash:high"* && "$out" == *"role=impl"* ]] && ok "default role" || bad "default: $out"
+[[ $rc == 0 && "$out" == *"model=opencode-go/deepseek-v4.1-flash:medium"* && "$out" == *"role=impl"* ]] && ok "default role" || bad "default: $out"
 out="$(run 2>&1)"; [[ "$out" == *"header=none"* ]] && ok "header-less brief prints header=none" || bad "header=none: $out"
 out="$(run 2>&1)"; grep -qxF "note: brief has no header; verify will only check commits and a clean tree" <<<"$out" && ok "header-less brief prints the note" || bad "note: $out"
 out="$(run --role complex 2>&1)"; [[ "$out" == *"claude-opus-5-5:high"* ]] && ok "complex" || bad "complex: $out"
