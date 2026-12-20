@@ -8,6 +8,10 @@
 
 What is wrong or missing today. Cite paths and line ranges. Paste only non-secret excerpts. List what you read to confirm.
 
+## Target (what the founder will see)
+
+The exact element/screen/behaviour, in the founder's words, and how it is confirmed (screenshot, URL, or command). UI work without this section is not ready to brief.
+
 ## Decisions (locked)
 
 Bullets the worker must not reopen without asking the lead:

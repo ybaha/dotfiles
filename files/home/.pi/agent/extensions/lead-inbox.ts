@@ -714,6 +714,44 @@ export function isFinished(history: AnyEvent[]): boolean {
 	return false;
 }
 
+export const CONTEXT_WARN_DEFAULT_TOKENS = 400_000;
+export const CONTEXT_REARM_RATIO = 0.7;
+
+/** Token threshold for the lead context guard (`LEAD_CONTEXT_WARN_TOKENS` overrides the 400k default). */
+export function contextWarnThreshold(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = env.LEAD_CONTEXT_WARN_TOKENS;
+	if (raw !== undefined && raw.trim() !== "") {
+		const value = Number(raw);
+		if (Number.isFinite(value) && value > 0) return value;
+	}
+	return CONTEXT_WARN_DEFAULT_TOKENS;
+}
+
+export type ContextGuardDecision = { warn: boolean; armed: boolean };
+
+/** Pure guard step: warn once at/above the threshold, re-arm only after usage drops below 70% of it. */
+export function decideContextWarn(
+	tokens: number | null | undefined,
+	armed: boolean,
+	threshold: number = CONTEXT_WARN_DEFAULT_TOKENS,
+): ContextGuardDecision {
+	if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return { warn: false, armed };
+	if (!armed) {
+		if (tokens < threshold * CONTEXT_REARM_RATIO) return { warn: false, armed: true };
+		return { warn: false, armed: false };
+	}
+	if (threshold > 0 && tokens >= threshold) return { warn: true, armed: false };
+	return { warn: false, armed: true };
+}
+
+export function contextWarnMessage(tokens: number, threshold: number): string {
+	return (
+		`[lead context guard] This lead session is at ${Math.round(tokens)} tokens (threshold ${Math.round(threshold)}). ` +
+		"Write STATUS.md now, then compact or start a fresh lead for the next phase. " +
+		"Leads must never schedule their own periodic wakes."
+	);
+}
+
 function stateDir(): string {
 	return (
 		process.env.WORKTREE_WATCHERS_DIR ?? join(process.env.HOME ?? "~", ".pi/agent/state/worktree-watchers")
@@ -1467,6 +1505,10 @@ export function createWakeEngine(deps: WakeDeps) {
 		setCompacting(on: boolean): void {
 			compactingSince = on ? deps.now() : null;
 		},
+		isCompacting(): boolean {
+			if (compactingSince !== null && deps.now() - compactingSince > WAKE.compactingMaxSec) compactingSince = null;
+			return compactingSince !== null;
+		},
 		enabled(): boolean {
 			return persist.enabled && !envOff();
 		},
@@ -1689,6 +1731,30 @@ export default function (pi: ExtensionAPI) {
 		notify: notifyFounder,
 	});
 	engine = local;
+	let contextArmed = true;
+	let contextCtx: ExtensionContext | undefined;
+
+	function checkContextGuard(): void {
+		if (!contextCtx || !leadTerminal || local.isCompacting()) return;
+		let tokens: number | null | undefined;
+		try {
+			tokens = contextCtx.getContextUsage?.()?.tokens;
+		} catch {
+			return;
+		}
+		const threshold = contextWarnThreshold();
+		const decision = decideContextWarn(tokens, contextArmed, threshold);
+		contextArmed = decision.armed;
+		if (!decision.warn || typeof tokens !== "number") return;
+		try {
+			pi.sendMessage(
+				{ customType: "lead-context-guard", content: contextWarnMessage(tokens, threshold), display: false },
+				{ deliverAs: "followUp", triggerTurn: true },
+			);
+		} catch {
+			contextArmed = true;
+		}
+	}
 
 	pi.on("session_start", (event, ctx) => {
 		leadTerminal = process.env.HC_TERMINAL_ID;
@@ -1699,6 +1765,8 @@ export default function (pi: ExtensionAPI) {
 		ui = ctx.ui;
 		lastText = undefined;
 		if (leadTerminal) {
+			contextCtx = ctx;
+			contextArmed = true;
 			local.start(leadTerminal, ctx, event?.reason);
 			const terminal = leadTerminal;
 			adoption = adoptWorkers(ctx.cwd, terminal).then((out) => {
@@ -1714,6 +1782,7 @@ export default function (pi: ExtensionAPI) {
 		pollTimer = setInterval(() => {
 			refresh();
 			wakeTick();
+			checkContextGuard();
 		}, POLL_MS);
 		(pollTimer as unknown as { unref?: () => void }).unref?.();
 	});
@@ -1725,6 +1794,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_settled", () => {
 		wakeTick();
+		checkContextGuard();
 	});
 
 	// Never wake into a compaction; deliver right after it ends.
@@ -1735,6 +1805,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_compact", () => {
 		local.setCompacting(false);
 		wakeTick();
+		checkContextGuard();
 	});
 	pi.on("session_compact_failed", () => {
 		local.setCompacting(false);
@@ -1786,6 +1857,8 @@ export default function (pi: ExtensionAPI) {
 		if (pollTimer) clearInterval(pollTimer);
 		pollTimer = undefined;
 		local.stop();
+		contextCtx = undefined;
+		contextArmed = true;
 		ui?.setStatus(STATUS_KEY, undefined);
 		ui = undefined;
 		leadTerminal = undefined;

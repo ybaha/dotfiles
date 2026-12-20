@@ -82,6 +82,38 @@ matches_lead() {
   fi
 }
 
+# count_live_workers [EXCLUDE_SLUG]: live workers belonging to this lead (matches_lead), from
+# the lead state files and one `hc ls`; never counts the excluded slug or a finished terminal.
+# Done-but-unclosed workers still have a live terminal and count toward the cap.
+count_live_workers() {
+  local exclude="${1:-}" dir inventory f slug terminal count=0
+  local -a files=()
+  dir="$(state_dir)"
+  [[ -d "$dir" ]] || { printf '0'; return 0; }
+  shopt -s nullglob
+  files=("$dir"/*.json)
+  shopt -u nullglob
+  ((${#files[@]} > 0)) || { printf '0'; return 0; }
+  if ! inventory="$(hc ls 2>/dev/null)"; then
+    echo "worker count unavailable (hc ls failed), cap not enforced" >&2
+    printf '0'
+    return 0
+  fi
+  for f in "${files[@]}"; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    slug="$(jq -r '.slug // empty' "$f" 2>/dev/null)" || continue
+    [[ -n "$slug" && "$slug" != "$exclude" ]] || continue
+    (validate_slug "$slug") >/dev/null 2>&1 || continue
+    matches_lead "$f" || continue
+    terminal="$(jq -r '.terminal // empty' "$f")"
+    jq -e --arg n "$slug" --arg t "$terminal" \
+      '.terminals | any(.state == "live" and (.name == $n or ($t != "" and .address == $t)))' \
+      <<<"$inventory" >/dev/null 2>&1 || continue
+    count=$((count + 1))
+  done
+  printf '%s' "$count"
+}
+
 validate_slug() {
   local slug="$1"
   [[ "$slug" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ && ${#slug} -le 16 ]] || usage_die "invalid slug (kebab-case, max 16): $slug"
@@ -453,7 +485,7 @@ clean_slug_state() {
   validate_slug "$slug"
   dir="$(state_dir)"
   guard_state_write "$dir" || return 1
-  rm -f -- "$(inbox_file "$slug")" "$dir/status/$slug.json" "$dir/notified/$slug.json"
+  rm -f -- "$(inbox_file "$slug")" "$dir/status/$slug.json" "$dir/notified/$slug.json" "$dir/hold/$slug"
   seen="$(inbox_seen_dir)"
   guard_state_write "$seen" || return 1
   if [[ -d "$seen" && ! -L "$seen" ]]; then

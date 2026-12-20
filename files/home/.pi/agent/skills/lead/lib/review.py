@@ -20,6 +20,7 @@ import argparse
 import dataclasses
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,11 +32,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import events  # noqa: E402
 import statepath  # noqa: E402
 import verify  # noqa: E402
+import brief  # noqa: E402
 
 PACK_PREFIX: Final = "pack-"
 PACK_SUFFIX: Final = ".md"
 DEFAULT_MAX_BYTES: Final = 150_000
 GIT_TIMEOUT: Final = 120
+CHECK_TIMEOUT: Final = 600
+CHECK_TAIL_LINES: Final = 120
+CHECK_HEADER: Final = "Check results (run by lead, not by reviewer)"
 SHORT_SHA: Final = 7
 NO_BRIEF: Final = "(no pinned brief)"
 OUTPUT_FORMAT: Final = "P0|P1|P2 | file:line | finding | fix"
@@ -60,6 +65,18 @@ GENERATED_SEGMENTS: Final = frozenset({"dist", "build", "__pycache__", "node_mod
 
 class ReviewError(ValueError):
     """One-line reason that names the fix."""
+
+
+@dataclasses.dataclass(frozen=True)
+class BriefCheck:
+    """The brief's check command run by the lead in the worker worktree."""
+
+    cmd: str
+    rc: int | None
+    timed_out: bool
+    output: str
+    baseline: bool = False
+    note: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -311,6 +328,115 @@ def build_diff(
     )
 
 
+def brief_check_cmd(state: Mapping[str, object]) -> str:
+    """The brief's check command from the pinned header, else the pinned brief file."""
+    header = verify.header_of(state)
+    cmd = header.check if header is not None else ""
+    if not cmd:
+        raw = state.get("brief")
+        if isinstance(raw, str) and raw:
+            try:
+                parsed, _ = brief.parse(Path(raw).read_text(encoding="utf-8", errors="replace"))
+            except (OSError, brief.BriefError):
+                parsed = None
+            if parsed is not None:
+                cmd = parsed.check
+    return cmd
+
+
+def cached_check(root: Path, slug: str, head: str, cmd: str) -> BriefCheck | None:
+    """A verify log/result for the same head, reused instead of re-running the check."""
+    result = verify.load_result(root, slug)
+    if result is None or result.head != head or result.check is None:
+        return None
+    if result.check.cmd != cmd:
+        return None
+    try:
+        output = verify.log_path(root, slug).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        output = ""
+    check = result.check
+    return BriefCheck(
+        cmd=check.cmd,
+        rc=check.rc,
+        timed_out=check.timed_out,
+        output=output,
+        baseline=check.baseline,
+    )
+
+
+def run_brief_check(root: Path, slug: str, state: Mapping[str, object], worktree: str, head: str) -> BriefCheck | None:
+    """Reuse verify's result/log for this head, else run the brief's check under verify's slug lock."""
+    cmd = brief_check_cmd(state)
+    if not cmd:
+        return None
+    cached = cached_check(root, slug, head, cmd)
+    if cached is not None:
+        return cached
+    try:
+        lock = verify._acquire(root, slug, bg=True)
+    except verify.AlreadyRunning:
+        return BriefCheck(cmd=cmd, rc=None, timed_out=False, output="", note="verify running")
+    except verify.VerifyError as err:
+        raise ReviewError(str(err)) from err
+    try:
+        try:
+            proc = subprocess.Popen(
+                ["bash", "-c", cmd],
+                cwd=worktree,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as err:
+            raise ReviewError(f"cannot run the brief's check '{cmd}': {err}") from err
+        timed_out = False
+        try:
+            output, _ = proc.communicate(timeout=CHECK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                output, _ = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired as stuck:
+                output = stuck.output or b""
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.SubprocessError:
+                    pass
+        rc = None if timed_out else proc.returncode
+        return BriefCheck(cmd=cmd, rc=rc, timed_out=timed_out, output=_decode(output))
+    finally:
+        os.close(lock)
+
+
+def check_section(result: BriefCheck | None) -> str:
+    """The Check results section: the command, its exit status and the output tail."""
+    header = f"\n## {CHECK_HEADER}\n\n"
+    if result is None:
+        return header + "no check command found in brief\n"
+    if result.note is not None:
+        return f"{header}Command: `{result.cmd}`\nStatus: {result.note}\n"
+    status = f"timed out after {CHECK_TIMEOUT} s" if result.timed_out else f"exit code {result.rc}"
+    if result.baseline:
+        status += " (KNOWN-FAILING (baseline))"
+    tail = "\n".join(result.output.splitlines()[-CHECK_TAIL_LINES:])
+    return f"{header}Command: `{result.cmd}`\nStatus: {status}\n\n{fenced(tail)}"
+
+
 # --- the package --------------------------------------------------------------
 
 
@@ -361,6 +487,7 @@ def build_pack(
     head: str,
     root: Path,
     max_bytes: int,
+    check: BriefCheck | None,
 ) -> str:
     """The whole markdown pack, sections in the order the reviewer prompts expect."""
     note = f" (fix round {fix_round} diff only)" if fix_round is not None else ""
@@ -385,6 +512,7 @@ def build_pack(
     if result is not None:
         verify_section += f"\n{fenced(json.dumps(verify.to_dict(result), indent=2, ensure_ascii=False), 'json')}"
     parts.append(verify_section)
+    parts.append(check_section(check))
     parts.append(f"\n## Reviewer output format\n\n{OUTPUT_FORMAT} — or `none`.\n")
     return "".join(parts)
 
@@ -424,6 +552,7 @@ def build(root: Path, reviews: Path, slug: str, since_arg: str | None) -> Path:
     if not head:
         raise ReviewError(f"cannot read HEAD in {worktree}; check the worktree")
     since, fix_round = resolve_since(worktree, base, state, since_arg)
+    check = run_brief_check(root, slug, state, worktree, head)
 
     def pack_text(number: int) -> str:
         return build_pack(
@@ -437,6 +566,7 @@ def build(root: Path, reviews: Path, slug: str, since_arg: str | None) -> Path:
             head=head,
             root=root,
             max_bytes=max_bytes_from_env(),
+            check=check,
         )
 
     directory = slug_dir(reviews, slug)

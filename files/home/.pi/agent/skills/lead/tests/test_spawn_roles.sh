@@ -28,6 +28,61 @@ write_header() { # FILE ROLE [EXTRA_HEADER_LINE]
 write_header "$HB" mech
 write_header "$HCOMPLEX" complex
 write_header "$HBAD" mech 'file: src/x'
+HVIS="$(mktemp)"; HVIS2="$(mktemp)"; HVISHDR="$(mktemp)"; HVISDES="$(mktemp)"
+cat >"$HVIS" <<'EOF'
+---
+slug: dryrun-test
+base: ""
+files: [src/**]
+check: "true"
+blocked_by: []
+group: ""
+role: impl
+kind: code
+---
+Polish the landing page UI and design.
+EOF
+cat >"$HVIS2" <<'EOF'
+---
+slug: dryrun-test
+base: ""
+files: [src/**]
+check: "true"
+blocked_by: []
+group: ""
+role: complex
+kind: code
+---
+Polish the landing page UI and design.
+EOF
+# A visual keyword only in the header (check command) must not warn.
+cat >"$HVISHDR" <<'EOF'
+---
+slug: dryrun-test
+base: ""
+files: [src/**]
+check: "echo polish"
+blocked_by: []
+group: ""
+role: impl
+kind: code
+---
+Fix the parser and add tests.
+EOF
+# Keywords dropped from the list ("design" alone) must not warn.
+cat >"$HVISDES" <<'EOF'
+---
+slug: dryrun-test
+base: ""
+files: [src/**]
+check: "true"
+blocked_by: []
+group: ""
+role: impl
+kind: code
+---
+Design the new cache layer.
+EOF
 fail=0
 ok() { echo "ok: $1"; }
 bad() { echo "FAIL: $1"; fail=1; }
@@ -62,5 +117,18 @@ out="$(run_brief "$HBAD" 2>&1)"; rc=$?
 [[ "$out" == *"unknown key 'file'"* ]] && ok "invalid header names the key" || bad "invalid header text: $out"
 [[ ! -e "$WORKTREE_WATCHERS_DIR/briefs" ]] && ok "dry-run writes no pinned brief" || bad "pinned brief written"
 
+# Visual/UI brief on impl warns once on stderr but still dry-runs; other roles stay quiet.
+out="$(run_brief "$HVIS" 2>&1)"; rc=$?
+[[ $rc == 0 && "$out" == *"WARN: role impl (DeepSeek) for a visual/UI brief; consider --role complex or --role impl-sonnet"* ]] && ok "impl visual brief warns" || bad "visual warn: $out"
+[[ "$(grep -c '^WARN: role impl' <<<"$out")" == 1 ]] && ok "visual warning is one line" || bad "visual warn lines: $out"
+out="$(run_brief "$HVIS2" 2>&1)"; rc=$?
+[[ $rc == 0 && "$out" != *"WARN: role impl"* ]] && ok "complex visual brief does not warn" || bad "complex visual: $out"
+out="$(run_brief "$HVISHDR" 2>&1)"; rc=$?
+[[ $rc == 0 && "$out" != *"WARN: role impl"* ]] && ok "visual keyword only in header does not warn" || bad "header visual: $out"
+out="$(run_brief "$HVISDES" 2>&1)"; rc=$?
+[[ $rc == 0 && "$out" != *"WARN: role impl"* ]] && ok "narrowed keyword list ignores design alone" || bad "design alone: $out"
+out="$(run 2>&1)"; rc=$?
+[[ $rc == 0 && "$out" != *"WARN: role impl"* ]] && ok "plain brief does not warn" || bad "plain visual: $out"
+
 [[ ! -e "$HOME/.herdr/worktrees/dotfiles/dryrun-test" ]] && ok "no worktree created" || bad "worktree created"
-rm -f "$B" "$HB" "$HCOMPLEX" "$HBAD"; exit "$fail"
+rm -f "$B" "$HB" "$HCOMPLEX" "$HBAD" "$HVIS" "$HVIS2" "$HVISHDR" "$HVISDES"; exit "$fail"

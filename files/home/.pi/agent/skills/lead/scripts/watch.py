@@ -274,6 +274,12 @@ def read_inbox(root, slug):
     return events.read_inbox(Path(root), slug)
 
 
+def is_held(root, slug):
+    """True when the lead put this worker on hold (hold.sh SLUG on)."""
+    path = Path(root) / 'hold' / slug
+    return path.is_file() and not path.is_symlink()
+
+
 def waiting_on_lead(root, slug):
     """True when the worker's latest own report is need/failed/done (it is waiting, not stalled)."""
     for event in reversed(read_inbox(root, slug)):
@@ -335,6 +341,7 @@ def hc_json(*args):
 
 
 class StallTracker:
+    # In-memory only: one idle episode gets at most one nudge, but a watcher restart starts fresh.
     def __init__(self):
         self.episode = False
         self.nudged = False
@@ -362,6 +369,9 @@ def stall_tick(root, state, address, tracker, now=None, stall_min=None):
     now = time.time() if now is None else now
     stall_sec = (STALL_MIN if stall_min is None else stall_min) * 60
     slug, wt = state['slug'], state.get('worktreePath')
+    if is_held(root, slug):
+        tracker.episode = tracker.nudged = False
+        return False
     info = hc_json('get', address)
     if not info or info.get('state') == 'finished' or not wt:
         return False

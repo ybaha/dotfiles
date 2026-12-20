@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -676,6 +677,43 @@ class WhereTests(unittest.TestCase):
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
         self.assertLessEqual(len(lines), 15)
         self.assertTrue(any('more, run ledger.sh render' in ln for ln in lines))
+
+    def test_verified_unmerged_over_threshold_is_flagged_at_top(self):
+        for addr, slug, age_s in (('t2', 'old', 7 * 3600), ('t3', 'recent', 2 * 3600)):
+            wt = self.make_wt(slug, ahead=1)
+            self.worker(slug, addr, status='done', wt=wt)
+            self.write_done(slug, age_s=age_s)
+            self.write_verify(slug, head=self.branch_head(slug))
+        lines = [ln for ln in self.run_where().stdout.splitlines() if ln.strip()]
+        self.assertEqual(lines[0], 'Verified, unmerged > 6 h: old 7h')
+        self.assertNotIn('recent', lines[0])
+
+    def test_unmerged_threshold_env_and_format(self):
+        wt = self.make_wt('ancient', ahead=1)
+        self.worker('ancient', 't2', status='done', wt=wt)
+        self.write_done('ancient', age_s=30 * 3600)
+        self.write_verify('ancient', head=self.branch_head('ancient'))
+        env = dict(self.env, LEAD_UNMERGED_HOURS='24')
+        lines = [ln for ln in self.run_where(env=env).stdout.splitlines() if ln.strip()]
+        self.assertEqual(lines[0], 'Verified, unmerged > 24 h: ancient 30h')
+        quiet = dict(self.env, LEAD_UNMERGED_HOURS='48')
+        self.assertNotIn('Verified, unmerged', self.run_where(env=quiet).stdout)
+        where = load_where()
+        with unittest.mock.patch.dict(os.environ, {'LEAD_UNMERGED_HOURS': 'nope'}):
+            self.assertEqual(where.unmerged_hours(), 6.0)
+        with unittest.mock.patch.dict(os.environ, {'LEAD_UNMERGED_HOURS': '0'}):
+            self.assertEqual(where.unmerged_hours(), 6.0)
+
+    def test_old_unverified_and_merged_workers_are_not_flagged(self):
+        wt = self.make_wt('unver', ahead=1)
+        self.worker('unver', 't2', status='done', wt=wt)
+        self.write_done('unver', age_s=10 * 3600)
+        merged = self.make_wt('done-merged', ahead=1, merged=True)
+        self.worker('done-merged', 't3', status='done', wt=merged)
+        self.write_done('done-merged', age_s=10 * 3600)
+        self.write_verify('done-merged', head=self.branch_head('done-merged'))
+        out = self.run_where().stdout
+        self.assertNotIn('Verified, unmerged', out)
 
     def test_merged_and_clean_is_its_own_line(self):
         self.finished_worker('vf', 't2')

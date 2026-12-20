@@ -2,6 +2,7 @@
 
 import _isolate  # noqa: F401  (first: it points every state dir at one temp dir)
 
+import fcntl
 import json
 import os
 import shutil
@@ -31,6 +32,7 @@ SECTIONS = [
     "## Diff stat",
     "## Diff",
     "## Verify",
+    "## Check results (run by lead, not by reviewer)",
     "## Reviewer output format",
 ]
 
@@ -109,7 +111,8 @@ class PackCase(unittest.TestCase):
         git(self.wt, "commit", "-q", "-m", f"rename {old} to {new}")
         return git(self.wt, "rev-parse", "HEAD")
 
-    def write_state(self, *, fix: dict | None = None, brief: Path | None = None) -> None:
+    def write_state(self, *, fix: dict | None = None, brief: Path | None = None,
+                    header: dict | None = None) -> None:
         state: dict[str, object] = {
             "slug": self.slug,
             "terminal": "t9",
@@ -121,7 +124,7 @@ class PackCase(unittest.TestCase):
             "next": False,
             "baseSha": self.base_sha,
             "brief": str(brief or self.brief),
-            "header": None,
+            "header": header,
         }
         if fix is not None:
             state["fix"] = fix
@@ -444,6 +447,98 @@ class VerifySectionTests(PackCase):
         self.assertEqual(lines[0], "stale: result is for 1111111")
 
 
+class CheckResultsTests(PackCase):
+    def header(self, check: str) -> dict:
+        return {"slug": self.slug, "base": self.base_sha, "files": ["src/**", "notes/**"],
+                "check": check, "blocked_by": [], "group": "", "role": "impl", "kind": "code"}
+
+    def test_no_check_command_in_brief(self):
+        body = section(self.build().read_text(), "Check results (run by lead, not by reviewer)")
+        self.assertEqual(body.strip(), "no check command found in brief")
+
+    def test_check_passes_and_output_is_shown(self):
+        self.write_state(header=self.header("echo check-ok"))
+        body = section(self.build().read_text(), "Check results (run by lead, not by reviewer)")
+        self.assertIn("Command: `echo check-ok`", body)
+        self.assertIn("Status: exit code 0", body)
+        self.assertIn("check-ok", body)
+
+    def test_failing_check_records_its_exit_code_and_output(self):
+        self.write_state(header=self.header("echo bad-output; exit 4"))
+        body = section(self.build().read_text(), "Check results (run by lead, not by reviewer)")
+        self.assertIn("Status: exit code 4", body)
+        self.assertIn("bad-output", body)
+
+    def test_check_runs_in_the_worker_worktree(self):
+        self.write_state(header=self.header("pwd"))
+        body = section(self.build().read_text(), "Check results (run by lead, not by reviewer)")
+        self.assertIn(str(self.wt), body)
+
+    def test_output_tail_is_capped_at_120_lines(self):
+        self.write_state(header=self.header("for i in $(seq 1 200); do echo line-$i; done"))
+        body = section(self.build().read_text(), "Check results (run by lead, not by reviewer)")
+        self.assertIn("line-200", body)
+        self.assertNotIn("line-1\n", body)
+
+    def test_existing_verify_result_for_the_same_head_is_reused_with_its_baseline(self):
+        marker = Path(self.tmp.name) / "ran-check"
+        cmd = f"touch {marker}; echo fresh-output; exit 3"
+        self.write_state(header=self.header(cmd))
+        verify.write_log(verify.log_path(self.root, self.slug), "from-verify-log\n3 problems\n")
+        verify.write_result(
+            self.root,
+            verify.VerifyResult(
+                v=1,
+                slug=self.slug,
+                ok=True,
+                at=1.0,
+                head=self.head,
+                base=self.base_sha,
+                ahead=2,
+                dirty=0,
+                kind="code",
+                limited=False,
+                outside=(),
+                check=verify.CheckRun(cmd=cmd, rc=3, timed_out=False, secs=0.1, baseline=True),
+                reasons=(),
+            ),
+        )
+        body = section(self.build().read_text(), "Check results (run by lead, not by reviewer)")
+        self.assertFalse(marker.exists(), "the check was re-run instead of reusing verify's result")
+        self.assertIn("Command: `" + cmd + "`", body)
+        self.assertIn("Status: exit code 3 (KNOWN-FAILING (baseline))", body)
+        self.assertIn("from-verify-log", body)
+
+    def test_a_stale_verify_result_for_another_head_runs_the_check_again(self):
+        self.write_state(header=self.header("echo fresh-output"))
+        verify.write_log(verify.log_path(self.root, self.slug), "stale-verify-log\n")
+        verify.write_result(
+            self.root,
+            verify.VerifyResult(
+                v=1, slug=self.slug, ok=True, at=1.0, head="1" * 40, base=self.base_sha,
+                ahead=1, dirty=0, kind="code", limited=False, outside=(),
+                check=verify.CheckRun(cmd="echo fresh-output", rc=0, timed_out=False, secs=0.1),
+                reasons=(),
+            ),
+        )
+        body = section(self.build().read_text(), "Check results (run by lead, not by reviewer)")
+        self.assertIn("fresh-output", body)
+        self.assertNotIn("stale-verify-log", body)
+
+    def test_busy_verify_lock_skips_the_check_with_a_note(self):
+        marker = Path(self.tmp.name) / "ran-check"
+        cmd = f"touch {marker}; echo fresh-output"
+        self.write_state(header=self.header(cmd))
+        directory = self.root / "verify"
+        directory.mkdir(parents=True)
+        handle = os.open(directory / f"{self.slug}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, handle)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        body = section(self.build().read_text(), "Check results (run by lead, not by reviewer)")
+        self.assertFalse(marker.exists())
+        self.assertEqual(body.strip(), f"Command: `{cmd}`\nStatus: verify running")
+
+
 class ErrorTests(PackCase):
     def run_slug(self, slug: str, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -481,6 +576,14 @@ class ErrorTests(PackCase):
         out = self.run_slug("../etc")
         self.assertEqual((out.returncode, out.stdout), (2, ""))
         self.assertEqual(out.stderr, "error: invalid slug '../etc'; kebab-case, max 16 chars\n")
+
+    def test_a_malformed_brief_header_is_not_a_crash(self):
+        bad = Path(self.tmp.name) / "bad-brief.md"
+        bad.write_text("---\nslug: api\n", encoding="utf-8")
+        self.write_state(brief=bad)
+        path = self.build()
+        body = section(path.read_text(), "Check results (run by lead, not by reviewer)")
+        self.assertEqual(body.strip(), "no check command found in brief")
 
 
 class GuardTests(PackCase):

@@ -175,6 +175,39 @@ class StallTests(Base):
         self.assertFalse(self.watch.stall_tick(self.root, state, 't2', self.watch.StallTracker()))
         self.assertEqual(self.sends(), [])
 
+    def test_held_worker_skips_stall_event_and_nudge(self):
+        state = self.setup_worker('idle')
+        (self.root / 'hold').mkdir()
+        (self.root / 'hold' / 'w1').write_text('held\n')
+        tracker = self.watch.StallTracker()
+        for _ in range(3):
+            self.assertFalse(self.watch.stall_tick(self.root, state, 't2', tracker))
+        self.assertEqual(self.inbox('w1'), [])
+        self.assertEqual(self.sends(), [])
+        (self.root / 'hold' / 'w1').unlink()
+        self.assertTrue(self.watch.stall_tick(self.root, state, 't2', tracker))
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled', 'progress'])
+        self.assertEqual(len(self.sends()), 1)
+
+    def test_hold_script_toggles_the_marker(self):
+        self.worker('w1', 't2', status='idle')
+        on = self.run_script('hold.sh', 'w1')
+        self.assertEqual(on.returncode, 0, on.stderr)
+        self.assertTrue((self.root / 'hold' / 'w1').is_file())
+        off = self.run_script('hold.sh', 'w1', 'off')
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertFalse((self.root / 'hold' / 'w1').exists())
+        bad = self.run_script('hold.sh', 'w1', 'maybe')
+        self.assertEqual(bad.returncode, 2)
+
+    def test_idle_nudge_happens_at_most_once_per_episode(self):
+        state = self.setup_worker('idle')
+        tracker = self.watch.StallTracker()
+        for _ in range(4):
+            self.watch.stall_tick(self.root, state, 't2', tracker)
+        self.assertEqual(len(self.sends()), 1)
+        self.assertEqual([e['kind'] for e in self.inbox('w1')], ['stalled', 'progress'])
+
 
 class CliTests(Base):
     def test_inbox_empty(self):

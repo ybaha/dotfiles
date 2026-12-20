@@ -32,6 +32,8 @@ FS = "\x1f"
 USAGE = "Usage: where.sh [--project P] [--max-lines N]"
 VERIFIED_HEADER = "VERIFIED, WAITING FOR MERGE"
 UNVERIFIED_HEADER = "DONE, UNVERIFIED"
+UNMERGED_HEADER = "Verified, unmerged"
+DEFAULT_UNMERGED_HOURS = 6.0
 DONE_AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 MINUTE = 60
 HOUR = 60 * MINUTE
@@ -124,6 +126,27 @@ def format_age(seconds: float | None) -> str:
     if seconds < 2 * DAY:
         return f"{int(seconds // HOUR)}h"
     return f"{int(seconds // DAY)}d"
+
+
+def unmerged_hours() -> float:
+    """``LEAD_UNMERGED_HOURS`` (hours) or 6; a bad or non-positive value falls back to 6."""
+    raw = os.environ.get("LEAD_UNMERGED_HOURS", "")
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_UNMERGED_HOURS
+    return value if value > 0 else DEFAULT_UNMERGED_HOURS
+
+
+def format_hours(hours: float) -> str:
+    return f"{hours:g}"
+
+
+def unmerged_flag_line(entries: list[str], hours: float) -> str:
+    """The top-of-view reminder for verified workers older than the threshold; empty when none."""
+    if not entries:
+        return ""
+    return f"{UNMERGED_HEADER} > {format_hours(hours)} h: {join_by(', ', entries)}"
 
 
 def age_order(seconds: float | None) -> tuple[int, float]:
@@ -526,9 +549,9 @@ SECTION_CAPS_DEFAULT = {"needs": 6, "ready": 2, "running": 3, "parked": 2, "deci
 DROP_SECTION_ORDER = ("decided", "parked", "running", "ready", "needs")
 
 
-def allocate_section_caps(max_lines: int, has_stale: bool) -> dict[str, int]:
+def allocate_section_caps(max_lines: int, has_stale: int | bool) -> dict[str, int]:
     caps = dict(SECTION_CAPS_DEFAULT)
-    budget = max_lines - (1 if has_stale else 0)
+    budget = max_lines - int(has_stale)
     while sum(caps.values()) > budget:
         for key in DROP_SECTION_ORDER:
             if caps[key] > 0:
@@ -815,6 +838,7 @@ def main() -> None:
     needs_ledger: list[tuple[int, int, str]] = []
     verified_parts: list[tuple[tuple[int, float], str]] = []
     unverified_parts: list[tuple[tuple[int, float], str]] = []
+    unmerged_parts: list[tuple[tuple[int, float], str]] = []
     merged_clean_slugs: list[str] = []
     parked_fix_parts: list[str] = []
     running_worker_slugs: list[str] = []
@@ -974,6 +998,8 @@ def main() -> None:
                 fut.result()
 
     now = time.time()
+    unmerged_threshold_hours = unmerged_hours()
+    unmerged_threshold_sec = unmerged_threshold_hours * HOUR
 
     for row in worker_rows:
         slug = row["slug"]
@@ -1009,6 +1035,8 @@ def main() -> None:
             entry += helpers_suffix(row["wt"], row["spawned_at"])
             if is_verified:
                 verified_parts.append((age_order(age_seconds), entry))
+                if age_seconds is not None and age_seconds > unmerged_threshold_sec:
+                    unmerged_parts.append((age_order(age_seconds), f"{slug} {age}"))
             else:
                 unverified_parts.append((age_order(age_seconds), entry))
         if live and merged and has_branch and not dirty and left_its_spawn(row["base_sha"], head, has_done):
@@ -1070,6 +1098,9 @@ def main() -> None:
 
     verified_entries = [entry for _, entry in sorted(verified_parts)]
     unverified_entries = [entry for _, entry in sorted(unverified_parts)]
+    unmerged_line = unmerged_flag_line(
+        [entry for _, entry in sorted(unmerged_parts)], unmerged_threshold_hours
+    )
     merged_line = ""
     if merged_clean_slugs:
         merged_line = slug_list_line("merged and clean:", merged_clean_slugs) + " → /skill:close-all"
@@ -1090,11 +1121,13 @@ def main() -> None:
         stale_line = "ledger may be behind the workers, reconcile"
     stale_kept = stale_line if stale_line and max_lines >= 5 else ""
 
-    caps = allocate_section_caps(max_lines, bool(stale_kept))
+    caps = allocate_section_caps(max_lines, (1 if stale_kept else 0) + (1 if unmerged_line else 0))
     dropped_worker = 0
     dropped_ledger = 0
     body: list[str] = []
 
+    if unmerged_line:
+        body.append(unmerged_line)
     if ledger_unreadable:
         body.append(f"ledger unreadable: {ledger_json_path(project_filter)}")
 
