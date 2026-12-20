@@ -737,6 +737,103 @@ class ReportHookTests(VerifyCase):
         self.assertIn("check failed (rc 3)", event["summary"])
 
 
+class KnownFailingTests(VerifyCase):
+    """<repo>/.herdr/known-failing.txt: matching failures are baseline, not verify failures."""
+
+    def set_known_failing(self, text: str) -> None:
+        main = Path(self.tmp.name) / "main"
+        (main / ".herdr").mkdir(parents=True, exist_ok=True)
+        (main / ".herdr" / "known-failing.txt").write_text(text, encoding="utf-8")
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["repoRoot"] = str(main)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+
+    def test_exact_command_and_summary_regex_is_known_failing_and_verified(self):
+        self.commit("src/a.py")
+        check = "echo '3 problems (0 errors)'; exit 3"
+        self.write_state(check=check)
+        self.set_known_failing(f"# baseline failures\n\n{check} :: ^3 problems\n")
+        out = self.verify()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("KNOWN-FAILING (baseline)", out.stdout)
+        data = self.result()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["reasons"], [])
+        self.assertEqual((data["check"]["rc"], data["check"]["baseline"]), (3, True))
+        self.assertIn("KNOWN-FAILING (baseline)", self.inbox()[0]["summary"])
+
+    def test_a_new_regression_with_a_changed_summary_still_fails(self):
+        self.commit("src/a.py")
+        check = "echo '4 problems (1 error)'; exit 3"
+        self.write_state(check=check)
+        self.set_known_failing(f"{check} :: ^3 problems\n")
+        out = self.verify()
+        self.assertEqual(out.returncode, 1, out.stdout)
+        data = self.result()
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["check"]["baseline"])
+        self.assertEqual(
+            data["reasons"], ["check failed (rc 3): 4 problems (1 error)"]
+        )
+
+    def test_a_prefix_command_or_wrong_command_does_not_match(self):
+        self.commit("src/a.py")
+        check = "echo legacy-problem; exit 3"
+        self.write_state(check=check)
+        self.set_known_failing(
+            "# baseline failures\n\n"
+            + "echo legacy :: legacy-problem\n"  # command is a prefix, not exact
+            + f"{check} :: (unclosed\n"  # invalid regex is ignored
+            + f"{check} :: ^TypeError:\n"  # different summary
+        )
+        out = self.verify()
+        self.assertEqual(out.returncode, 1)
+        data = self.result()
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["check"]["baseline"])
+        self.assertEqual(data["reasons"], ["check failed (rc 3): legacy-problem"])
+
+    def test_a_worktree_local_known_failing_file_is_ignored(self):
+        entry = "echo local-ok; exit 3 :: local-ok"
+        self.commit("src/a.py")
+        self.commit(".herdr/known-failing.txt", entry + "\n")
+        hidden = Path(self.tmp.name) / "hidden"
+        (hidden / "src").mkdir(parents=True)
+        (hidden / "src" / ".keep").write_text("k\n")
+        self.write_state(files=("src/**", ".herdr/**"), check="echo local-ok; exit 3")
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state["repoRoot"] = str(hidden)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+        out = self.verify()
+        self.assertEqual(out.returncode, 1, out.stdout)
+        data = self.result()
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["check"]["baseline"])
+        self.assertEqual(data["reasons"], ["check failed (rc 3): local-ok"])
+
+    def test_missing_repo_root_reads_no_known_failing_file(self):
+        self.commit("src/a.py")
+        check = "echo boom; exit 3"
+        self.write_state(check=check)
+        (self.wt / ".herdr").mkdir()
+        (self.wt / ".herdr" / "known-failing.txt").write_text(f"{check} :: boom\n")
+        state = json.loads((self.root / f"{self.slug}.json").read_text())
+        state.pop("repoRoot", None)
+        (self.root / f"{self.slug}.json").write_text(json.dumps(state))
+        out = self.verify()
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertFalse(self.result()["check"]["baseline"])
+
+    def test_timeout_is_not_a_known_failing_baseline(self):
+        self.commit("src/a.py")
+        check = "echo slow; sleep 30"
+        self.write_state(check=check)
+        self.set_known_failing(f"{check} :: slow\n")
+        out = self.verify("--timeout", "1")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(self.result()["reasons"], ["check timed out after 1 s"])
+
+
 class ClipTests(unittest.TestCase):
     def test_clip_keeps_reasons_short(self):
         clipped = verify.clip("x" * (verify.REASON_MAX + 10), verify.REASON_MAX)
@@ -782,8 +879,16 @@ class SchemaTests(unittest.TestCase):
         objects = [option for option in check["oneOf"] if option.get("type") == "object"]
         self.assertEqual(len(objects), 1)
         self.assertEqual(list(objects[0]["properties"]), self.check_fields)
-        self.assertEqual(objects[0]["required"], self.check_fields)
+        # baseline is kept for old/new results but is optional, so pre-baseline results validate.
+        self.assertEqual(objects[0]["required"], [name for name in self.check_fields if name != "baseline"])
         self.assertIn({"type": "null"}, check["oneOf"])
+
+    def test_check_without_baseline_still_validates(self):
+        raw = self.valid()
+        raw["check"] = {"cmd": "true", "rc": 0, "timed_out": False, "secs": 0.1}
+        result = verify.from_dict(raw)
+        assert result.check is not None
+        self.assertFalse(result.check.baseline)
 
     def test_limits_match_the_code(self):
         properties = self.schema["properties"]

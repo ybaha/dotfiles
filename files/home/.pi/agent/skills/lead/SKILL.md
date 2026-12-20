@@ -35,6 +35,8 @@ Run `spawn.sh` bare: never pipe it through `tail`/`head`, which hides its exit s
 
 Pass `--no-watch` for chat, advisor or founder-driven terminals (attach later with `watch.sh <slug> --lead $HC_TERMINAL_ID`). Otherwise do not poll, sleep-loop or promise to "bring the result": after spawning, yield. Workers end with one `report.sh done|need|failed "…"`. A `done` starts `verify.sh` in the background. `lead-inbox.ts` wakes you with **one hidden message** when it matters: a `need`, `failed` (including `verify: …` failures), `stalled`, unexpected `exited`, a solo or `--next` done, the done that completes a group, the last worker finishing, and once more for a done you left unreviewed for 15 min. With a plan, the wake says how many tasks are ready: run `plan.sh next <plan>`. `/autowake off|on` or `LEAD_AUTOWAKE=0` switch it off.
 
+When you tell a finished or parked worker to wait, run `hold.sh <slug>` (`off` to release): the watcher then sends no "You look stalled" nudge and logs no stall for it. `spawn.sh` refuses past `LEAD_MAX_WORKERS` (default 8) live workers unless `--allow-over-cap`, and warns when an `impl` (DeepSeek) lane's brief looks art/UI/visual-heavy: use `--role complex` (or `impl-sonnet`) for those up front instead of restarting later.
+
 Footer: `N need you · N running · N ready · N unverified` — **ready means verified**.
 
 ## 5. Verify, review, fix
@@ -47,14 +49,16 @@ Footer: `N need you · N running · N ready · N unverified` — **ready means v
 
 ## 6. Integrate
 
-Pre-merge gate: verified, reviewed, and `git diff --name-only <base>...worktree/<slug>` inside the brief's `files`. Merge with `git merge --no-ff` into the local base, rerun the full checks on the combined code, and confirm no other lane's work was reverted. Ask before push or deploy.
+Pre-merge gate: verified, reviewed, and `git diff --name-only <base>...worktree/<slug>` inside the brief's `files`. Merge with `git merge --no-ff` into the local base, rerun the full checks on the combined code, and confirm no other lane's work was reverted. Push and deploy: ask, unless the founder has granted a standing `deploy: auto` for this project (record it once with `ledger.sh add decided "deploy: auto for <project> — founder said: <their exact words>"`; scope is merge → release for that project only; a lead never infers or self-grants it). With `deploy: auto`, merge → release runs without asking, and you tell the founder "live at <build/commit>" right after, without being asked; anything else (new infra, prod data/migrations, spend) still needs an ask.
 
 ## 7. Ledger and /status
 
 - Ask ONLY for: money or quota beyond the plan, publishing, production changes or deploys, irreversible actions, credentials/access, personal data, founder-only tasks (`only-you`). Everything else: decide, `ledger.sh add decided "…"` with an undo note, move on.
 - Show only NEW ledger items, numbered with their ids and the recommended answer, then `Reply like: ok 1 3, park 2, defaults for the rest`; apply the reply with `ledger.sh reply "<their words>"`.
 - After a gap or "where are we": `where.sh` (`/status`), not memory. It splits **verified, waiting for merge** from **done, unverified**, shows ages, plan progress, parked fix loops, and suggests `/skill:close-all` for merged and clean workers. `/inbox` = `status.sh --inbox`.
-- Keep `STATUS.md` (from `templates/STATUS.md`) at every merge; compact around 150k tokens; start a fresh lead per phase.
+- `where.sh` opens with **Verified, unmerged > N h** (`LEAD_UNMERGED_HOURS`, default 6): merge or park those; do not let verified branches sit.
+- `review-pack.sh` runs the brief's check command and puts the result in the pack, so reviewers do not need to run tests. Known pre-existing failures go in the main repo's `.herdr/known-failing.txt`, one `<exact command> :: <regex>` per line; the regex must match the last 30 output lines, so pin the exact failure summary (e.g. `pnpm lint :: ^3 problems`). A matching failure shows as KNOWN-FAILING (baseline) and does not fail verify; any change in the summary does fail. Fix baselines once instead of letting every worker rediscover them.
+- Keep `STATUS.md` (from `templates/STATUS.md`) at every merge; compact around 400k tokens (`lead-inbox.ts` sends one hidden warning there; `LEAD_CONTEXT_WARN_TOKENS` overrides); start a fresh lead per phase. A lead never schedules its own periodic wakes or loops: wakes come only from `lead-inbox.ts` events.
 
 ## 8. Stop and close
 
@@ -73,3 +77,8 @@ Pre-merge gate: verified, reviewed, and `git diff --name-only <base>...worktree/
 ## See also
 
 `templates/` (brief, work order, review prompts, checklist), `/skill:worktree`, `/skill:fsd`, `/skill:close-all`, `docs/agent-stack/HC.md`.
+
+## Founder-facing UI/visual work
+
+- Before briefing a UI feature, restate the exact target element in the founder's words and get a screenshot/URL confirmation (ledger `need`, recommended answer = your reading). A work order's **Target** section carries it.
+- Visual or design experiments (sites, themes, art): build ONE hero first and have the founder (or a Sonnet visual review with reference screenshots) accept it before launching a swarm. Set a disk cap for crawls/archives and keep them out of git.

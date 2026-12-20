@@ -14,12 +14,13 @@ ROLE="impl"
 ROLE_GIVEN=0
 MODEL=""
 ALLOW_OVERRIDE=0
+ALLOW_OVER_CAP=0
 DRY_RUN=0
 RESPAWN=0
 PIN_TMP=""
 # A staged respawn brief never outlives the run: a refused or failed respawn leaves no temp behind.
 trap '[[ -z "${PIN_TMP:-}" ]] || rm -f -- "$PIN_TMP"' EXIT
-USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|impl-sonnet|complex|review|mech|oc] [--model ID --allow-model-override] [--setup CMD] [--group NAME [--next]] [--no-watch] [--respawn] [--dry-run]'
+USAGE='Usage: spawn.sh --slug S --brief FILE [--repo ROOT] [--repo-name NAME] [--base BRANCH] [--role impl|impl-sonnet|complex|review|mech|oc] [--model ID --allow-model-override] [--allow-over-cap] [--setup CMD] [--group NAME [--next]] [--no-watch] [--respawn] [--dry-run]'
 SETUP=""
 WATCH=1
 GROUP=""
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --role) ROLE="${2:?}"; ROLE_GIVEN=1; shift 2 ;;
     --model) MODEL="${2:?}"; shift 2 ;;
     --allow-model-override) ALLOW_OVERRIDE=1; shift ;;
+    --allow-over-cap) ALLOW_OVER_CAP=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --respawn) RESPAWN=1; shift ;;
     --setup) SETUP="${2:?}"; shift 2 ;;
@@ -94,6 +96,15 @@ if [[ -n "$MODEL" ]]; then
   echo "WARN: model override ${MODEL} replaces role ${ROLE} (${ROLE_MODEL})" >&2
 else
   MODEL="$ROLE_MODEL"
+fi
+
+# A visual/UI brief on DeepSeek's fast role often needs a stronger implementer: warn, never block.
+# Only the brief body counts, never the header (a check command or path can contain these words).
+if [[ "$ROLE" == impl ]]; then
+  BRIEF_BODY="$(awk 'NR == 1 && $0 == "---" { header = 1; next } header && $0 == "---" { header = 0; next } !header { print }' "$BRIEF" 2>/dev/null)"
+  if grep -Eqi '\b(art[[:space:]]+direction|visual[[:space:]]+design|texture|3d[[:space:]]+model|landing[[:space:]]+page|polish|ux|look[[:space:]]+and[[:space:]]+feel|illustration)\b' <<<"$BRIEF_BODY"; then
+    echo "WARN: role impl (DeepSeek) for a visual/UI brief; consider --role complex or --role impl-sonnet" >&2
+  fi
 fi
 
 PI_BIN="$(command -v pi)" || { echo "pi missing from caller PATH" >&2; exit 1; }
@@ -202,6 +213,16 @@ if [[ "$RESPAWN" == 1 ]]; then
   [[ -n "$LEDGER_PROJECT_NAME" ]] || LEDGER_PROJECT_NAME="$(basename "$REPO")"
 else
   LEDGER_PROJECT_NAME="$("$SCRIPT_DIR/ledger.sh" project 2>/dev/null || true)"
+fi
+
+if [[ "$RESPAWN" == 0 && "$ALLOW_OVER_CAP" == 0 ]]; then
+  LIVE_WORKERS="$(count_live_workers "$SLUG")"
+  MAX_WORKERS="${LEAD_MAX_WORKERS:-8}"
+  [[ "$MAX_WORKERS" =~ ^[0-9]+$ ]] || MAX_WORKERS=8
+  if (( LIVE_WORKERS >= MAX_WORKERS )); then
+    echo "refuse: ${LIVE_WORKERS} live workers for this lead (cap ${MAX_WORKERS}, LEAD_MAX_WORKERS); pass --allow-over-cap to spawn ${SLUG}" >&2
+    exit 1
+  fi
 fi
 
 if [[ "$DRY_RUN" == 1 ]]; then

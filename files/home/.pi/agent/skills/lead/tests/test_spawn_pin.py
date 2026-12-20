@@ -48,8 +48,11 @@ def value(flag):
 
 if command == "ls":
     info = load()
+    extra_path = root / "extra_terminals.json"
+    extra = json.loads(extra_path.read_text()) if extra_path.exists() else []
     # like the real hc ls: no labels
-    print(json.dumps({"terminals": [{k: v for k, v in info.items() if k != "labels"}] if info else []}))
+    current = [{k: v for k, v in info.items() if k != "labels"}] if info else []
+    print(json.dumps({"terminals": current + extra}))
 elif command == "run":
     labels = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--label")
     # FAKE_HC_STARTS=0 is a worker whose Pi never begins a turn (the failed-delivery path).
@@ -156,6 +159,40 @@ class WriteWorkerStateTests(unittest.TestCase):
         self.assertIsNone(data["baseSha"])
         self.assertIsNone(data["brief"])
         self.assertEqual(data["header"], {"slug": "pin-worker", "kind": "code"})
+
+
+class CountLiveWorkersTests(unittest.TestCase):
+    def test_hc_ls_failure_prints_one_note_and_reports_zero(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="lead-count-workers-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        make_executable(bin_dir / "hc", "#!/bin/sh\nexit 1\n")
+        state = root / "state"
+        state.mkdir()
+        (state / "w1.json").write_text(
+            json.dumps({"slug": "w1", "terminal": "t1", "lead": {"terminal": "t1", "cwd": str(root)}}),
+            encoding="utf-8",
+        )
+        env = dict(
+            os.environ,
+            PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+            WORKTREE_WATCHERS_DIR=str(state),
+            LEAD_TERMINAL="t1",
+            LEAD_CWD=str(root),
+            PI_LEAD_TEST="1",
+        )
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; count_live_workers', "bash", str(LIB_SH)],
+            cwd=str(root), env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "0")
+        self.assertEqual(
+            result.stderr.strip(),
+            "worker count unavailable (hc ls failed), cap not enforced",
+        )
 
 
 class SpawnRunTests(unittest.TestCase):
@@ -330,6 +367,43 @@ class SpawnRunTests(unittest.TestCase):
         self.assertFalse(self.pinned.exists(), f"orphan pinned brief left at {self.pinned}")
         self.assertFalse(self.sent.exists(), "the brief was sent although no worktree exists")
         self.assertFalse((self.state / f"{SLUG}.json").exists(), "state written without a worktree")
+
+    def write_other_worker(self, slug: str, addr: str, *, lead: str = "t1", state: str = "live",
+                           lead_cwd: str | None = None) -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / f"{slug}.json").write_text(json.dumps({
+            "slug": slug, "terminal": addr, "worktreePath": str(self.root / f"wt-{slug}"),
+            "repoRoot": str(self.repo), "base": "master",
+            "lead": {"terminal": lead, "cwd": lead_cwd or str(self.repo)},
+        }), encoding="utf-8")
+        extra_path = self.hc_dir / "extra_terminals.json"
+        self.hc_dir.mkdir(parents=True, exist_ok=True)
+        extra = json.loads(extra_path.read_text()) if extra_path.exists() else []
+        extra.append({"address": addr, "name": slug, "state": state})
+        extra_path.write_text(json.dumps(extra), encoding="utf-8")
+
+    def test_concurrency_cap_refuses_then_allow_over_cap_spawns(self) -> None:
+        self.write_other_worker("w1", "t11")
+        self.write_other_worker("w2", "t12")
+        env = dict(self.env, HC_TERMINAL_ID="t1", LEAD_MAX_WORKERS="2")
+        refused = self.spawn(env=env)
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(
+            refused.stderr.strip(),
+            f"refuse: 2 live workers for this lead (cap 2, LEAD_MAX_WORKERS); pass --allow-over-cap to spawn {SLUG}",
+        )
+        self.assertEqual(len(refused.stderr.strip().splitlines()), 1)
+        self.assertFalse(self.worktree.exists())
+        self.assertFalse(self.pinned.exists())
+        allowed = self.spawn("--allow-over-cap", env=env)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_concurrency_cap_ignores_finished_and_other_leads_workers(self) -> None:
+        self.write_other_worker("dead", "t11", state="finished")
+        self.write_other_worker("foreign", "t12", lead="t9", lead_cwd=str(self.root / "other"))
+        env = dict(self.env, HC_TERMINAL_ID="t1", LEAD_MAX_WORKERS="1")
+        result = self.spawn(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

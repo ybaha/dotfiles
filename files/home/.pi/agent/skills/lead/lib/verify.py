@@ -27,6 +27,7 @@ import dataclasses
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -47,6 +48,8 @@ REASON_MAX: Final = 160
 OUTSIDE_MAX: Final = 50
 MAIN_WRITE_MAX: Final = 5
 MAIN_WRITE_REASON: Final = "wrote into the main checkout instead of its worktree"
+KNOWN_FAILING_RELPATH: Final = ".herdr/known-failing.txt"
+KNOWN_FAILING_TAIL_LINES: Final = 30
 LOG_TAIL: Final = 60
 KILL_GRACE: Final = 5
 RUNNING_SUFFIX: Final = ".running"
@@ -74,6 +77,7 @@ class CheckRun:
     rc: int | None
     timed_out: bool
     secs: float
+    baseline: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -113,6 +117,7 @@ def to_dict(result: VerifyResult) -> dict[str, object]:
                 "rc": value.rc,
                 "timed_out": value.timed_out,
                 "secs": value.secs,
+                "baseline": value.baseline,
             }
         else:
             data[name] = value
@@ -166,9 +171,12 @@ def _check_from_dict(raw: object) -> CheckRun | None:
     unknown = sorted(str(key) for key in raw if key not in CHECK_FIELDS)
     if unknown:
         raise ValueError(f"check has unknown field(s): {', '.join(unknown)}")
-    missing = [name for name in CHECK_FIELDS if name not in raw]
+    missing = [name for name in CHECK_FIELDS if name not in raw and name != "baseline"]
     if missing:
         raise ValueError(f"check is missing field(s): {', '.join(missing)}")
+    baseline = raw.get("baseline", False)
+    if not isinstance(baseline, bool):
+        raise ValueError("check.baseline must be true or false")
     rc_raw = raw["rc"]
     rc: int | None = None
     if rc_raw is not None:
@@ -180,6 +188,7 @@ def _check_from_dict(raw: object) -> CheckRun | None:
         rc=rc,
         timed_out=_flag(raw, "timed_out"),
         secs=_number(raw, "secs"),
+        baseline=baseline,
     )
 
 
@@ -407,6 +416,56 @@ def _last_non_empty(text: str) -> str:
     return ""
 
 
+def known_failing_path(state: Mapping[str, object], worktree: str) -> Path | None:
+    """``<repo>/.herdr/known-failing.txt`` in the state's repoRoot, or None.
+
+    The worker's own worktree is never consulted (a worker could whitelist its own failures by
+    committing the file there): a missing, non-directory or same-as-worktree repoRoot yields None.
+    """
+    raw = state.get("repoRoot")
+    repo = raw if isinstance(raw, str) and raw else ""
+    if not repo or not Path(repo).is_dir():
+        return None
+    if Path(repo).resolve() == Path(worktree).resolve():
+        return None
+    path = Path(repo) / KNOWN_FAILING_RELPATH
+    if not path.is_file() or path.is_symlink():
+        return None
+    return path
+
+
+def load_known_failing(path: Path | None) -> list[str]:
+    """One ``<exact command> :: <regex>`` entry per line; blank lines and ``#`` comments ignored."""
+    if path is None:
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
+
+
+def known_failing_match(entries: Sequence[str], cmd: str, output: str) -> bool:
+    """True when a baseline entry names ``cmd`` exactly and its regex matches the output tail.
+
+    Entries are ``<exact command> :: <regex>``. The regex (``re.search``; an entry whose regex
+    does not compile is ignored) must match within the last ``KNOWN_FAILING_TAIL_LINES``
+    non-empty lines, so a regression that changes the failure summary fails verify again.
+    """
+    tail = [line for line in output.splitlines() if line.strip()][-KNOWN_FAILING_TAIL_LINES:]
+    for entry in entries:
+        command, sep, pattern_text = entry.partition(" :: ")
+        if not sep or command.strip() != cmd:
+            continue
+        try:
+            pattern = re.compile(pattern_text)
+        except re.error:
+            continue
+        if any(pattern.search(line) for line in tail):
+            return True
+    return False
+
+
 def write_log(path: Path, text: str) -> None:
     """The last ``LOG_TAIL`` lines of one check run; the reason line points here."""
     lines = text.splitlines()[-LOG_TAIL:]
@@ -548,7 +607,11 @@ def inspect(root: Path, slug: str, state: Mapping[str, object], worktree: str, t
         if check.timed_out:
             reasons.append(f"check timed out after {timeout:g} s")
         elif check.rc != 0:
-            reasons.append(clip(f"check failed (rc {check.rc}): {_last_non_empty(output) or 'no output'}", REASON_MAX))
+            entries = load_known_failing(known_failing_path(state, worktree))
+            if known_failing_match(entries, header.check, output):
+                check = dataclasses.replace(check, baseline=True)
+            else:
+                reasons.append(clip(f"check failed (rc {check.rc}): {_last_non_empty(output) or 'no output'}", REASON_MAX))
     return VerifyResult(
         v=VERSION,
         slug=slug,
@@ -678,6 +741,8 @@ def announce(root: Path, result: VerifyResult) -> None:
     elif result.ok:
         if result.check is not None:
             detail = f"{result.ahead} commits, check {result.check.secs:g}s"
+            if result.check.baseline:
+                detail += ", KNOWN-FAILING (baseline)"
         else:
             detail = f"{result.ahead} commits, no check"
         kind = events.Kind.PROGRESS.value
@@ -789,7 +854,10 @@ def default_timeout() -> float:
 
 def _describe(result: VerifyResult) -> str:
     if result.check is not None:
-        return f"{result.ahead} ahead of {result.base[:7]}, check {result.check.secs:g}s"
+        detail = f"{result.ahead} ahead of {result.base[:7]}, check {result.check.secs:g}s"
+        if result.check.baseline:
+            detail += ", KNOWN-FAILING (baseline)"
+        return detail
     return f"{result.ahead} ahead of {result.base[:7]}, no check"
 
 

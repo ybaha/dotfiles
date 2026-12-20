@@ -35,7 +35,8 @@
             "cmd": { "type": "string", "minLength": 1 },
             "rc": { "type": ["integer", "null"], "description": "exit status, null when it timed out" },
             "timed_out": { "type": "boolean" },
-            "secs": { "type": "number", "minimum": 0 }
+            "secs": { "type": "number", "minimum": 0 },
+            "baseline": { "type": "boolean", "description": "true when the failing check matched .herdr/known-failing.txt (KNOWN-FAILING (baseline))" }
           }
         }
       ]
