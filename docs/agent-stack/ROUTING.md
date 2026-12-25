@@ -4,6 +4,7 @@ Before substantial delegation: `bash ~/.pi/agent/extensions/quota-status.sh`; co
 
 | Role | Model / rule |
 |---|---|
+| Claude version rule | Default every Claude use to **Opus 5.5 / Sonnet 5.5**: 5.6 acted on its own initiative without permission. **Opus 5.6 is allowed only for 3D work, through the `artist-3d` subagent** (Blender/Godot/three.js models, scenes, materials). Do not put 5.6 in `enabledModels`, `roles.conf`, other agents or job defaults. |
 | Planning/review | Shared main-session default is `claude-bridge/claude-sonnet-5-5` / high (`settings.json`). Oracle and `reviewer` pin Opus/high; route routine reviews to `reviewer-sonnet`. |
 | Implementation | After plan approval, Cursor Composer 2.5 via `cursor-ide` and the local IDE proxy; never Cursor `agent` CLI or `composer-2.5-fast`. |
 | Bounded native work | `scout`/`delegate` (Haiku); MiniMax M3.1 Flash only for mechanical work followed by stronger review. |

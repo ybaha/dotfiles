@@ -3,8 +3,8 @@
   "defaultTools": [
     "+codemode"
   ],
-  "defaultProvider": "opencode-go",
-  "defaultModel": "deepseek-v4.1-flash",
+  "defaultProvider": "claude-bridge",
+  "defaultModel": "claude-sonnet-5-5",
   "defaultThinkingLevel": "high",
   "enableSkillCommands": true,
   "theme": "dark",
@@ -20,19 +20,21 @@
     "opencode-go/deepseek-v4.1-flash",
     "cursor-ide/composer-2.5",
     "deepseek/deepseek-flash",
-    "deepseek/deepseek-v4-pro"
+    "deepseek/deepseek-v4-pro",
+    "wiro/qwen/qwen4-35b-a3b-uncensored"
   ],
   "packages": [
     "npm:pi-claude-bridge",
     "npm:@tintinweb/pi-subagents@0.21.0",
-    "npm:@machine-made/pi-effort@0.1.2"
+    "npm:@machine-made/pi-effort@0.1.2",
+    "npm:pi-tool-repair"
   ],
   "steeringMode": "one-at-a-time",
   "followUpMode": "one-at-a-time",
   "transport": "auto",
   "defaultProjectTrust": "ask",
   "enableInstallTelemetry": true,
-  "lastChangelogVersion": "1.10.0",
+  "lastChangelogVersion": "1.11.0",
   "extensionChangelogVersions": {
     "{\"source\":\"npm:@tintinweb/pi-subagents@0.21.0\",\"scope\":\"user\"}": "0.21.0",
     "{\"source\":\"npm:@machine-made/pi-effort@0.1.2\",\"scope\":\"user\"}": "0.1.2"
@@ -43,8 +45,9 @@
   ],
   "pi-effort": {
     "modelEffort": {
-      "claude-bridge/claude-sonnet-5-5": "high",
-      "claude-bridge/claude-opus-5-5": "high",
+      "claude-bridge/claude-sonnet-5-5": "medium",
+      "claude-bridge/claude-opus-5-5": "medium",
+      "claude-bridge/claude-opus-5-6": "medium",
       "claude-bridge/claude-fable-5-2": "medium"
     },
     "showModelEffortInFooter": false

@@ -19,6 +19,9 @@
         "claude-opus-5-5": {
           "contextWindow": 1000000
         },
+        "claude-opus-5-6": {
+          "contextWindow": 1000000
+        },
         "claude-sonnet-5-5": {
           "contextWindow": 1000000
         }
@@ -64,6 +67,29 @@
           },
           "contextWindow": 1000000,
           "maxTokens": 384000
+        }
+      ]
+    },
+    "wiro": {
+      "name": "Wiro (direct)",
+      "baseUrl": "https://llm.wiro.ai/v1",
+      "api": "openai-completions",
+      "apiKey": "!cat /home/baha/.config/pi/wiro.key",
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": true,
+        "supportsUsageInStreaming": true
+      },
+      "models": [
+        {
+          "id": "qwen/qwen4-35b-a3b-uncensored",
+          "name": "Qwen4 35B-A3B Uncensored (Wiro)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "contextWindow": 1047552,
+          "maxTokens": 65536
         }
       ]
     },
